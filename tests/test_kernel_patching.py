@@ -253,6 +253,8 @@ def test_qmm_q8_matches_mlx_bfloat16():
 
 
 def test_eligible_q8_bounds():
+    """Guard qmm_small_q8 dispatch to cold-DRAM 8-bit projections (N >= 65536, 7 <= M <= 16);
+    smaller cache-warm layers, 4-bit weights, and M outside [7, 16] must stay on MLX."""
     q8_big = nn.QuantizedLinear(256, 65536, bias=False, group_size=64, bits=8, mode="affine")
     q8_small = nn.QuantizedLinear(256, 4096, bias=False, group_size=64, bits=8, mode="affine")
     q4_big = nn.QuantizedLinear(256, 65536, bias=False, group_size=64, bits=4, mode="affine")
