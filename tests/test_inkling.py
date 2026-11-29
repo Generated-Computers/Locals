@@ -19,7 +19,7 @@ LOOP = dict(core_start=3, core_end=6, num_passes=3, gate_rank=8, is_varloop=Fals
 
 DRAFT = dict(hidden_size=TEXT["hidden_size"], num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
              intermediate_size=48, rms_norm_eps=1e-6, rope_theta=1e4, local_layer_ids=[0, 2], sliding_window_size=8,
-             block_size=8, markov_rank=64, markov_head_type="rnn_hidden", target_layer_ids=[2, 6, 11, 14])
+             block_size=8, markov_rank=8, markov_head_type="rnn_hidden", target_layer_ids=[2, 6, 11, 14])
 
 
 def _model(loop: bool = True, seed: int = 0, experts: str = "", fused: bool = False, draft: bool = False,
@@ -729,32 +729,44 @@ def test_the_draft_models_context_is_the_targets_passes(fused, prompt_len):
     assert _close(with_draft, m(mx.array([fed]), cache=b)[0])
 
 
-def test_the_draft_is_the_one_its_unquantized_head_makes():
-    """The recurrent head's 8-bit fold, its bias added once and the softcap after the loop: the tokens and their
-    probabilities of the head in float32, softcapped at each position (as the draft model was first written)."""
-    m = _model(seed=11, experts="q", fused=True, draft=True)
+def test_the_draft_is_the_one_its_unquantized_head_makes(monkeypatch):
+    """The recurrent head's 8-bit fold (rank 64, quantized bfloat16 lm_head, active softcap), its bias added once and
+    the softcap after the loop: the tokens and probabilities match the float32 fold softcapped at each position."""
+    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+    m = _model(seed=11, experts="q", fused=False, draft=True)
+    m.lm_head.weight = (m.lm_head.weight * 8.0).astype(mx.bfloat16)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    m.mtp.softcap = 5.0
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    assert m.mtp._fold[1] is not None  # 8-bit fold path
     cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(8)).tolist()])
     mx.eval(m(mx.array([[9]]), cache=cache))
     d, own = m.mtp, cache[len(cache) - 3:]
     toks, probs = d.draft(7, own)
     # the reference: the block's states as draft() makes them, then the head on the full-precision fold
     embed = m.model.language_model.embed(mx.array([[7]]))
-    x, residual = mx.concatenate([embed, mx.broadcast_to(d.mask_embed, (1, d.block - 1, embed.shape[-1]))], axis=1), None
+    x, residual = mx.concatenate([embed, mx.broadcast_to(d.mask_embed.astype(embed.dtype), (1, d.block - 1, embed.shape[-1]))], axis=1), None
     for layer, entry in zip(d.layers, own):
         x, residual = layer(x, residual, entry)
-    x = d.norm(x + residual)[:, 1:]
-    head, w = d.markov_head, m.lm_head.weight
-    if isinstance(m.lm_head, nn.QuantizedLinear):
-        w = mx.dequantize(w, m.lm_head.scales, m.lm_head.biases, group_size=m.lm_head.group_size, bits=m.lm_head.bits)
-    ctx, state = head.context(x, d.mix(own[0].ink_feats[:, -1:], -1, head.dflare_norm)), mx.zeros((1, 64))
+    x = d.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1:]
+    head = d.markov_head
+    w = mx.dequantize(m.lm_head.weight, m.lm_head.scales, m.lm_head.biases,
+                      group_size=m.lm_head.group_size, bits=m.lm_head.bits).astype(mx.float32)
+    ctx, state = head.context(x, d.mix(own[0].ink_feats[:, -1:], -1, head.dflare_norm)), mx.zeros((1, 64), x.dtype)
     prev, want_t, want_p = mx.array([7]), [], []
     for i in range(d.block - 1):
         state, latent = head.step(state, prev, ctx[:, i])
-        logits = m.lm_head(x[:, i]) + head.hidden_out(latent) @ w.T
+        logits = m.lm_head(x[:, i]).astype(mx.float32) + head.hidden_out(latent).astype(mx.float32) @ w.T
         logits = (d.softcap * mx.tanh(logits / d.softcap))[:, :120]
         prev = mx.argmax(logits, axis=-1)
         want_t.append(int(prev[0])), want_p.append(float(mx.softmax(logits, axis=-1).max()))
     assert toks.tolist() == want_t and _close(probs, mx.array(want_p), 1e-2)
+    # confirm the test actually bites on softcap (removing softcap shifts probabilities well past tolerance)
+    d.softcap = 0.0
+    _, uncapped_probs = d.draft(7, own)
+    assert float(mx.max(mx.abs(uncapped_probs - probs)).item()) > 0.05
 
 
 @pytest.mark.parametrize("batch", [False, True])

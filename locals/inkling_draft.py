@@ -20,14 +20,15 @@ import mlx.nn as nn
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 
+_FOLD_GROUP = 64
+_FOLD_BITS = 8
+
+
 def _stored(cache):
     """The keys and values a cache holds (any of mlx-lm's four kinds; a window's in whatever order: the positions
     are in the keys). A window not yet full is a buffer grown 256 rows at a time, the rows not yet written zero: the
-    draft's attention has no mask, so those rows are cut off (mlx-lm's own fetch does the same)."""
-    if hasattr(cache, "max_size"):
-        return cache.keys_and_values()
-    n = cache._idx if hasattr(cache, "_idx") else cache.offset
-    return cache.keys[..., :n, :], cache.values[..., :n, :]
+    draft's attention has no mask, so ``keys_and_values()`` cuts off the unwritten rows."""
+    return cache.keys_and_values()
 
 
 class DraftAttention(nn.Module):
@@ -140,13 +141,14 @@ class Drafter(nn.Module):
     def bind(self, target) -> "Drafter":
         """The target whose embedding and output layer the draft model uses. The recurrent head's projection is
         folded into the output layer once (a tile of the vocabulary at a time, the tokens it can draft): 256 numbers
-        a token, 8-bit from the float32 product (55 MB where bfloat16 is 98, read 7 times a draft; 0.004 of a logit
-        off on average, 0.05 at most, where bfloat16 is 0.002 and 0.03)."""
+        a token, 8-bit from the float32 product when ``markov_rank`` is a multiple of ``_FOLD_GROUP`` (58 MB where
+        bfloat16 is 103, read 7 times a draft)."""
         object.__setattr__(self, "_target", target)
         head = target.lm_head
         proj = self.markov_head.hidden_out.weight.astype(mx.float32)
         bias = self.markov_head.hidden_out.bias.astype(mx.float32)
         dtype = self.markov_head.hidden_out.weight.dtype
+        quant = proj.shape[1] % _FOLD_GROUP == 0
         ws, bs = [], []
         for a in range(0, self.unpadded, 8192):
             rows = slice(a, min(a + 8192, self.unpadded))
@@ -155,10 +157,15 @@ class Drafter(nn.Module):
                 w = mx.dequantize(w, head.scales[rows], head.biases[rows] if "biases" in head else None,
                                   group_size=head.group_size, bits=head.bits, mode=head.mode)
             w = w.astype(mx.float32)
-            ws.append(mx.quantize(w @ proj, group_size=64, bits=8)), bs.append((w @ bias).astype(dtype))
+            p = w @ proj
+            ws.append(mx.quantize(p, group_size=_FOLD_GROUP, bits=_FOLD_BITS) if quant else p.astype(dtype))
+            bs.append((w @ bias).astype(dtype))
             mx.eval(ws[-1], bs[-1])
-        fold = tuple(mx.concatenate(p) for p in zip(*ws)) + (mx.concatenate(bs),)  # (weights, scales, biases, bias)
-        mx.eval(fold)
+        if quant:
+            fold = tuple(mx.concatenate(p) for p in zip(*ws)) + (mx.concatenate(bs),)
+        else:
+            fold = (mx.concatenate(ws), None, None, mx.concatenate(bs))
+        mx.eval(*(a for a in fold if a is not None))
         object.__setattr__(self, "_fold", fold)
         return self
 
@@ -206,7 +213,9 @@ class Drafter(nn.Module):
         prev, tokens, rows = mx.array([anchor], dtype=mx.int32), [], []
         for i in range(count):
             state, latent = self.markov_head.step(state, prev, ctx[:, i])
-            logits = base[i] + mx.quantized_matmul(latent, w, scales, biases, transpose=True, group_size=64, bits=8)
+            delta = (mx.quantized_matmul(latent, w, scales, biases, transpose=True, group_size=_FOLD_GROUP, bits=_FOLD_BITS)
+                     if scales is not None else latent @ w.T)
+            logits = base[i] + delta
             prev = mx.argmax(logits, axis=-1).astype(mx.int32)
             rows.append(logits)
             tokens.append(prev)
