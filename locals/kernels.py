@@ -758,6 +758,28 @@ def _eligible(x: mx.array, mod) -> bool:
     return MIN_M <= M <= MAX_M and x.dtype in (mx.float16, mx.bfloat16)
 
 
+MIN_M_Q8 = 7
+MAX_M_Q8 = 16
+
+
+def _eligible_q8(x: mx.array, mod) -> bool:
+    if (not isinstance(mod, (nn.QuantizedLinear, nn.QuantizedEmbedding))
+            or getattr(mod, "bits", None) != 8 or getattr(mod, "group_size", None) != 64
+            or getattr(mod, "mode", "affine") != "affine" or mod.get("biases") is None):
+        return False
+    K = x.shape[-1]
+    return (mod["weight"].shape[0] >= 65536 and K % 64 == 0
+            and MIN_M_Q8 <= x.size // K <= MAX_M_Q8
+            and x.dtype in (mx.float16, mx.bfloat16)
+            and mod["scales"].dtype == x.dtype and mod["biases"].dtype == x.dtype)
+
+
+def _run_q8(x: mx.array, mod) -> mx.array:
+    from .qmv_frag import qmm_small_q8
+    shape = x.shape
+    return qmm_small_q8(x.reshape(-1, shape[-1]), mod["weight"], mod["scales"], mod["biases"]).reshape(*shape[:-1], -1)
+
+
 _PAD: dict = {}  # (N, K, M, dtype) -> the rows M rows of this shape are computed at (_pad_rows)
 
 
@@ -1051,6 +1073,11 @@ def _linear_call_inner(self, x):
         if "bias" in self:
             y = y + self["bias"]
         return y
+    if _eligible_q8(x, self):
+        y = _run_q8(x, self)
+        if "bias" in self:
+            y = y + self["bias"]
+        return y
     return _orig_linear_call(self, x)
 
 
@@ -1065,6 +1092,8 @@ def _linear_call_plain(self, x):
 def _embed_as_linear(self, x):
     if _eligible(x, self):
         return _small_matmul(x, self)
+    if _eligible_q8(x, self):
+        return _run_q8(x, self)
     return _orig_embed_as_linear(self, x)
 
 

@@ -538,3 +538,93 @@ def launch_q(M: int, K: int, N: int, dtype, TN: int = 2, NSG: int = 4):
         return y
 
     return f
+
+
+_SOURCE_Q8 = r"""
+    const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const short qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const int M = int(mcount[0]), n0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * (8 * TN);
+    if (n0 >= N) return;
+    constexpr int Kw = K / 4, Kg = K / 64;
+    simdgroup_matrix<float, 8, 8> acc[TN][MT];
+    const device uint32_t* wp[TN];
+    const device T *sp[TN], *bp[TN], *xr[MT][2];
+    uint4 wv[TN];
+    UNROLL for (int t = 0; t < TN; t++) {
+        UNROLL for (int mt = 0; mt < MT; mt++) acc[t][mt] = simdgroup_matrix<float, 8, 8>(0);
+        const int row = min(n0 + t * 8 + fm, N - 1);
+        wp[t] = w + row * Kw + (fn / 2) * 4;
+        sp[t] = scales + row * Kg;
+        bp[t] = biases + row * Kg;
+        wv[t] = *((const device uint4*)wp[t]);
+    }
+    UNROLL for (int mt = 0; mt < MT; mt++) {
+        xr[mt][0] = x + min(mt * 8 + fn, M - 1) * K + 8 * fm;
+        xr[mt][1] = x + min(mt * 8 + fn + 1, M - 1) * K + 8 * fm;
+    }
+    for (int k = 0; k < K; k += 64) {
+        simdgroup_matrix<float, 8, 8> bf[MT][8];
+        UNROLL for (int mt = 0; mt < MT; mt++) UNROLL for (int e = 0; e < 2; e++) {
+            const uint4 u0 = *((const device uint4*)(xr[mt][e] + k));
+            UNROLL for (int q = 0; q < 4; q++) {
+                const float2 lo = unpack2<T>(u0[q]);
+                bf[mt][2 * q].thread_elements()[e] = lo.x;
+                bf[mt][2 * q + 1].thread_elements()[e] = lo.y;
+            }
+        }
+        UNROLL for (int t = 0; t < TN; t++) {
+            const uint4 cur = wv[t];
+            if (k + 64 < K) wv[t] = *((const device uint4*)(wp[t] + (k + 64) / 4));
+            const float s = float(sp[t][k / 64]), b = float(bp[t][k / 64]);
+            float4 q[4];
+            UNROLL for (int i = 0; i < 4; i++) q[i] = float4(as_type<uchar4>(cur[i])) * s + b;
+            UNROLL for (int j = 0; j < 4; j++) {
+                simdgroup_matrix<float, 8, 8> a0, a1;
+                a0.thread_elements()[0] = q[0][j]; a0.thread_elements()[1] = q[2][j];
+                a1.thread_elements()[0] = q[1][j]; a1.thread_elements()[1] = q[3][j];
+                UNROLL for (int mt = 0; mt < MT; mt++) {
+                    simdgroup_multiply_accumulate(acc[t][mt], a0, bf[mt][j], acc[t][mt]);
+                    simdgroup_multiply_accumulate(acc[t][mt], a1, bf[mt][j + 4], acc[t][mt]);
+                }
+            }
+        }
+    }
+    UNROLL for (int t = 0; t < TN; t++) {
+        const int row = n0 + t * 8 + fm;
+        if (row < N) UNROLL for (int mt = 0; mt < MT; mt++) {
+            const int m0 = mt * 8 + fn;
+            if (m0 < M) y[m0 * N + row] = static_cast<T>(acc[t][mt].thread_elements()[0]);
+            if (m0 + 1 < M) y[(m0 + 1) * N + row] = static_cast<T>(acc[t][mt].thread_elements()[1]);
+        }
+    }
+"""
+
+_KERNEL_Q8 = None
+_Q8_MCOUNT: dict = {}
+
+
+def qmm_small_q8(x: mx.array, w: mx.array, scales: mx.array, biases: mx.array, TN: int = 2, NSG: int = 2) -> mx.array:
+    global _KERNEL_Q8
+    if _KERNEL_Q8 is None:
+        _KERNEL_Q8 = mx.fast.metal_kernel(
+            name="locals_qmm_small_q8",
+            input_names=["x", "w", "scales", "biases", "mcount"],
+            output_names=["y"],
+            source=_SOURCE_Q8,
+            header=_HEADER,
+        )
+    M, K = x.shape
+    N = w.shape[0]
+    mc = _Q8_MCOUNT.get(M)
+    if mc is None:
+        mc = _Q8_MCOUNT[M] = mx.array([M], dtype=mx.int32)
+    n_tg = (N + NSG * 8 * TN - 1) // (NSG * 8 * TN)
+    (y,) = _KERNEL_Q8(
+        inputs=[x, w, scales, biases, mc],
+        template=[("T", x.dtype), ("MT", (M + 7) // 8), ("K", K), ("N", N), ("TN", TN), ("NSG", NSG)],
+        grid=(n_tg * 32 * NSG, 1, 1),
+        threadgroup=(32 * NSG, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )
+    return y
