@@ -226,6 +226,45 @@ def test_a_pass_past_the_window_in_mlxs_kernel_is_the_references(dtype, monkeypa
     assert worst <= (1e-5 if dtype == mx.float32 else 2e-2), worst
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("B", [2, 4])
+@pytest.mark.parametrize("left_pad", [False, True])
+@pytest.mark.parametrize("case", ["past", "short", "sliding"])
+@pytest.mark.parametrize("sink_scale", [2, 15])
+def test_batched_decode_past_window_matches_reference(dtype, B, left_pad, case, sink_scale, monkeypatch):
+    from mlx_lm.models.cache import BatchKVCache, BatchRotatingKVCache
+
+    monkeypatch.setattr(ink, "BATCH_SDPA_MIN_S", 0)
+
+    f = lambda x: x.astype(mx.float32)
+    Hq, Hkv, D = 4, 2, 16
+    if case == "past":
+        R, S, sliding, step, idx = 1024, 1100, False, 200, 0
+    elif case == "short":
+        R, S, sliding, step, idx = 1024, 300, False, 60, 0
+    else:
+        R, S, sliding, step, idx = TEXT["sliding_window_size"], 16, True, 3, 5
+    pads = [i * step for i in range(B)] if left_pad else [0] * B
+    cache = BatchRotatingKVCache(S, pads) if sliding else BatchKVCache(pads)
+    if sliding:
+        cache._idx = idx
+    cache.offset = mx.array([S + idx - p for p in pads])
+    mx.random.seed(71 + B + (1 if left_pad else 0) + S + sink_scale)
+    q = mx.random.normal((B, Hq, 1, D)).astype(dtype)
+    k = mx.random.normal((B, Hkv, S, D)).astype(dtype)
+    v = mx.random.normal((B, Hkv, S, D)).astype(dtype)
+    bias = mx.random.normal((B, 1, Hq, R)).astype(dtype)
+    sinks = (mx.random.normal((B, 1, Hq)) * sink_scale).astype(dtype)
+    attn = ink.Attention(ink.TextArgs(**{**TEXT, "rel_extent": 1024}), sliding=sliding)
+    q_pos = (cache.offset - 1)[:, None]
+    k_pos = (cache.offset - S)[:, None] + ((mx.arange(S) - idx) % S if sliding else mx.arange(S))
+    want = ink.attend(f(q), f(k), f(v), f(bias), f(sinks), scale=attn.scale, window=attn.window, q_pos=q_pos, k_pos=k_pos)
+    got = attn._attend(q, k, v, bias, sinks, cache)
+    assert got.shape == (B, 1, Hq, D) and got.dtype == dtype
+    err = float(mx.abs(f(got) - want).max()) / (1 + float(mx.abs(want).max()))
+    assert err <= (1e-5 if dtype == mx.float32 else 5e-2 if sink_scale > 2 else 2e-2), err
+
+
 def test_sanitize_takes_the_releases_names_and_its_experts():
     """The release's layout: experts as bytes of 4-bit pairs with an amax and a denominator each, conv taps as
     (C, 1, K), the loop's queries in two tables, the routers in bfloat16."""

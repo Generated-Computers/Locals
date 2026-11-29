@@ -44,6 +44,7 @@ QUERY_BLOCK = 256  # queries of a sliding layer's long chunk scored at once, ove
 EVAL_TOKENS = 128  # tokens of a pass from which each visit is evaluated on its own (TextModel.__call__)
 SHUT_OUT = -1e30  # the logit of a vocabulary id that is no token
 NVFP4_SCALE = 6.0 * 448.0  # the largest 4-bit value times the largest 8-bit scale
+BATCH_SDPA_MIN_S = 8192
 
 
 @dataclass
@@ -334,6 +335,26 @@ class Attention(nn.Module):
             mask = mx.where(visible, by_dist, -mx.inf).astype(q.dtype)
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask[None, :, None, :],
                                                        sinks=sinks[0, 0].astype(q.dtype))
+            return out.transpose(0, 2, 1, 3)
+        elif L == 1 and B > 1 and S >= BATCH_SDPA_MIN_S:
+            Hq, R = q.shape[1], bias.shape[-1]
+            kp = k_pos.reshape(-1, S)
+            base_sink = sinks[:, 0].astype(mx.float32).mean(axis=0)
+            shift = (sinks[:, 0].astype(mx.float32) - base_sink[None, :])[:, :, None]
+            if not self.window and not isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)) and S > R:
+                near = (bias[:, 0, :, ::-1].astype(mx.float32) - shift).astype(q.dtype)
+                far = mx.broadcast_to((-shift).astype(q.dtype), (B, Hq, S - R))
+                mask = mx.where((kp >= 0)[:, None, :], mx.concatenate([far, near], axis=-1), -mx.inf)[:, :, None, :]
+            else:
+                dist = q_pos.reshape(-1, 1) - kp
+                by_dist = mx.take_along_axis(bias[:, 0], mx.broadcast_to(mx.clip(dist, 0, R - 1)[:, None, :], (B, Hq, S)), axis=-1)
+                by_dist = mx.where(dist[:, None, :] < R, by_dist, mx.zeros_like(by_dist))
+                visible = (dist >= 0) & (kp >= 0)
+                if self.window:
+                    visible = visible & (dist < self.window)
+                mask = mx.where(visible[:, None, :], by_dist.astype(mx.float32) - shift, -mx.inf).astype(q.dtype)[:, :, None, :]
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask,
+                                                       sinks=base_sink.astype(q.dtype))
             return out.transpose(0, 2, 1, 3)
         step = max(1, MAX_SCORES // S)  # (a chunk of a prompt over a long context: a few queries at a time)
         soft = self.soft if L > 1 else None  # (a one-token step's window is written round and round: not in order)
