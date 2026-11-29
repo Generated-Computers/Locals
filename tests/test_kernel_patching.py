@@ -244,9 +244,22 @@ def test_qmm_q8_matches_mlx_bfloat16():
     for N, K in [(128, 256), (133, 512)]:
         w, s, b = mx.quantize((mx.random.normal((N, K), key=mx.random.key(N)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8)
         s, b = s.astype(mx.bfloat16), b.astype(mx.bfloat16)
-        for M in (5, 7, 8, 12):
+        for M in (7, 8, 12, 16):
             x = (mx.random.normal((M, K), key=mx.random.key(M)) * 0.5).astype(mx.bfloat16)
             ref = mx.quantized_matmul(x, w, scales=s, biases=b, transpose=True, group_size=64, bits=8)
             y = qmm_small_q8(x, w, s, b)
             assert y.shape == (M, N) and y.dtype == mx.bfloat16
             assert mx.allclose(y, ref, rtol=1e-2, atol=2e-2)
+
+
+def test_eligible_q8_bounds():
+    q8_big = nn.QuantizedLinear(256, 65536, bias=False, group_size=64, bits=8, mode="affine")
+    q8_small = nn.QuantizedLinear(256, 4096, bias=False, group_size=64, bits=8, mode="affine")
+    q4_big = nn.QuantizedLinear(256, 65536, bias=False, group_size=64, bits=4, mode="affine")
+    for m in (q8_big, q8_small, q4_big):
+        m["scales"] = m["scales"].astype(mx.bfloat16)
+        m["biases"] = m["biases"].astype(mx.bfloat16)
+    x = lambda M: mx.zeros((1, M, 256), dtype=mx.bfloat16)
+    assert kernels._eligible_q8(x(7), q8_big) and kernels._eligible_q8(x(16), q8_big)
+    assert not kernels._eligible_q8(x(6), q8_big) and not kernels._eligible_q8(x(17), q8_big)
+    assert not kernels._eligible_q8(x(8), q8_small) and not kernels._eligible_q8(x(8), q4_big)
