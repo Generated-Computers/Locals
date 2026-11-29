@@ -140,8 +140,8 @@ class Drafter(nn.Module):
     def bind(self, target) -> "Drafter":
         """The target whose embedding and output layer the draft model uses. The recurrent head's projection is
         folded into the output layer once (a tile of the vocabulary at a time, the tokens it can draft): 256 numbers
-        a token, 8-bit from the float32 product (55 MB where bfloat16 is 98, read 7 times a draft; its error, 0.004
-        of a logit on average, is a fifth of the 8-bit output layer's own)."""
+        a token, 8-bit from the float32 product (55 MB where bfloat16 is 98, read 7 times a draft; 0.004 of a logit
+        off on average, 0.05 at most, where bfloat16 is 0.002 and 0.03)."""
         object.__setattr__(self, "_target", target)
         head = target.lm_head
         proj = self.markov_head.hidden_out.weight.astype(mx.float32)
