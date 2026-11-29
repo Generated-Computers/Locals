@@ -22,9 +22,10 @@ from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 def _stored(cache):
     """The keys and values a cache holds (any of mlx-lm's four kinds; a window's in whatever order: the positions
-    are in the keys)."""
+    are in the keys). A window not yet full is a buffer grown 256 rows at a time, the rows not yet written zero: the
+    draft's attention has no mask, so those rows are cut off (mlx-lm's own fetch does the same)."""
     if hasattr(cache, "max_size"):
-        return cache.keys, cache.values
+        return cache.keys_and_values()
     n = cache._idx if hasattr(cache, "_idx") else cache.offset
     return cache.keys[..., :n, :], cache.values[..., :n, :]
 

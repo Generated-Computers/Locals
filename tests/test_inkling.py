@@ -729,6 +729,29 @@ def test_the_draft_models_context_is_the_targets_passes(fused, prompt_len):
     assert _close(with_draft, m(mx.array([fed]), cache=b)[0])
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_window_not_yet_full_gives_the_draft_only_the_keys_written(batch):
+    """A one-token step grows a window's buffer (mlx-lm's step, at most to the window) with zeroed rows, which the
+    draft's attention, with no mask, would read as keys: it reads the rows written, in a window not yet full and in
+    one gone round."""
+    from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    from locals.inkling_draft import _stored
+
+    c = BatchRotatingKVCache(16, [0]) if batch else RotatingKVCache(max_size=16)
+    written = [mx.random.normal((1, 2, 3, 8), key=mx.random.key(1))]
+    c.update_and_fetch(written[0], written[0])  # (a prompt's chunk)
+    written.append(mx.random.normal((1, 2, 1, 8), key=mx.random.key(2)))
+    c.update_and_fetch(written[1], written[1])  # (a step)
+    assert c.keys.shape[2] == 16  # (12 rows not written)
+    keys, values = _stored(c)
+    assert keys.shape[2] == values.shape[2] == 4 and bool(mx.array_equal(keys, mx.concatenate(written, axis=2)))
+    for i in range(20):
+        one = mx.random.normal((1, 2, 1, 8), key=mx.random.key(10 + i))
+        c.update_and_fetch(one, one)
+    assert _stored(c)[0].shape[2] == 16  # (the window, gone round)
+
+
 def test_a_build_without_the_draft_model_has_none(monkeypatch):
     m = _model(fused=True)
     assert "mtp" not in m and getattr(m.model.language_model, "taps", None) is None
