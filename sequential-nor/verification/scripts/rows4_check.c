@@ -26,7 +26,7 @@
    Compile with:  cc -O2 -ffp-contract=off -o rows4_check rows4_check.c -lm
    usage: rows4_check e0 e1 theta K weps wd     (weps, wd: first widths of the intervals of eps and d)
    The runs quoted in the paper:
-     rows4_check 0.25 0.30 0.999 8 0.004 0.016   (in progress)
+     rows4_check 0.25 0.30 0.999 8 0.004 0.016
      rows4_check 0.22 0.25 0.999 8 0.004 0.016   (in progress)                                                                                    */
 #include <stdio.h>
 #include <stdlib.h>

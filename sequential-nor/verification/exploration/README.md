@@ -62,7 +62,26 @@ of period 8 and hill climbing at period 24 to 30, with d = 0.338 (0.3345 from no
 | 0.10 | | 1.075 | 1.001 |
 
 This led to Theorem 164 (three rows, proved from noise 0.30 on) and to Theorem 167 (any number of
-rows, given the computation). The computation for four rows is under way.
+rows, given the computation). With four rows the theorem holds from noise 0.25 on (Lemma 168); a run for
+[0.22, 0.25] was still going.
+
+### A weighted count (`more_rows/per3w.c`)
+
+Counting an open one with weight beta and an open zero with weight 1, in both rows, changes the
+two-row ratio. With beta = 1.5 (d = 0.336, all periodic inputs of period 9) the largest ratio is
+0.890 at noise 0.455 (0.948 unweighted), 0.938 at 0.42, 0.966 at 0.40 and 1.019 at 0.36. So two
+rows with this weight would reach about 0.39 instead of 0.44. For three rows the weight does not
+help (beta = 1 is best at noise 0.30, 0.25 and 0.20). Not used in the paper.
+
+## Why all bases are out of reach of these methods (a summary)
+
+Between 0.455 and 0.7288 the loss of every chain count is one rule: a gate that follows a one and
+reads a one stays open only if both are open. A chain count can use only one of the two. When the
+two causes are independent the rule makes such gates negligible (this is what the mean-field
+results for designs and for random block bases use); when they coincide the chains overlap and
+positions do not multiply (this is what the row argument uses, and it needs aligned reads). A base
+can mix the two at every scale. Bounds on information flow (strong data processing along paths)
+lead to the same count as the chains. No argument we know handles the mixture.
 
 ## skipping_pointers/ — pointers that never decrease: where the row argument stops
 

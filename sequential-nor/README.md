@@ -16,16 +16,16 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
 
 ## Results added in this version
 
-- **Fixed-distance bases, counting positions (Theorems 160 and 164).** On the base in which
+- **Fixed-distance bases, counting positions (Theorems 160, 164 and 167).** On the base in which
   every gate reads the gate H positions back, with H large, the relevance-pruned iteration
-  finishes in O(log n) rounds at every noise level from 0.30 on. The earlier bound for this
-  family started at 0.69. The level 0.30 is below 0.4468, up to which the smoothing of the worst
+  finishes in O(log n) rounds at every noise level from 0.25 on. The earlier bound for this
+  family started at 0.69. The level 0.25 is below 0.4468, up to which the smoothing of the worst
   base is as hard as P in BPNC; so at those noise levels the hardness belongs to particular
   bases and not to long pointers as such. The proof follows the open positions of two, then
   three, consecutive rows as a Markov chain and uses potentials checked in interval arithmetic
   (`rows_check.c`, `rows3_check.c`). Theorem 167 does this for any number of rows: lower noise
-  levels then need only a computation. The computation for four rows (`rows4_check.c`) is under
-  way; two intervals of noise levels near 0.25 and 0.28 are proved so far.
+  levels then need only a computation. With four rows (`rows4_check.c`) the result holds from
+  noise 0.25 on (Lemma 168); a run for 0.22 to 0.25 is in progress.
 - **Dependent reads (Theorem 235).** A first proved bound for designs whose reads depend on each
   other (`scan_check.c`).
 - **Greedy independent sets (Corollary 243).** The problem is the lexicographically first maximal
