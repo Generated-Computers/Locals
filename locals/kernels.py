@@ -758,10 +758,6 @@ def _eligible(x: mx.array, mod) -> bool:
     return MIN_M <= M <= MAX_M and x.dtype in (mx.float16, mx.bfloat16)
 
 
-MIN_M_Q8 = 7
-MAX_M_Q8 = 16
-
-
 def _eligible_q8(x: mx.array, mod) -> bool:
     if (not isinstance(mod, (nn.QuantizedLinear, nn.QuantizedEmbedding))
             or getattr(mod, "bits", None) != 8 or getattr(mod, "group_size", None) != 64
@@ -769,7 +765,7 @@ def _eligible_q8(x: mx.array, mod) -> bool:
         return False
     K = x.shape[-1]
     return (mod["weight"].shape[0] >= 65536 and K % 64 == 0
-            and MIN_M_Q8 <= x.size // K <= MAX_M_Q8
+            and 7 <= x.size // K <= 16
             and x.dtype in (mx.float16, mx.bfloat16)
             and mod["scales"].dtype == x.dtype and mod["biases"].dtype == x.dtype)
 
