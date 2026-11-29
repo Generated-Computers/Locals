@@ -25,9 +25,7 @@ _FOLD_BITS = 8
 
 
 def _stored(cache):
-    """The keys and values a cache holds (any of mlx-lm's four kinds; a window's in whatever order: the positions
-    are in the keys). A window not yet full is a buffer grown 256 rows at a time, the rows not yet written zero: the
-    draft's attention has no mask, so ``keys_and_values()`` cuts off the unwritten rows."""
+    """The keys and values written to ``cache`` (excludes unwritten padding rows)."""
     return cache.keys_and_values()
 
 
@@ -139,10 +137,8 @@ class Drafter(nn.Module):
         return list(self.cfg["target_layer_ids"])
 
     def bind(self, target) -> "Drafter":
-        """The target whose embedding and output layer the draft model uses. The recurrent head's projection is
-        folded into the output layer once (a tile of the vocabulary at a time, the tokens it can draft): 256 numbers
-        a token, 8-bit from the float32 product when ``markov_rank`` is a multiple of ``_FOLD_GROUP`` (58 MB where
-        bfloat16 is 103, read 7 times a draft)."""
+        """Fold the recurrent head's projection into the target's output layer (8-bit when ``markov_rank`` is a
+        multiple of ``_FOLD_GROUP``, else ``dtype``)."""
         object.__setattr__(self, "_target", target)
         head = target.lm_head
         proj = self.markov_head.hidden_out.weight.astype(mx.float32)
@@ -208,8 +204,7 @@ class Drafter(nn.Module):
         w, scales, biases, bias = self._fold
         base = target.lm_head(x).astype(x.dtype)[0, :, : self.unpadded] + bias
         # (the recurrent head moves a position's logits by what was drafted before it, and far: applied to the 64
-        # tokens the block favours alone, the target kept 3.5 of 7 tokens where it keeps 6.2). The softcap keeps
-        # the order of the logits, so it goes on after the loop, once for the whole draft.
+        # tokens the block favours alone, the target kept 3.5 of 7 tokens where it keeps 6.2)
         prev, tokens, rows = mx.array([anchor], dtype=mx.int32), [], []
         for i in range(count):
             state, latent = self.markov_head.step(state, prev, ctx[:, i])

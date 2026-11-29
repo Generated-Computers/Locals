@@ -1256,7 +1256,7 @@ class HybridBatchEngine(BatchEngine):
         got = mtp.draft(r.out[-1], cache[len(cache) - len(mtp.layers):])
         if got is None:
             return []
-        mx.eval(*got)  # (one wait for both)
+        mx.eval(*got)
         toks, probs = got[0].tolist(), got[1].tolist()
         least = getattr(self.lm, "draft_min_p", 0.7)
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)

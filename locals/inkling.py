@@ -880,8 +880,6 @@ class FusedText(ink.TextModel):
         def run(first, layers, x, blocks, bank=None):
             for i, layer in enumerate(layers):
                 if layer.is_block_boundary and visit[0]:
-                    # the blocks built so far go to the GPU while the rest of the pass is built (3 ms of Python a
-                    # pass: a step alone 21.8 ms, 18.5 with this; the same arrays, so the same tokens and memory)
                     mx.async_eval(x)
                 messages = None if bank is None else mix(bank[1], bank[0], self.message_input.query[i])[0]
                 if taps is not None and visit[0] in taps.visits:
