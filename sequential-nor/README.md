@@ -23,10 +23,12 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
   base is as hard as P in BPNC; so at those noise levels the hardness belongs to particular
   bases and not to long pointers as such. The proof follows the open positions of two, then
   three, consecutive rows as a Markov chain and uses potentials checked in interval arithmetic
-  (`rows_check.c`, `rows3_check.c`).
-- **Dependent reads (Theorem 231).** A first proved bound for designs whose reads depend on each
+  (`rows_check.c`, `rows3_check.c`). Theorem 167 does this for any number of rows: lower noise
+  levels then need only a computation. The computation for four rows (`rows4_check.c`) is under
+  way; two intervals of noise levels near 0.25 and 0.28 are proved so far.
+- **Dependent reads (Theorem 235).** A first proved bound for designs whose reads depend on each
   other (`scan_check.c`).
-- **Greedy independent sets (Corollary 239).** The problem is the lexicographically first maximal
+- **Greedy independent sets (Corollary 243).** The problem is the lexicographically first maximal
   independent set on a path with one extra edge per vertex. With a fraction of those edges
   random it stays as hard as the worst case up to 0.4468, is in NC for every such graph from
   0.7288 on, and the standard parallel greedy algorithm is slow on some of these graphs below

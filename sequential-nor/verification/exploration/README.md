@@ -61,11 +61,30 @@ of period 8 and hill climbing at period 24 to 30, with d = 0.338 (0.3345 from no
 | 0.20 | | 1.019 | 0.966 |
 | 0.10 | | 1.075 | 1.001 |
 
-This led to Theorem 164 (three rows, proved from noise 0.30 on). Four rows should go lower still.
+This led to Theorem 164 (three rows, proved from noise 0.30 on) and to Theorem 167 (any number of
+rows, given the computation). The computation for four rows is under way.
+
+## skipping_pointers/ — pointers that never decrease: where the row argument stops
+
+Toward bases with nondecreasing pointers ("ordered" bases). Two cases beyond a fixed distance:
+
+- **Repeated reads.** If k consecutive gates read the same position, an open one there opens
+  about k(1 - eps) gates above it. No inequality between the open positions of consecutive rows
+  can hold; weights that decrease along the pointers would be needed. Block bases are of this
+  kind, and for them 4/9 is the exact level of the pruned iteration, so no theorem for ordered
+  bases can go below 4/9.
+- **Skipped positions, no repeats** (the distance g - j_g never increases). `skip.c` lets the top
+  row skip positions of the row below; `skip3.c` does this at both levels of a three-row chain.
+  The input row is unconstrained, because with skips two consecutive reads need not be adjacent.
+  Largest ratio found by hill climbing (d = 0.338, periods 8 to 12, up to two skipped positions):
+  two rows at noise 0.46: 1.33 to 1.51; three rows: 1.09 at noise 0.46, 0.995 at 0.48, 0.94 at
+  0.50, 0.89 at 0.52, 0.81 at 0.55. So three rows could give a theorem for such bases from about
+  0.52, not from 0.455. The worst inputs put the reads on one phase of an alternating row, which a
+  real base cannot arrange; the relaxation to an arbitrary input row is what costs here.
 
 ## Other closed routes (from the work before Theorem 160)
 
-- A fixed distribution of hard instances does not follow from the embeddings (Remark 241).
+- A fixed distribution of hard instances does not follow from the embeddings (Remark 245).
 - For all bases: no choice of norm or weights improves the chain count (the row sums of the
   powers of the kernel are exact); conditioning only on long pointers gives a relevance of about
   0.889 against 0.9 per gate; fractional moments give the same recursion.
