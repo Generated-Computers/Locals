@@ -26,9 +26,19 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
   (`rows_check.c`, `rows3_check.c`). Theorem 167 does this for any number of rows: lower noise
   levels then need only a computation. With four rows (`rows4_check.c`) the result holds from
   noise 0.22 on (Lemma 168).
-- **Dependent reads (Theorem 235).** A first proved bound for designs whose reads depend on each
+- **Every noise level, given one estimate (Theorem 172).** The row method above cannot reach small
+  noise: above an arbitrary input row the open count of the top rows can grow for a while. In an
+  instance the input is never arbitrary, since every position is open at level 0. Theorem 172
+  proves O(log n) rounds, uniformly in large H, at every noise level at which one explicit model,
+  a tower in which every position starts open, keeps an open position at a single depth with
+  small enough probability (Hypothesis H(eps); Lemma 171 shows that one depth suffices). The
+  hypothesis holds in simulation at noise 0.2 and is stated for every noise level as
+  Conjecture 175; with the short-pointer theorem it would give O(log^3 n) rounds for every
+  fixed-distance base at every positive noise level (Corollary 173). The exploration behind it is
+  in `verification/exploration/every_noise/`.
+- **Dependent reads (Theorem 241).** A first proved bound for designs whose reads depend on each
   other (`scan_check.c`).
-- **Greedy independent sets (Corollary 243).** The problem is the lexicographically first maximal
+- **Greedy independent sets (Corollary 249).** The problem is the lexicographically first maximal
   independent set on a path with one extra edge per vertex. With a fraction of those edges
   random it stays as hard as the worst case up to 0.4468, is in NC for every such graph from
   0.7288 on, and the standard parallel greedy algorithm is slow on some of these graphs below

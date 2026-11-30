@@ -7,6 +7,7 @@
 \newtheorem{lemma}[theorem]{Lemma}
 \newtheorem{proposition}[theorem]{Proposition}
 \newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{conjecture}[theorem]{Conjecture}
 \theoremstyle{definition}
 \newtheorem{definition}[theorem]{Definition}
 \theoremstyle{remark}
@@ -58,7 +59,9 @@ give one for circuit evaluation.
 On random block bases, fixed in advance, they need $\Omega(n/\log n)$ rounds below explicit noise
 levels, and $4/9$ is the exact level of the relevance-pruned iteration there. A first-moment count
 of dependency chains cannot reach below about $0.72$ for all bases. On fixed-distance bases with
-a large distance, a count of positions gives $O(\log n)$ rounds from noise $0.455$ on. A table iteration gives
+a large distance, a count of positions gives $O(\log n)$ rounds from noise $0.22$ on, and at every
+noise level if one explicit model, a tower in which every position starts open, loses its open
+positions fast enough at a single depth, as it does in simulation. A table iteration gives
 $O(\sqrt{\eps n}+\log n)$ rounds on the block bases; a sound variant keeps sets of windows and is
 fast, in simulation, on a base where the two iterations are slow. In the ideal model of the latch, layered
 designs with independent reads forget their input from noise $0.455$ on, while the design of
@@ -109,8 +112,8 @@ $\mathrm P\subseteq\mathrm{BPNC}$.
 
 Sections~\ref{sec:adaptive}--\ref{sec:table} are about the upper end and the two
 iterations: a barrier against adaptive adversaries, a two-valued iteration that is never slower,
-bounds below $3/4$ for fixed-distance and ordered bases, a bound from noise $0.455$ on for
-fixed-distance bases with a large distance (Section~\ref{sec:rows}), a base on which the expected number of
+bounds below $3/4$ for fixed-distance and ordered bases, bounds for fixed-distance bases with a large distance, from noise $0.22$ on and, given one
+estimate about one model, at every noise level (Sections~\ref{sec:rows}--\ref{sec:rowsall}), a base on which the expected number of
 dependency chains grows exponentially at noise $0.72$, short pointers, lower bounds on random
 block bases with the exact level $4/9$ for the pruned iteration, a proof that the relevance-pruned
 iteration is fast on every base above noise $0.7288$ (Section~\ref{sec:allbases}), and a table
@@ -7151,6 +7154,295 @@ of one shift. This gives
 With~\eqref{eq:rowsearly} for $m=m_1\ge R$ at the level $t+R\ge t_0+m_1$, and with $m_0$, then
 $\lambda$, then $H_0$ large, we get $a_t\le\vartheta\max_{1\le j\le m_1}a_{t-j}$ for
 $t\ge t_0+m_1$ with $\vartheta<0.9995$, and the proof ends as that of Theorem~\ref{thm:rows}.
+
+\subsection{Every noise level, given one estimate about one model}\label{sec:rowsall}
+
+Theorem~\ref{thm:rowsR} needs an inequality between two consecutive rows above an
+\emph{arbitrary} input row. At small noise this fails for the rows we can compute: with four rows
+at noise $0.02$ there are input rows above which the open count of the top rows still grows
+(the exploration notes, \texttt{every\_noise}). In the instance the input row is never arbitrary.
+Every position is open at level $0$, so the open positions of a row at level $t$ are what is
+left, $t$ rows higher, of a row in which every position was open. This subsection shows that an
+estimate about such a tower, at a single depth, gives logarithmically many rounds. We cannot prove
+the estimate; it holds in simulation (Remark~\ref{rem:rowsall}).
+
+\begin{definition}[the open tower]\label{def:opentower}
+Let $0<\eps\le1$ and $0<d\le1$. The cells are the pairs $(r,c)$ of integers with $r\ge0$.
+Independently, every cell with $r\ge1$ keeps its pointer with probability $1-\eps$, reads the
+pair $(1,0)$ with probability $\eps d$ (it is then \emph{firm}), and reads the pair $(0,0)$ with
+probability $\eps(1-d)$; a cell that keeps its pointer reads the pair of $(r-1,c)$. Every cell of
+row $0$ holds the pair $(0,1)$. For $r\ge1$ the pair of $(r,c)$ is the pair of $(r,c-1)$ after
+it has read (as in Definition~\ref{def:tworow}). A pair that reads $(1,0)$ becomes $(0,0)$
+whatever it was, and almost surely every row has a firm cell to the left of any given cell; so
+every row is determined from the nearest firm cell on the left. Let $p_s(\eps,d)$ be the
+probability that the pair of $(s,0)$ is open.
+\end{definition}
+
+\noindent In a read, $f(v,1,b,w)$ does not depend on $v$, $f(v,o,b,1)$ does not depend on $b$, and
+a closed result has a value that is determined by the closed inputs (it is $0$ when $b=1$). So the
+statuses in the rows $r\ge1$, and the values of the closed pairs there, do not depend on the
+values chosen for row $0$, and $p_s(\eps,d)$ is also the probability that $(s,0)$ is open when
+row $0$ is open with any values. For $0<d'\le1$ let $G_1,G_2,\dots$ be independent with
+$\PP[G_k\ge m]=(1-\eps d')^m$ for the integers $m\ge0$, and $\Xi_s(d')=G_1+\dots+G_s$.
+
+\begin{lemma}[one scale]\label{lem:onescale}
+For $s,t\ge1$,
+\[
+p_{t+s}(\eps,d)\le p_t(\eps,d)\sum_{m\ge0}\min\bigl\{p_s(\eps,d),\,\PP[\Xi_s(d)\ge m]\bigr\}.
+\]
+So if the sum is at most $1/2$ for one $s$, then $p_t(\eps,d)\le2^{2-t/s}$ for every $t$.
+\end{lemma}
+
+\begin{proof}
+Put $c_0=0$. For $0\le k<s$ let $e_k$ be the largest $c\le c_k$ for which $(t+s-k,c)$ is firm,
+and $c_{k+1}=e_k+1$. In row $t+s-k$ the pairs in the columns $[c_k,0]$ depend only on the cells
+of that row in the columns $[e_k,0]$ and on the pairs of row $t+s-k-1$ in the columns
+$[c_{k+1},0]$, since the firm cell $e_k$ reads no target. So the pair of $(t+s,0)$ is a function of
+the cells of the rows $t+1,\dots,t+s$ and of the pairs of row $t$ in the columns $[c_s,0]$. The
+numbers $c_k-e_k$ are independent with the law of $G_1$ for the density $d$ (each counts the
+non-firm cells from column $c_k$ leftwards, in a row that the earlier numbers have not looked
+at), and $-c_s=\sum_k(c_k-e_k-1)$, so $-c_s\le\Xi:=\sum_k(c_k-e_k)$, which has the law of
+$\Xi_s(d)$.
+
+If the pairs of row $t$ in the columns $[c_s,0]$ are all closed, then so is the pair of $(t+s,0)$,
+by induction, since $f(v,0,b,0)=0$ and a firm cell gives $(0,0)$. Let $\pi'$ be the pair of
+$(t+s,0)$ when row $t$ is replaced by open pairs; it is open whenever the true one is, because $f$
+is nondecreasing in its status arguments, and it is open with probability $p_s(\eps,d)$. The
+cells of the rows above $t$ are independent of the pairs of row $t$, and $(t,c)$ is open with
+probability $p_t(\eps,d)$ for every $c$. Hence
+\[
+p_{t+s}\le\sum_{m\ge0}\PP\bigl[\pi'\text{ open},\ \Xi\ge m\bigr]\,p_t
+\le p_t\sum_{m\ge0}\min\bigl\{p_s,\PP[\Xi_s(d)\ge m]\bigr\}.
+\]
+Replacing a row by open pairs can only open more pairs, so $p_t$ does not increase in $t$. If
+the sum is at most $1/2$, then $p_{ks}\le2^{1-k}$ for $k\ge1$ and
+$p_t\le p_{\lfloor t/s\rfloor s}\le2^{2-t/s}$.
+\end{proof}
+
+\noindent The estimate we need is the following, with $\ell_4,\mu_4$ the numbers of
+Lemma~\ref{lem:fddens}.
+
+\smallskip
+\noindent\textbf{Hypothesis $\mathrm H(\eps)$.} There are an integer $s\ge1$ and a number
+$0<\eta<\ell_4/4$ such that
+\[
+\beta^*_s:=\sum_{m\ge0}\min\bigl\{p^*_s,\ \PP[\Xi_s(\ell_4-2\eta)\ge m]\bigr\}\le\frac14,
+\qquad p^*_s:=\sup\bigl\{p_s(\eps,d):\ \ell_4-\eta\le d\le\mu_4+\eta\bigr\}.
+\]
+
+\begin{theorem}[fixed-distance bases, every noise level given $\mathrm H(\eps)$]\label{thm:rowsall}
+Let $0<\eps<1$ and assume $\mathrm H(\eps)$. There are constants $H_0$, $A$ and $B$ such that for
+every $H\ge H_0$ and every $n\ge2$, with probability at least $1-3/n$, the relevance-pruned
+iteration on $S_\eps(j^H)$ finishes within $A\ln(n+1)+B$ rounds, and the prefix--Jacobi iteration
+within one round more.
+\end{theorem}
+
+\begin{corollary}\label{cor:rowsall}
+Let $0<\eps<1$ and assume $\mathrm H(\eps)$. There is a constant $C$ such that for every $H\ge1$
+and every $n\ge2$, with probability at least $1-3/n$, the relevance-pruned iteration on
+$S_\eps(j^H)$ finishes within $C\ln^3(n+1)$ rounds.
+\end{corollary}
+
+\begin{proof}
+For $H\ge H_0$ this is Theorem~\ref{thm:rowsall}. For $H<H_0$ every pointer of $j^H$ is $i-H\ge
+i-H_0$ or $0$, so Theorem~\ref{thm:short} with $R=\max(H_0,2)$ applies; take the larger constant.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:rowsall}]
+Fix $\eps$, and $s$, $\eta$ as in $\mathrm H(\eps)$. All constants below depend on $\eps$, $s$ and
+$\eta$ only. Put $d_*=\ell_4-2\eta$, $d_1=\ell_4-3\eta/2$, $\theta_1=1-d_*/d_1\in(0,1)$, $q_*=\eps d_*$ and
+$\Xi=\Xi_s(d_*)$. Let $L\ge1$ be an integer with $\EE[(\Xi-L+1)^+]\le1/32$, put $V=s(\EE\Xi+2)$ and
+$\delta=\min\bigl(\eta,\,1/200,\,1/(32\eps LV)\bigr)$.
+
+\emph{Step 0.} We use Steps~0 and~1 of Subsection~\ref{sec:rows} with this $\delta$ (the
+index $4$ in Lemma~\ref{lem:fddens} is the one of $\ell_4,\mu_4$, not our $s$) and with these
+changes. As in the proof of Theorem~\ref{thm:rowsR}, we use the pair $(c_0,0)$ of
+Lemma~\ref{fact:densall} with $0<c_0<\min(\varpi(\eps),1/4)$ in place of $(1/4,0)$, so that $\mathsf T$
+is defined with $c_0$ and $r_0=1-c_0\eps$. Further $m_0\ge4(s+3)/\delta$, $m_1=K_d+m_0+s+4$,
+$A_1=t_0+m_1H$, $\Gamma^*_i=\{\mathsf T>i\}\cap\Gamma^\circ_{i-(s+2)H}$, and~\eqref{eq:rowslate}
+holds with $(s+3)H$ in place of $3H$, with the same proof, since $(s+3)H/(m_0H)\le\delta/4$ and
+$1/3-\delta-1/13>1/4>c_0$. The weights $\nu_i=i^{-\lambda}$, the numbers $u_t(i)$, $a_t$, $q_t(g)$,
+the sources,~\eqref{eq:rowsq},~\eqref{eq:rowssource} and~\eqref{eq:rowsearly} are as there; their
+proofs use only that the events $\Gamma^*_i$ decrease in $i$, lie in $\cF_{i-1}$ and are contained
+in $\{\mathsf T>i\}$, and that $(\pi_g,\rho_g)$ has its usual law given $\cF_{g-1}$.
+Since $I^{t+1}\le I^t$, the numbers $a_t$ and $q_t(g)$ do not increase in $t$.
+
+\emph{Step 1: firm gates.} Realise $S_\eps(j^H)$ with independent $\pi_g$, Bernoulli with mean
+$\eps$, and $U_g$, $V_g$, uniform on $(0,1]$, for $g\ge1$. If $\pi_g=1$ and $U_g<\psi_{g-1}$, let
+$\rho_g$ be the $\lceil V_gO_{g-1}\rceil$-th position $p<g$ with $x_p=1$, counted from $p=0$; if
+$\pi_g=1$ and $U_g\ge\psi_{g-1}$, let $\rho_g$ be uniform among the positions $p<g$ with $x_p=0$,
+chosen with further independent randomness (position $0$ holds a one and, for $g\ge2$,
+position $1$ a zero). Let $\cF_g$ be generated by these variables for the gates up to $g$; it
+contains the trace up to $g$. Given $\cF_{g-1}$ the position $\rho_g$ is uniform on
+$\{0,\dots,g-1\}$, because a fraction $\psi_{g-1}=O_{g-1}/g$ of these positions hold ones; so this
+is the $\eps$-smoothing, $(\pi_g,\rho_g)$ has its usual law given $\cF_{g-1}$, and
+$x_{\rho_g}=\ind[U_g<\psi_{g-1}]$. Call gate $g$ \emph{firm} if $\pi_g=1$, $U_g<d_1$ and
+$V_g\le1-\theta_1$. Whether $g$ is firm is independent of $\cF_{g-1}$ and has probability
+$\eps d_1(1-\theta_1)=q_*$. If $\psi_{g-1}>d_1$ and $\theta_1O_{g-1}\ge1$, a firm gate reads a one,
+at a position whose rank among the ones below $g$ is at most $\lceil(1-\theta_1)O_{g-1}\rceil\le
+O_{g-1}-1$; so it is not $g-1$, the gate is not a NOT gate, and it is a reset.
+
+\emph{Step 2: one late position.} Let $t\ge t_0$, $A_1<i\le n$, $b=i-(s+2)H$,
+$h=\lfloor H/(2s+2)\rfloor$ and $E=\Gamma^\circ_b\cap\{\mathsf T>g_1\}\in\cF_b$, and let $H\ge H_0$
+with $H_0\ge4/\theta_1$ so large that $s(h+1)<H/2$. Since $t_0+K_dH\ge g_1$, we have $b\ge g_1+(m_0+2)H$. On $E$,
+by $\Gamma^\circ_b$ and the version of~\eqref{eq:rowslate}: $\mathsf T>i$,
+$\ell_4-\delta\le\psi_{g}\le\mu_4+\delta$ for $g_1\le g\le i$, and
+$|\psi_{g-1}-\psi_{i-sH}|\le\delta/2$ for $b<g\le i$. For $g_1<g\le i$ this gives
+$\psi_{g-1}\ge\ell_4-\delta>d_1$ and $\theta_1O_{g-1}\ge\theta_1g/4\ge\theta_1H/4\ge1$, so every firm
+gate in $(g_1,i]$ is a reset on $E$. Also $\Gamma^*_i\subseteq E\subseteq\Gamma^*_p$ for every $p\le i$,
+since $\Gamma^\circ_c$ decreases in $c$; so $u_{t+s}(i)\le\PP[I^{t+s}_i=1,E]$.
+
+\emph{Chains.} By Lemma~\ref{lem:rowstatus}, if $I^{t'}_z=1$ there is a gate $k\le z$ with no
+reset in $(k,z]$ and $I^{t'-1}_{\jt_k}=1$. Starting from $I^{t+s}_i=1$ and using this $s$ times
+gives $z_0=i$ and, for $0\le j<s$, gates $k_j\le z_j$ with no reset in $(k_j,z_j]$,
+$z_{j+1}=\jt_{k_j}$ and $I^{t+s-j-1}_{z_{j+1}}=1$. Step $j$ is \emph{kept} if $\pi_{k_j}=0$, so that
+$z_{j+1}=k_j-H$; otherwise $k_j$ is a source at level $t+s-j-1$. Its \emph{length} is
+$l_j=z_j-k_j$. On $E$ no gate of $(k_j,z_j]\cap(g_1,i]$ is firm.
+
+Let $J$ be the first step that is not both kept and short ($l_J<h$), if there is one.
+
+\emph{(L) Step $J$ exists and $l_J\ge h$.} Then $k_J$ is a source at level $t+s-J-1$, or step $J$ is kept and $I^{t'}_p=1$ for
+$p=k_J-H$ and $t'=t+s-J-1$. In either case the event at $k_J$, together with $\Gamma^*_{k_J}$ or
+$\Gamma^*_p$ (which contain $E$), lies in $\cF_{k_J}$, while the gates of
+$W=\bigcup_{j\le J}(k_j,z_j]\cap(g_1,i]$ are above $k_J$, so they are independent of it and none
+of them is firm with probability $(1-q_*)^{|W|}$. Given $l_0,\dots,l_{J-1}<h$ and $k_J$, the chain
+is fixed. If $k_J\ge g_1$, then $|W|=\sum_{j\le J}l_j=:m\ge h$, and the sequences of lengths with
+sum $m$ number $\binom{m+J}{J}$. If $k_J<g_1$, then $|W|\ge z_J-g_1\ge i-sH-g_1$. So, with
+\eqref{eq:rowssource},
+\begin{multline*}
+\PP[\text{(L)},E]\le\sum_{J<s}\sum_{m\ge h}\binom{m+J}{J}(1-q_*)^m
+\bigl(u_{t+s-J-1}(i-(J+1)H-m)+\eps\,q_{t+s-J-1}(i-JH-m)\bigr)\\
++\sum_{J<s}q_*^{-J}(1-q_*)^{i-sH-g_1}\sum_{p<g_1}\bigl(u_{t+s-J-1}(p)+\eps\,q_{t+s-J-1}(p)\bigr),
+\end{multline*}
+where the factor $q_*^{-J}$ bounds the sum over the lengths $l_0,\dots,l_{J-1}$.
+
+\emph{(C) Otherwise.} Then every step before $J$ is kept and short, and step $J$, if it exists,
+is a short source step. Put $c_0=i$ and, for $0\le j<s$, let $e_j$ be the largest firm gate in
+$[c_j-h,c_j]$, or $e_j=c_j-h-1$ if there is none, and $c_{j+1}=e_j+1-H$. Let
+$Z=\bigcup_{j<s}[e_j,i-jH]$, a set of gates; the level of the gates in $[e_j,i-jH]$ is $t+s-j$.
+Since $s(h+1)<H/2$, these $s$ intervals are disjoint and all their gates exceed $i-sH$. On $E$, by
+induction, $c_j\le z_j\le i-jH$ as long as the steps are kept and short: the last reset at or below
+$z_j$ is at most $k_j$, and so is $z_j-h$; a firm $e_j$ is a reset in $[c_j-h,z_j]$, and a firm
+gate has $\pi=1$; so $k_j\ge e_j$, with $k_j>e_j$ if step $j$ is kept, and $z_{j+1}=k_j-H\ge c_{j+1}$.
+So if step $J$ exists, $k_J\in[e_J,i-JH]\subseteq Z$ is a source at the level below its own. If
+not, all steps are kept and short, and $I^t_z=1$ for $z=z_s\in[c_s,i-sH]$. Define
+pairs $(\tilde x_z,\tilde I_z)$ for $z\in Z$ in increasing order: $z$ starts from the pair of $z-1$
+if $z-1\in Z$ and from $(0,1)$ otherwise, and reads the pair of $z-H$ if $\pi_z=0$ and $z-H\in Z$,
+the pair $(0,1)$ if $\pi_z=0$ and $z-H\notin Z$, the pair $(\ind[U_z<\psi_{z-1}],1)$ if $z$ is a
+source at the level below its own, and $(\ind[U_z<\psi_{z-1}],0)$ otherwise. For a read, if
+$o\le\tilde o$, with $v=\tilde v$ when $\tilde o=0$, and likewise for the read pairs, then the
+results compare in the same way; this is a check of the four cases of $f$. With
+Lemma~\ref{lem:rowstatus} and induction over $Z$ this gives $I^{t+s}_i\le\tilde I_i$. Let $\hat I$
+be defined in the same way, but with every source read as $(\ind[U_z<\psi_{z-1}],0)$. Where
+$\tilde I$ and $\hat I$ differ, the left neighbour or the read differs; a firm gate that is not a
+source gives $(0,0)$ in both; so following the differences back from $i$ ends at a source in $Z$.
+Hence case~(C) implies (C1) some gate of $Z$ is a source at the level below its own, or (C2)
+$\hat I_i=1$ and $I^t_z=1$ for some $z\in[c_s,i-sH]$ (when no gate of $Z$ is a source,
+$\hat I=\tilde I$, and $\tilde I_i\ge I^{t+s}_i=1$).
+
+\emph{(C1).} Whether $g\in Z$ depends only on the firm gates above $g$ (a firm $g$ that is
+reached is $e_j\in Z$). So it is independent of $\cF_g$, and, by translation
+invariance, its probability $\zeta(i-g)$ depends only on $i-g$ and $\sum_{k\ge0}\zeta(k)\le V$. By
+\eqref{eq:rowssource}, case~(C1) has probability at most $\sum_{g\le i}\zeta(i-g)\,\eps\,q_t(g)$.
+
+\emph{(C2).} The event $E$ and the pairs of the positions $z\le i-sH$ are
+$\cF_{i-sH}$-measurable, while $\hat I_i$ and $i-sH-c_s$ depend only on $\pi_z$, $U_z$, $V_z$ and
+$\psi_{z-1}$ for gates $z>i-sH$. Couple $\hat I$ with the open tower at density $d=\psi_{i-sH}$
+(Definition~\ref{def:opentower}): for $0\le j<s$ and $c>-H/2$, cell $(s-j,c)$ of the tower uses the
+$\pi$ and $U$ of gate $i-jH+c$, a cell being firm in the tower if $U<d$; all other cells of the
+tower get fresh independent variables. A firm gate is firm in the tower, since $d_1<d$; so, by
+induction over the rows, the cells that the pair of $(s,0)$ depends on (those of the proof of
+Lemma~\ref{lem:onescale}) go with gates of $Z$, unless some $e_j=c_j-h-1$, which has probability at
+most $s(1-q_*)^h$. A gate that is firm in the tower reads a one in $\hat I$ unless $U_z$ lies
+between $d$ and $\psi_{z-1}$, and then gives $(0,0)$ in both, whether or not it is a NOT gate. So
+$\hat I_i$ equals the pair of $(s,0)$ in the tower unless that happens or some gate of $Z$ has
+$\pi_z=1$ and $U_z$ between $d$ and $\psi_{z-1}$. A gate $z>e_j$ lies in $Z$ according to the firm
+gates above it, so, as in~(C1), this has probability at most $\zeta(i-z)\,\eps\delta/2$ for each
+$z$, and at most $\eps\delta V$ in all. Also $i-sH-c_s=\sum_j(c_j-e_j-1)$ is at most $\Xi$ in law. Since
+$d\in[\ell_4-\delta,\mu_4+\delta]$ and $\delta\le\eta$, on $E$, for $m\ge0$,
+\begin{multline*}
+\varphi_m:=\PP\bigl[\hat I_i=1,\ i-sH-c_s\ge m\bigm|\cF_{i-sH}\bigr]\\
+\le\min\bigl\{p^*_s,\PP[\Xi\ge m]\bigr\}+\min\bigl\{x,\PP[\Xi\ge m]\bigr\},
+\qquad x=\eps\delta V+s(1-q_*)^h .
+\end{multline*}
+So case~(C2) has probability at most $\sum_{m\ge0}u_t(i-sH-m)\bar\varphi_m$, where $\bar\varphi_m$
+is the right side, and $\sum_m\bar\varphi_m\le\beta^*_s+Lx+\EE[(\Xi-L+1)^+]$.
+
+\emph{Step 3: the recursion.} Choose $H_0$ also so large that, with $h_0=\lfloor H_0/(2s+2)\rfloor$,
+$s(1-q_*)^{h_0}\le1/(32L)$, $sq_*^{-s}\PP[\Xi\ge h_0]\le1/64$ and
+$sq_*^{-s-1}(1-q_*)^{(m_0+4)H_0}\le1/64$; and choose
+$\lambda\ge32\eps\bigl(2sq_*^{-s-1}+V+m_1(1+m_1K_r)\bigr)$. Let $H\ge H_0$ and $t_1\ge t_0+m_1$, put
+$t=t_1-s\ge t_0$, multiply the bounds of Step~2 by $\nu_i$ and add over $A_1<i\le n$. Every position
+on the right is at most $i$, so $\nu_i$ is at most its weight, and for each fixed shift ($J$ and
+$m$, or $m$, or $i-g$) every position occurs at most once. We use~\eqref{eq:rowsq},
+$a_{t'}\le a_t$ and $q_{t'}\le q_t$ for $t'\ge t$, and
+$\binom{m+J}{J}(1-q_*)^mq_*^{J+1}=\PP[\Xi_{J+1}(d_*)=m]$ with $\Xi_{J+1}(d_*)\le\Xi$ in law.
+For the second line of (L), $\sum_{p<g_1}(u_{t'}(p)+\eps q_{t'}(p))\le\nu_{g_1}^{-1}(1+\eps/\lambda)a_t$
+and $\sum_{i>A_1}\nu_i(1-q_*)^{i-sH-g_1}\le\nu_{g_1}q_*^{-1}(1-q_*)^{A_1-sH-g_1}$, with
+$A_1-sH-g_1\ge(m_0+4)H$. This gives
+\[
+\sum_{A_1<i\le n}\nu_iu_{t_1}(i)\le\Bigl(sq_*^{-s}\PP[\Xi\ge h]+sq_*^{-s-1}(1-q_*)^{(m_0+4)H}\Bigr)
+\Bigl(1+\frac\eps\lambda\Bigr)a_t+\frac{\eps V}{\lambda}a_t+\Bigl(\frac14+\frac1{16}+\frac1{32}\Bigr)a_t .
+\]
+By~\eqref{eq:rowsearly} with $m=m_1$, since $A_1=t_0+m_1H$,
+\[
+\sum_{t_0<i\le A_1}\nu_iu_{t_1}(i)\le\frac{\eps m_1(1+m_1K_r)}{\lambda}\max_{1\le j\le m_1}a_{t_1-j}.
+\]
+Adding, and using $s\le m_1$ and the choices of $H_0$ and $\lambda$,
+$a_{t_1}\le\frac12\max_{1\le j\le m_1}a_{t_1-j}$ for $t_1\ge t_0+m_1$. Since $a_t<1$, this gives
+$a_{t_1}\le2^{-\lfloor(t_1-t_0)/m_1\rfloor}$ for $t_1\ge t_0$, and the proof ends as that of
+Theorem~\ref{thm:rows}, with $\vartheta=1/2$.
+\end{proof}
+
+\begin{remark}[the evidence for $\mathrm H(\eps)$, and what it is]\label{rem:rowsall}
+\begin{enumerate}[label=(\roman*),leftmargin=2.4em]
+\item \emph{Simulation.} At noise $0.2$ the density range of Lemma~\ref{lem:fddens} is
+$[\ell_4,\mu_4]=[0.334,0.483]$. With $8\cdot10^6$ cells per row, the open fraction of the open
+tower at depth $300$ is $1.0\cdot10^{-5}$ at $d=0.334$ ($80$ open cells; $5.9\cdot10^{-5}$ at depth
+$240$; the $80$ cells lie in about $17$ runs), and $1.4\cdot10^{-6}$ at depth $240$ at $d=0.483$.
+With $\eta=0.01$ the cone has $\EE\Xi_{300}(\ell_4-2\eta)\approx4.5\cdot10^3$, so $\beta^*_{300}$ is
+about $0.05$ to $0.06$, below $1/4$, provided that $p_{300}(0.2,d)$ is largest near the lower end
+of the density range and changes little between $d=0.334$ and $\ell_4-\eta=0.324$, as the
+simulations at the two ends and at $d=0.40$ suggest. At noise $0.1$ and $0.05$ the open fraction
+decays by a factor $e^{-\kappa\eps^2}$ per row, with $\kappa$ between $0.95$ (at $d=1/3$) and
+$1.48$ (at $d=1/2$), and the open cells form runs of mean length about $2.1\,\eps^{-1/2}$. Since
+$\EE\Xi_s$ grows like $s/\eps$, $\mathrm H(\eps)$ needs $\kappa\eps^2s$ of order $\ln(1/\eps)$, and
+whether it holds there depends on the prefactor of the decay; we have not checked it below
+noise $0.2$.
+Programs: \texttt{allopen.c}, \texttt{pca.c} and \texttt{onecopy2.c} in
+\texttt{verification/exploration/every\_noise}; this is evidence, not a proof. For $\eps\ge0.22$
+the theorem holds without the hypothesis (Lemma~\ref{rem:rows4}).
+\item \emph{What $p_s$ is.} In the coordinates $y=x\oplus((r+c)\bmod2)$ every cell takes the
+minimum of two inputs or the maximum, by the colour of the cell, and a resampled read enters as a
+fixed value. So the open tower is a monotone system, and $(s,0)$ is open exactly when its value
+differs between the towers that start from all $y=1$ and from all $y=0$ with the same noise.
+Read along the diagonals $r+c$, it is a one-sided one-dimensional cellular automaton in which
+every site takes the minimum (at even times) or the maximum (at odd times) of its own value and
+that of its left neighbour, the latter resampled with probability $\eps$; $p_s$ is the influence
+of a fixed boundary on the site at distance $s$. Without noise there are no firm cells and a
+pair that reads an open pair from an open pair is open, so $p_s=1$; on the rows that the dynamics
+produces, a single resampled read changes one site for one step, and only two adjacent ones
+change the configuration for good. This is why the decay is of order $\eps^2$, and why a
+proof has to follow the open runs over about $\eps^{-2}$ rows.
+\item \emph{Why not potentials.} In the same model the open count of a row is a martingale to
+first order in $\eps$, up to terms of order $\eps(1-2d)$ at domains of length $3$; above an
+arbitrary input these terms can win against the second-order decay for every fixed number of rows,
+while along the open tower they are about $3\%$ of it (exploration notes). The hypothesis is
+about the open tower only, and so it avoids them.
+\end{enumerate}
+\end{remark}
+
+\begin{conjecture}\label{conj:rowsall}
+For every $0<\eps<1$ there are $C,\kappa>0$ such that $p_s(\eps,d)\le Ce^{-\kappa s}$ for all
+$s\ge1$ and all $d\in[1/4,3/4]$. (Then, with $M=2\EE\Xi_s(\ell_4-2\eta)$,
+$\beta^*_s\le Mp^*_s+\EE[(\Xi_s(\ell_4-2\eta)-M+1)^+]$ tends to $0$, because $\Xi_s$ is a sum of
+$s$ independent geometric variables; so $\mathrm H(\eps)$ holds. The simulations suggest $\kappa$ of
+order $\eps^2$.)
+\end{conjecture}
+
+\noindent With Corollary~\ref{cor:rowsall}, the conjecture would make the smoothing of every
+fixed-distance base solvable in $O_\eps(\log^3n)$ rounds at every positive noise level, uniformly in
+the distance, and in $O_\eps(\log n)$ rounds once the distance is large.
 
 \section{All bases: at noise \texorpdfstring{$0.72$}{0.72} the expected number of chains can grow}\label{sec:barrier}
 
