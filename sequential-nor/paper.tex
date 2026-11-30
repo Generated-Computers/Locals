@@ -6857,7 +6857,7 @@ does not extend to several distances as it stands.
 The argument of Subsection~\ref{sec:rows3} works for every number of rows. We state it once for
 $R$ rows; then the only input for a
 given $R$ is a computation. For $R=3$ this is Theorem~\ref{thm:rows3}; for $R=4$ the computation
-reaches noise $0.25$ so far (Lemma~\ref{rem:rows4}).
+reaches noise $0.22$ (Lemma~\ref{rem:rows4}).
 
 \begin{definition}[the $R$-row chain]\label{def:rrow}
 Let $R\ge2$. A state is $(x^1,o^1,\dots,x^R,o^R)$; it is closed if $o^1=\dots=o^R=0$. In a step
@@ -6885,20 +6885,20 @@ $A\ln(n+1)+B$ rounds, and the prefix--Jacobi iteration within one round more.
 \end{theorem}
 
 \begin{lemma}[four rows]\label{rem:rows4}
-Potentials for four rows exist at every $\eps$ with $0.25\le\eps\le0.30$. Hence, by
+Potentials for four rows exist at every $\eps$ with $0.22\le\eps\le0.30$. Hence, by
 Theorem~\ref{thm:rowsR}, the statement of Theorem~\ref{thm:rows3} holds for every $\eps$ with
-$0.25\le\eps<1$.
+$0.22\le\eps<1$.
 \end{lemma}
 
 \begin{proof}
 By computation, as for Lemma~\ref{lem:rows3cert}. The program \texttt{rows4\_check.c} has the
 check, the arithmetic and the cover of \texttt{rows\_check.c}, for the chain of four rows. The
-run \texttt{rows4\_check 0.25 0.30 0.999 8 0.004 0.016} prints \texttt{PROVED}, with $120$ boxes
+runs \texttt{rows4\_check 0.22 0.25 0.999 8 0.004 0.016} and
+\texttt{rows4\_check 0.25 0.30 0.999 8 0.004 0.016} print \texttt{PROVED}, with $80$ and $120$ boxes
 (Section~\ref{sec:checks}).
 \end{proof}
 
-\noindent A run for $[0.22,0.25]$ had not finished when this was written; its first interval,
-$[0.22,0.22375]$, is proved. In the ideal model the ratios of Remark~\ref{rem:rows3}(ii) for four
+\noindent In the ideal model the ratios of Remark~\ref{rem:rows3}(ii) for four
 rows are $0.912$, $0.941$, $0.957$ and $0.966$ at noise $0.30$, $0.25$, $0.22$ and $0.20$.
 
 \noindent The rest of this subsection proves Theorem~\ref{thm:rowsR}. Fix $R$ and $\eps$. All
@@ -12440,8 +12440,8 @@ periodic rows found the largest ratio $0.947$ at noise $0.30$. Their programs ar
 check fails, the linear inequality that the check evaluated there. The proof part is unchanged.
 The run \texttt{rows4\_check 0.25 0.30 0.999 8 0.004 0.016} prints \texttt{PROVED}, with $13$
 intervals of noise levels and $120$ boxes; the largest absolute value of a potential is $2.45$.
-The run \texttt{rows4\_check 0.22 0.25 0.999 8 0.004 0.016} was still going when this was written;
-its first interval $[0.22,0.22375]$ is proved, with $10$ boxes. The referee below read the
+The run \texttt{rows4\_check 0.22 0.25 0.999 8 0.004 0.016} prints \texttt{PROVED}, with $8$
+intervals of noise levels and $80$ boxes. The referee below read the
 subsection before these runs ended; it did not read \texttt{rows4\_check.c}, whose proof part is
 that of \texttt{rows3\_check.c}. A separate automated referee read Subsection~\ref{sec:rowsR} with
 the instruction to find an error. It found none, and six places to repair, which are repaired:

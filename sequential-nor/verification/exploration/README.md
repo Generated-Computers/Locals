@@ -62,8 +62,7 @@ of period 8 and hill climbing at period 24 to 30, with d = 0.338 (0.3345 from no
 | 0.10 | | 1.075 | 1.001 |
 
 This led to Theorem 164 (three rows, proved from noise 0.30 on) and to Theorem 167 (any number of
-rows, given the computation). With four rows the theorem holds from noise 0.25 on (Lemma 168); a run for
-[0.22, 0.25] was still going.
+rows, given the computation). With four rows the theorem holds from noise 0.22 on (Lemma 168).
 
 ### A weighted count (`more_rows/per3w.c`)
 
