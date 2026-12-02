@@ -588,7 +588,7 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     TG = 1024 if D >= 1024 else 256 if D >= 256 else 32
     assert TG % rank == 0, (TG, rank)
     state, taps, res = conv if conv is not None else (_zero(_F32), _zero(_F32), None)
-    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(x.dtype), _zero(x.dtype))
+    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(_F32), _zero(_F32))
     T, OT = x.dtype, x.dtype if norm_w is not None else _F32
     out = _kernel("mix", ["x", "blocks", "queries", "state", "taps", "res", "messages", "down", "forget", "gain", "norm_w", "prm"],
                   ["out", "partial", "resid", "new_state"], _MIX_SRC)(
@@ -826,10 +826,11 @@ class _Consts:
         self.attn_gates = self.mlp_gates = None
         if hasattr(layer, "q_message_gate"):
             def stack(gates):
-                gt = gates[0].down_proj.weight.dtype
+                # Keep forget/gain in float32 (matching inkling2_loop.cast_predicate) to avoid precision loss,
+                # transposed to (n, rank, D) so _MIX_SRC reads them contiguously across D.
                 return (mx.stack([g.down_proj.weight for g in gates]),
-                        mx.contiguous(mx.stack([g.forget_gate_proj.weight.astype(gt).T for g in gates])),
-                        mx.contiguous(mx.stack([g.message_gate_proj.weight.astype(gt).T for g in gates])))
+                        mx.contiguous(mx.stack([f32(g.forget_gate_proj.weight).T for g in gates])),
+                        mx.contiguous(mx.stack([f32(g.message_gate_proj.weight).T for g in gates])))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
         self.router_w, self.router_b = f32(layer.mlp.gate.weight), f32(layer.mlp.gate.e_score_correction_bias)
