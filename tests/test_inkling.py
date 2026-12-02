@@ -844,3 +844,73 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_the_draft_is_the_one_its_unquantized_head_makes(monkeypatch):
+    """8-bit folded Markov head with fused Metal step/reduce+GRU matches float32 reference with active softcap."""
+    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+    m = _model(seed=11, experts="q", fused=False, draft=True)
+    m.lm_head.weight = (m.lm_head.weight * 8.0).astype(mx.bfloat16)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    m.mtp.softcap = 5.0
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    assert m.mtp._fold[1] is not None
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(8)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    d, own = m.mtp, cache[len(cache) - 3:]
+    toks, probs = d.draft(7, own)
+    embed = m.model.language_model.embed(mx.array([[7]]))
+    x, residual = mx.concatenate([embed, mx.broadcast_to(d.mask_embed.astype(embed.dtype), (1, d.block - 1, embed.shape[-1]))], axis=1), None
+    for layer, entry in zip(d.layers, own):
+        x, residual = layer(x, residual, entry)
+    x = d.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1:]
+    head = d.markov_head
+    w = mx.dequantize(m.lm_head.weight, m.lm_head.scales, m.lm_head.biases,
+                      group_size=m.lm_head.group_size, bits=m.lm_head.bits).astype(mx.float32)
+    ctx, state = head.context(x, d.mix(own[0].ink_feats[:, -1:], -1, head.dflare_norm)), mx.zeros((1, 64), x.dtype)
+    prev, want_t, want_p = mx.array([7]), [], []
+    for i in range(d.block - 1):
+        state, latent = head.step(state, prev, ctx[:, i])
+        logits = m.lm_head(x[:, i]).astype(mx.float32) + head.hidden_out(latent).astype(mx.float32) @ w.T
+        logits = (d.softcap * mx.tanh(logits / d.softcap))[:, :120]
+        prev = mx.argmax(logits, axis=-1)
+        want_t.append(int(prev[0])), want_p.append(float(mx.softmax(logits, axis=-1).max()))
+    assert toks.tolist() == want_t and _close(probs, mx.array(want_p), 1e-2)
+    d.softcap = 0.0
+    _, uncapped_probs = d.draft(7, own)
+    assert float(mx.max(mx.abs(uncapped_probs - probs)).item()) > 0.05
+
+
+@pytest.mark.parametrize("rank", [64, 128])
+def test_markov_gpu_early_exit_matches_full_prefix(rank, monkeypatch):
+    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps (K=64 and fast K=128 paths)."""
+    monkeypatch.setitem(DRAFT, "markov_rank", rank)
+    m = _model(seed=15, experts="q", fused=False, draft=True)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(12)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    own = cache[len(cache) - 3:]
+    full_t, full_p = m.mtp.draft(7, own)
+    mx.eval(full_t, full_p)
+    ft, fp = full_t.tolist(), full_p.tolist()
+    min_cum = fp[0] * fp[1] * 0.999 if len(fp) >= 2 else 0.5
+    early_t, early_p = m.mtp.draft(7, own, min_p1=0.0, min_cum=min_cum)
+    mx.eval(early_t, early_p)
+    et, ep = early_t.tolist(), early_p.tolist()
+    cum = 1.0
+    for i, (t0, p0) in enumerate(zip(ft, fp)):
+        assert et[i] == t0 and abs(ep[i] - p0) < 1e-4
+        cum *= p0
+        if cum <= min_cum:
+            assert all(p == 0.0 for p in ep[i + 1:])
+            break
+    abort_t, abort_p = m.mtp.draft(7, own, min_p1=0.999999, min_cum=0.0)
+    mx.eval(abort_t, abort_p)
+    ap = abort_p.tolist()
+    if fp[0] <= 0.999999:
+        assert abs(ap[0] - fp[0]) < 1e-4 and all(p == 0.0 for p in ap[1:])
