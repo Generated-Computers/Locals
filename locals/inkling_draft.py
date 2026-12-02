@@ -38,6 +38,48 @@ template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
     return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
                   as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
 }
+
+struct Top1 { float z; float m; float s; int v; };
+
+inline Top1 top1_empty_() { return {-1e30f, -1e30f, 0.0f, 0}; }
+
+inline Top1 top1_push_(Top1 a, float z, int v, float scap) {
+    const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -10.0f, 10.0f)) : z;
+    if (!(a.s > 0.0f) || z > a.z || (z == a.z && v < a.v)) { a.z = z; a.v = v; }
+    if (!(a.s > 0.0f)) { a.m = lv; a.s = 1.0f; }
+    else if (lv > a.m) { a.s = fma(a.s, metal::precise::exp(a.m - lv), 1.0f); a.m = lv; }
+    else if (lv > a.m - 18.0f) { a.s += metal::fast::exp(lv - a.m); }
+    return a;
+}
+
+inline Top1 top1_merge_(Top1 a, Top1 b) {
+    if (!(b.s > 0.0f)) return a;
+    if (!(a.s > 0.0f)) return b;
+    if (b.z > a.z || (b.z == a.z && b.v < a.v)) { a.z = b.z; a.v = b.v; }
+    if (b.m > a.m) { a.s = fma(a.s, metal::precise::exp(a.m - b.m), b.s); a.m = b.m; }
+    else { a.s += b.s * metal::precise::exp(b.m - a.m); }
+    return a;
+}
+
+template <typename T>
+inline float2 gru_cell_(float dg, float dc, float do_, float cg, float cc, float co, float sj) {
+    const float g = float(T(sigmoid_(float(T(dg + cg)))));
+    const float c = float(T(metal::precise::tanh(float(T(dc + cc)))));
+    const float l = float(T(metal::precise::tanh(float(T(do_ + co)))));
+    return float2(g * sj + (1.0f - g) * c, l);
+}
+"""
+
+_MARKOV_STEP_TG_TAIL = """
+    threadgroup float tg_z[NSG], tg_m[NSG], tg_s[NSG];
+    threadgroup int tg_v[NSG];
+    if (lid == 0) { tg_z[sg] = acc.z; tg_m[sg] = acc.m; tg_v[sg] = acc.v; tg_s[sg] = acc.s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lid == 0) {
+        Top1 fin = top1_empty_();
+        for (int i = 0; i < NSG; i++) fin = top1_merge_(fin, {tg_z[i], tg_m[i], tg_s[i], tg_v[i]});
+        pz[tg] = fin.z; pm[tg] = fin.m; pv[tg] = fin.v; ps[tg] = fin.s;
+    }
 """
 
 # Single-pass quantized vocab delta + base + fold_bias + softcap + online (max, argmax, sum_exp).
@@ -48,12 +90,7 @@ _MARKOV_STEP_SRC = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
     if (cum_in[0] <= 0.0f || cum_in[0] <= prm[1]) {
-        if (sg == 0 && lid == 0) {
-            pz[tg] = -1e30f;
-            pm[tg] = -1e30f;
-            pv[tg] = 0;
-            ps[tg] = 0.0f;
-        }
+        if (sg == 0 && lid == 0) { pz[tg] = -1e30f; pm[tg] = -1e30f; pv[tg] = 0; ps[tg] = 0.0f; }
         return;
     }
     const int V = w_shape[0];
@@ -62,13 +99,12 @@ _MARKOV_STEP_SRC = """
     constexpr int WROW = BITS == 8 ? (K / 4) : (K / 8);
     constexpr int NW = (WROW + 31) / 32;
 
-    float4 lx0[NW];
-    float4 lx1[NW];
+    float4 lx0[NW], lx1[NW];
     float lx_sum[NW];
     UNROLL for (int c = 0; c < NW; c++) {
         const int wi = c * 32 + int(lid);
         if (wi < WROW) {
-            if (BITS == 8) {
+            if constexpr (BITS == 8) {
                 const int k0 = wi * 4;
                 lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
                 lx_sum[c] = lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w;
@@ -80,17 +116,11 @@ _MARKOV_STEP_SRC = """
                           + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w);
             }
         } else {
-            lx0[c] = float4(0.0f);
-            lx1[c] = float4(0.0f);
-            lx_sum[c] = 0.0f;
+            lx0[c] = float4(0.0f); lx1[c] = float4(0.0f); lx_sum[c] = 0.0f;
         }
     }
 
-    float best_z = -1e30f;
-    float best_m = -1e30f;
-    int best_v = 0;
-    float sum_e = 0.0f;
-
+    Top1 acc = top1_empty_();
     const int stride = NG * NSG;
     for (int v = int(tg * NSG + sg); v < V; v += stride) {
         const device uint* wp = w + size_t(v) * WROW;
@@ -101,7 +131,7 @@ _MARKOV_STEP_SRC = """
             const int wi = c * 32 + int(lid);
             if (wi < WROW) {
                 const uint u = wp[wi];
-                if (BITS == 8) {
+                if constexpr (BITS == 8) {
                     const int g = wi >> 4;
                     const float d4 = fma(float(u & 0xffu), lx0[c].x,
                                      fma(float((u >> 8) & 0xffu), lx0[c].y,
@@ -123,67 +153,12 @@ _MARKOV_STEP_SRC = """
             }
         }
         const float dot = simd_sum(part);
-        if (lid == 0) {
-            const float z = float(base_row[v]) + float(fold_bias[v]) + dot;
-            const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
-            if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) {
-                best_z = z;
-                best_v = v;
-            }
-            if (sum_e == 0.0f) {
-                best_m = lv;
-                sum_e = 1.0f;
-            } else if (lv > best_m) {
-                sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f);
-                best_m = lv;
-            } else {
-                sum_e += metal::precise::exp(lv - best_m);
-            }
-        }
+        if (lid == 0) acc = top1_push_(acc, float(base_row[v]) + float(fold_bias[v]) + dot, v, scap);
     }
-
-    threadgroup float tg_z[NSG];
-    threadgroup float tg_m[NSG];
-    threadgroup int tg_v[NSG];
-    threadgroup float tg_s[NSG];
-    if (lid == 0) {
-        tg_z[sg] = best_z;
-        tg_m[sg] = best_m;
-        tg_v[sg] = best_v;
-        tg_s[sg] = sum_e;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && lid == 0) {
-        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
-        int fv = 0;
-        for (int i = 0; i < NSG; i++) {
-            const float si = tg_s[i];
-            if (si == 0.0f) continue;
-            const float zi = tg_z[i], mi = tg_m[i];
-            const int vi = tg_v[i];
-            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) {
-                fz = zi;
-                fv = vi;
-            }
-            if (fs == 0.0f) {
-                fm = mi;
-                fs = si;
-            } else if (mi > fm) {
-                fs = fma(fs, metal::precise::exp(fm - mi), si);
-                fm = mi;
-            } else {
-                fs += si * metal::precise::exp(mi - fm);
-            }
-        }
-        pz[tg] = fz;
-        pm[tg] = fm;
-        pv[tg] = fv;
-        ps[tg] = fs;
-    }
-"""
+""" + _MARKOV_STEP_TG_TAIL
 
 # Fast 8-bit Markov vocab kernel for K % 128 == 0: 8 lanes/row (4 rows/simdgroup), 128-bit uint4 loads,
-# 3-xor sub-simdgroup reduce, and 4x parallel tanh/exp per simdgroup.
+# 3-xor sub-simdgroup reduce (uniform across each 8-lane row subgroup), and 4x parallel tanh/exp per simdgroup.
 _MARKOV_STEP_Q8_FAST_SRC = """
     const uint tg = threadgroup_position_in_grid.x;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -212,14 +187,12 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                   + (lx2[c].x + lx2[c].y + lx2[c].z + lx2[c].w) + (lx3[c].x + lx3[c].y + lx3[c].z + lx3[c].w);
     }
 
-    float best_z = -1e30f, best_m = -1e30f, sum_e = 0.0f;
-    int best_v = 0;
-
+    Top1 acc = top1_empty_();
     const int block_stride = NG * NSG * 32;
     const int base_start = int(tg * NSG + sg) * 32;
     for (int v0 = base_start; v0 < V; v0 += block_stride) {
         UNROLL for (int b = 0; b < 8; b++) {
-            const int v = v0 + b * 4 + r_in4;
+            const int v = v0 + b * 4 + r_in4;  // uniform across all 8 lanes (sub=0..7) sharing xor partner masks 4,2,1
             if (v < V) {
                 const device uint* wp = w + size_t(v) * WROW + sub * 4;
                 const device ST* sp = scales + size_t(v) * GROW;
@@ -242,47 +215,15 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                 part += simd_shuffle_xor(part, 4);
                 part += simd_shuffle_xor(part, 2);
                 part += simd_shuffle_xor(part, 1);
-                if (sub == 0) {
-                    const float z = float(base_row[v]) + float(fold_bias[v]) + part;
-                    const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
-                    if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) { best_z = z; best_v = v; }
-                    if (sum_e == 0.0f) { best_m = lv; sum_e = 1.0f; }
-                    else if (lv > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f); best_m = lv; }
-                    else { sum_e += metal::precise::exp(lv - best_m); }
-                }
+                if (sub == 0) acc = top1_push_(acc, float(base_row[v]) + float(fold_bias[v]) + part, v, scap);
             }
         }
     }
     for (ushort off = 16; off >= 8; off >>= 1) {
-        const float oz = simd_shuffle_down(best_z, off), om = simd_shuffle_down(best_m, off), os = simd_shuffle_down(sum_e, off);
-        const int ov = simd_shuffle_down(best_v, off);
-        if (os > 0.0f) {
-            if (sum_e == 0.0f || oz > best_z || (oz == best_z && ov < best_v)) { best_z = oz; best_v = ov; }
-            if (sum_e == 0.0f) { best_m = om; sum_e = os; }
-            else if (om > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - om), os); best_m = om; }
-            else { sum_e += os * metal::precise::exp(om - best_m); }
-        }
+        acc = top1_merge_(acc, {simd_shuffle_down(acc.z, off), simd_shuffle_down(acc.m, off),
+                                simd_shuffle_down(acc.s, off), simd_shuffle_down(acc.v, off)});
     }
-    threadgroup float tg_z[NSG], tg_m[NSG], tg_s[NSG];
-    threadgroup int tg_v[NSG];
-    if (lid == 0) { tg_z[sg] = best_z; tg_m[sg] = best_m; tg_v[sg] = best_v; tg_s[sg] = sum_e; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && lid == 0) {
-        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
-        int fv = 0;
-        for (int i = 0; i < NSG; i++) {
-            const float si = tg_s[i];
-            if (si == 0.0f) continue;
-            const float zi = tg_z[i], mi = tg_m[i];
-            const int vi = tg_v[i];
-            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) { fz = zi; fv = vi; }
-            if (fs == 0.0f) { fm = mi; fs = si; }
-            else if (mi > fm) { fs = fma(fs, metal::precise::exp(fm - mi), si); fm = mi; }
-            else { fs += si * metal::precise::exp(mi - fm); }
-        }
-        pz[tg] = fz; pm[tg] = fm; pv[tg] = fv; ps[tg] = fs;
-    }
-"""
+""" + _MARKOV_STEP_TG_TAIL
 
 # Step-0 Markov GRU (state == 0): reads only w1[anchor] and the second half of step_w_row.
 _MARKOV_GRU_INIT_SRC = """
@@ -303,78 +244,56 @@ _MARKOV_GRU_INIT_SRC = """
         dc += dot(e, load_f4_<WT>(wc + i));
         do_ += dot(e, load_f4_<WT>(wo + i));
     }
-    dg = simd_sum(dg);
-    dc = simd_sum(dc);
-    do_ = simd_sum(do_);
+    dg = simd_sum(dg); dc = simd_sum(dc); do_ = simd_sum(do_);
     if (lid == 0) {
-        const float g_raw = float(T(dg + ctx[j]));
-        const float c_raw = float(T(dc + ctx[K + j]));
-        const float o_raw = float(T(do_ + ctx[2 * K + j]));
-        const float g = float(T(sigmoid_(g_raw)));
-        const float c = float(T(metal::precise::tanh(c_raw)));
-        const float l = float(T(metal::precise::tanh(o_raw)));
-        new_state[j] = T((1.0f - g) * c);
-        latent[j] = T(l);
+        const float2 sl = gru_cell_<T>(dg, dc, do_, ctx[j], ctx[K + j], ctx[2 * K + j], 0.0f);
+        new_state[j] = T(sl.x);
+        latent[j] = T(sl.y);
     }
 """
 
-# Multi-TG fused reduce + next-step GRU: every TG reduces the 4 KB partial buffers from cache,
-# tg 0 emits (tok, prob, cum_out), and all TGs skip the GRU on early-exit.
-_MARKOV_REDUCE_GRU_SRC = """
+# Shared reduction header over NG partials (1 thread per partial, R_NSG = NG / 32 simdgroups).
+_MARKOV_REDUCE_HEAD = """
+    constexpr int R_NSG = NG / 32;
     const uint tg = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
-    float z = pz[tid], m = pm[tid], s = ps[tid];
-    int v = pv[tid];
+    Top1 acc = {pz[tid], pm[tid], ps[tid], pv[tid]};
     for (ushort off = 16; off > 0; off >>= 1) {
-        const float oz = simd_shuffle_down(z, off), om = simd_shuffle_down(m, off), os = simd_shuffle_down(s, off);
-        const int ov = simd_shuffle_down(v, off);
-        if (os > 0.0f) {
-            if (s == 0.0f || oz > z || (oz == z && ov < v)) { z = oz; v = ov; }
-            if (s == 0.0f) { m = om; s = os; }
-            else if (om > m) { s = fma(s, metal::precise::exp(m - om), os); m = om; }
-            else { s += os * metal::precise::exp(om - m); }
-        }
+        acc = top1_merge_(acc, {simd_shuffle_down(acc.z, off), simd_shuffle_down(acc.m, off),
+                                simd_shuffle_down(acc.s, off), simd_shuffle_down(acc.v, off)});
     }
-    threadgroup float tg_z[8], tg_m[8], tg_s[8];
-    threadgroup int tg_v[8];
-    if (lid == 0) { tg_z[sg] = z; tg_m[sg] = m; tg_v[sg] = v; tg_s[sg] = s; }
+    threadgroup float tg_z[R_NSG], tg_m[R_NSG], tg_s[R_NSG];
+    threadgroup int tg_v[R_NSG];
+    if (lid == 0) { tg_z[sg] = acc.z; tg_m[sg] = acc.m; tg_v[sg] = acc.v; tg_s[sg] = acc.s; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup int out_tok;
     threadgroup float out_cum;
     if (sg == 0 && lid == 0) {
-        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
-        int fv = 0;
-        for (int i = 0; i < 8; i++) {
-            const float si = tg_s[i];
-            if (si == 0.0f) continue;
-            const float zi = tg_z[i], mi = tg_m[i];
-            const int vi = tg_v[i];
-            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) { fz = zi; fv = vi; }
-            if (fs == 0.0f) { fm = mi; fs = si; }
-            else if (mi > fm) { fs = fma(fs, metal::precise::exp(fm - mi), si); fm = mi; }
-            else { fs += si * metal::precise::exp(mi - fm); }
-        }
+        Top1 fin = top1_empty_();
+        for (int i = 0; i < R_NSG; i++) fin = top1_merge_(fin, {tg_z[i], tg_m[i], tg_s[i], tg_v[i]});
         float p = 0.0f, nc = 0.0f;
-        if (fs != 0.0f) {
-            p = 1.0f / fs;
+        int fv = 0;
+        if (fin.s > 0.0f) {
+            fv = fin.v;
+            p = 1.0f / fin.s;
             const float c = cum_in[0] * p;
             nc = (p <= prm[2] || c <= prm[1]) ? 0.0f : c;
-        } else {
-            fv = 0;
         }
         out_tok = fv;
         out_cum = nc;
-        if (tg == 0) {
-            tok[0] = fv;
-            prob[0] = p;
-            cum_out[0] = nc;
-        }
+        if (tg == 0) { tok[0] = fv; prob[0] = p; cum_out[0] = nc; }
     }
+"""
+
+_MARKOV_REDUCE_SRC = _MARKOV_REDUCE_HEAD
+
+# Multi-TG fused reduce + next-step GRU: all TGs skip the GRU on early-exit.
+_MARKOV_REDUCE_GRU_SRC = _MARKOV_REDUCE_HEAD + """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (out_cum <= 0.0f || out_cum <= prm[1]) return;
-    const int j = int(tg * 8 + sg);
+    const int j = int(tg * R_NSG + sg);
     if (j >= K) return;
     const device T* emb = w1 + size_t(out_tok) * K;
     const device WT* wg = sw + size_t(j) * (2 * K);
@@ -388,95 +307,11 @@ _MARKOV_REDUCE_GRU_SRC = """
         dc += dot(sv, load_f4_<WT>(wc + i)) + dot(ev, load_f4_<WT>(wc + K + i));
         do_ += dot(sv, load_f4_<WT>(wo + i)) + dot(ev, load_f4_<WT>(wo + K + i));
     }
-    dg = simd_sum(dg);
-    dc = simd_sum(dc);
-    do_ = simd_sum(do_);
+    dg = simd_sum(dg); dc = simd_sum(dc); do_ = simd_sum(do_);
     if (lid == 0) {
-        const float g_raw = float(T(dg + ctx_next[j]));
-        const float c_raw = float(T(dc + ctx_next[K + j]));
-        const float o_raw = float(T(do_ + ctx_next[2 * K + j]));
-        const float g = float(T(sigmoid_(g_raw)));
-        const float c = float(T(metal::precise::tanh(c_raw)));
-        const float l = float(T(metal::precise::tanh(o_raw)));
-        const float sj = float(state[j]);
-        new_state[j] = T(g * sj + (1.0f - g) * c);
-        latent[j] = T(l);
-    }
-"""
-
-_MARKOV_REDUCE_SRC = """
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lid = thread_index_in_simdgroup;
-    float z = pz[tid];
-    float m = pm[tid];
-    int v = pv[tid];
-    float s = ps[tid];
-    for (ushort off = 16; off > 0; off >>= 1) {
-        const float oz = simd_shuffle_down(z, off);
-        const float om = simd_shuffle_down(m, off);
-        const int ov = simd_shuffle_down(v, off);
-        const float os = simd_shuffle_down(s, off);
-        if (os > 0.0f) {
-            if (s == 0.0f || oz > z || (oz == z && ov < v)) {
-                z = oz;
-                v = ov;
-            }
-            if (s == 0.0f) {
-                m = om;
-                s = os;
-            } else if (om > m) {
-                s = fma(s, metal::precise::exp(m - om), os);
-                m = om;
-            } else {
-                s += os * metal::precise::exp(om - m);
-            }
-        }
-    }
-    threadgroup float tg_z[8];
-    threadgroup float tg_m[8];
-    threadgroup int tg_v[8];
-    threadgroup float tg_s[8];
-    if (lid == 0) {
-        tg_z[sg] = z;
-        tg_m[sg] = m;
-        tg_v[sg] = v;
-        tg_s[sg] = s;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && lid == 0) {
-        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
-        int fv = 0;
-        for (int i = 0; i < 8; i++) {
-            const float si = tg_s[i];
-            if (si == 0.0f) continue;
-            const float zi = tg_z[i], mi = tg_m[i];
-            const int vi = tg_v[i];
-            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) {
-                fz = zi;
-                fv = vi;
-            }
-            if (fs == 0.0f) {
-                fm = mi;
-                fs = si;
-            } else if (mi > fm) {
-                fs = fma(fs, metal::precise::exp(fm - mi), si);
-                fm = mi;
-            } else {
-                fs += si * metal::precise::exp(mi - fm);
-            }
-        }
-        if (fs == 0.0f) {
-            tok[0] = 0;
-            prob[0] = 0.0f;
-            cum_out[0] = 0.0f;
-        } else {
-            const float p = 1.0f / fs;
-            const float nc = cum_in[0] * p;
-            tok[0] = fv;
-            prob[0] = p;
-            cum_out[0] = (p <= prm[2] || nc <= prm[1]) ? 0.0f : nc;
-        }
+        const float2 sl = gru_cell_<T>(dg, dc, do_, ctx_next[j], ctx_next[K + j], ctx_next[2 * K + j], float(state[j]));
+        new_state[j] = T(sl.x);
+        latent[j] = T(sl.y);
     }
 """
 
@@ -544,21 +379,23 @@ def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array
     )
     if next_gru is not None:
         state, w1, sw, ctx_next = next_gru
-        ng = (k + 7) // 8
+        r_nsg = _MARKOV_NG // 32
+        ng = (k + r_nsg - 1) // r_nsg
         rg = _markov_kernel("markov_reduce_gru",
                             ["pz", "pm", "pv", "ps", "cum_in", "prm", "state", "w1", "sw", "ctx_next"],
                             ["tok", "prob", "cum_out", "new_state", "latent"], _MARKOV_REDUCE_GRU_SRC)
         return rg(
             inputs=[pz, pm, pv, ps, cum_in, prm, state, w1, sw, ctx_next],
-            template=[("T", state.dtype), ("WT", sw.dtype), ("K", k)],
-            grid=(ng * 256, 1, 1),
-            threadgroup=(256, 1, 1),
+            template=[("T", state.dtype), ("WT", sw.dtype), ("K", k), ("NG", _MARKOV_NG)],
+            grid=(ng * _MARKOV_NG, 1, 1),
+            threadgroup=(_MARKOV_NG, 1, 1),
             output_shapes=[(1,), (1,), (1,), (1, k), (1, k)],
             output_dtypes=[mx.int32, mx.float32, mx.float32, state.dtype, state.dtype],
         )
     red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps", "cum_in", "prm"], ["tok", "prob", "cum_out"], _MARKOV_REDUCE_SRC)
     return red(
         inputs=[pz, pm, pv, ps, cum_in, prm],
+        template=[("NG", _MARKOV_NG)],
         grid=(_MARKOV_NG, 1, 1),
         threadgroup=(_MARKOV_NG, 1, 1),
         output_shapes=[(1,), (1,), (1,)],
