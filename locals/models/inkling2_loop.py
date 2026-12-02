@@ -796,7 +796,8 @@ class Model(nn.Module):
         the last inputs of its four short convolutions. (ml-explore/mlx-lm#2086 pairs them in a CacheList; flat,
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
+        ring_size = window + 32 if window >= 64 else window
         own = [c for layer in self.model.language_model.visits
-               for c in (RotatingKVCache(max_size=window) if layer.sliding else KVCache(), ArraysCache(4))]
+               for c in (RotatingKVCache(max_size=ring_size) if layer.sliding else KVCache(), ArraysCache(4))]
         # (then the draft model's three, where the build has it: what its attention reads of the text so far)
         return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])
