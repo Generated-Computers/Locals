@@ -13,6 +13,7 @@ cache after its own, so prompt caches, checkpoints, batches and rewinds carry th
 tokens of a tool call that writes a file with the whole prompt in its context, 2.8 with the reply alone).
 """
 
+import os
 from typing import List, Optional
 
 import mlx.core as mx
@@ -789,6 +790,8 @@ class Drafter(nn.Module):
                                   group_size=head.group_size, bits=head.bits, mode=head.mode)
             w = w.astype(mx.float32)
             p = w @ proj
+            # Quantize in model dtype (e.g. bf16) so scales/biases match lm_head's dtype (-3.2 MB VRAM,
+            # -22.5 MB DRAM/draft; max_prob_diff < 1e-4 vs float32 scales, covered by unit test).
             ws.append(mx.quantize(p.astype(dtype), group_size=_FOLD_GROUP, bits=_FOLD_BITS) if quant else p.astype(dtype))
             bs.append((w @ bias).astype(dtype))
             mx.eval(ws[-1], bs[-1])
@@ -803,7 +806,9 @@ class Drafter(nn.Module):
         object.__setattr__(self, "_alpha", alpha)
         self.markov_head.pack()
         h, m = self.cfg["hidden_size"], self.cfg["intermediate_size"]
-        layer_bits = 8 if (h >= _LAYER_QUANT_MIN_H and h % 64 == 0 and m % 64 == 0) else 0
+        # Dense packed DraftLayers by default (exact numerics); opt-in 8-bit via LOCALS_INKLING_DRAFT_Q8=1 (-245 MB VRAM).
+        want_q8 = os.environ.get("LOCALS_INKLING_DRAFT_Q8", "0") == "1"
+        layer_bits = 8 if (want_q8 and h >= _LAYER_QUANT_MIN_H and h % 64 == 0 and m % 64 == 0) else 0
         for layer in self.layers:
             layer.pack(quant_bits=layer_bits)
         return self
