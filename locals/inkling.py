@@ -828,6 +828,58 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
         grid=(keys.shape[1] * TG, M, 1), threadgroup=(TG, 1, 1), output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
 
 
+_MMA_PROBE_SRC = """
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float buf[64];
+    if (lane < 32) { buf[lane] = float(lane); buf[lane + 32] = float(lane + 32); }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<float, 8, 8> m;
+    simdgroup_load(m, buf, 8);
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const auto ev = m.thread_elements();
+    out[fm * 8 + fn] = ev[0];
+    out[fm * 8 + fn + 1] = ev[1];
+"""
+
+_MMA_LAYOUT_OK: Optional[bool] = None
+_GPU_TIER_TGS: Optional[int] = None
+
+
+def _mma_layout_ok() -> bool:
+    """One-time runtime probe verifying this Metal GPU's simdgroup_matrix<float, 8, 8> thread_elements() lane map."""
+    global _MMA_LAYOUT_OK
+    if _MMA_LAYOUT_OK is None:
+        if not mx.metal.is_available():
+            _MMA_LAYOUT_OK = False
+        else:
+            try:
+                got = _kernel("mma_probe", ["dummy"], ["out"], _MMA_PROBE_SRC, True, _MMA_HEADER)(
+                    inputs=[_zero(_F32)], grid=(32, 1, 1), threadgroup=(32, 1, 1),
+                    output_shapes=[(64,)], output_dtypes=[_F32])[0]
+                mx.eval(got)
+                _MMA_LAYOUT_OK = got.tolist() == [float(i) for i in range(64)]
+            except Exception:  # noqa: BLE001
+                _MMA_LAYOUT_OK = False
+    return _MMA_LAYOUT_OK
+
+
+def _mma_nsplit(eff: int, kv_heads: int) -> int:
+    """Choose split-K count from effective key span and probed Apple Silicon GPU tier."""
+    global _GPU_TIER_TGS
+    if _GPU_TIER_TGS is None:
+        name = str(mx.device_info().get("device_name", "")) if hasattr(mx, "device_info") else ""
+        _GPU_TIER_TGS = 128 if ("Ultra" in name or "Max" in name) else 64 if "Pro" in name else 32
+    if eff <= 32:
+        return 1
+    if eff <= 512:
+        return max(1, min(8, _GPU_TIER_TGS // max(1, kv_heads)))
+    if eff <= 4096:
+        return max(1, min(16, _GPU_TIER_TGS // max(1, kv_heads)))
+    return max(1, min(32, (2 * _GPU_TIER_TGS) // max(1, kv_heads)))
+
+
 def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, gate_at: int = 0, window_size: int = 0):
     """Multi-query split-K FlashAttention over one text's KV cache (2 <= M <= 8, hd == 128, half/bf16).
     Reads each key/value tile once for all M queries and all G query heads per KV head via simdgroup_matrix MMA."""
@@ -836,7 +888,7 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
     G = heads // kv_heads
     T = q.dtype
     eff = S if window_size == 0 else min(S, window_size + M - 1)
-    nsplit = 1 if eff <= 32 else 8 if eff <= 512 else 16 if eff <= 4096 else 32
+    nsplit = _mma_nsplit(eff, kv_heads)
     po, pm, pl = _kernel("attend_seq_s1", ["q", "keys", "values", "bias", "meta", "counts", "prm"],
                          ["part_o", "part_m", "part_l"], _ATTEND_SEQ_S1_SRC, False, _MMA_HEADER)(
         inputs=[q, keys, values, bias, _small(mx.int32, (idx,)), counts, _f(scale)],
@@ -1160,7 +1212,8 @@ class FusedText(ink.TextModel):
         S = keys.shape[2]
         use_seq_mma = (seq and 2 <= M <= 8 and S >= M and qo.shape[-1] == 128
                        and qo.dtype in (mx.bfloat16, mx.float16)
-                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4)
+                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4
+                       and _mma_layout_ok())
         if S <= window(qo.shape[-1]) or (seq and layer.sliding):
             # (a pass over several tokens leaves a window in order, with the keys the pass pushes out still there)
             idx = kv._idx if not seq and isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
