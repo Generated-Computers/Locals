@@ -544,13 +544,14 @@ _ATTEND_SEQ_S1_SRC = """
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_matrix<half, 8, 8> qm[16];
-    UNROLL for (int b = 0; b < 16; b++) {
+    constexpr int NB = HD / 8;
+    simdgroup_matrix<half, 8, 8> qm[NB];
+    UNROLL for (int b = 0; b < NB; b++) {
         simdgroup_load(qm[b], &qtmp[g][0][b * 8], HD);
     }
 
-    simdgroup_matrix<float, 8, 8> om[16];
-    UNROLL for (int b = 0; b < 16; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
+    simdgroup_matrix<float, 8, 8> om[NB];
+    UNROLL for (int b = 0; b < NB; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
 
     threadgroup half kt[8][HD];
     threadgroup half vt[8][HD];
@@ -589,7 +590,7 @@ _ATTEND_SEQ_S1_SRC = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sc_mat(0);
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             simdgroup_matrix<half, 8, 8> km;
             simdgroup_load(km, &kt[0][b * 8], HD, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(sc_mat, qm[b], km, sc_mat);
@@ -632,13 +633,13 @@ _ATTEND_SEQ_S1_SRC = """
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         const float af = row_alpha[g][fm];
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             om[b].thread_elements()[0] *= af;
             om[b].thread_elements()[1] *= af;
         }
         simdgroup_matrix<half, 8, 8> pmat;
         simdgroup_load(pmat, &pm[g][0][0], 8);
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             simdgroup_matrix<half, 8, 8> vm;
             simdgroup_load(vm, &vt[0][b * 8], HD);
             simdgroup_multiply_accumulate(om[b], pmat, vm, om[b]);
@@ -649,7 +650,7 @@ _ATTEND_SEQ_S1_SRC = """
     const short fn = (qid & 2) * 2 + (lane % 2) * 2;
     if (int(fm) < M) {
         const size_t obase = (size_t(sp * M + fm) * HQ + h_abs) * HD;
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             const auto ev = om[b].thread_elements();
             part_o[obase + b * 8 + fn] = ev[0];
             part_o[obase + b * 8 + fn + 1] = ev[1];
@@ -885,14 +886,16 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
     Reads each key/value tile once for all M queries and all G query heads per KV head via simdgroup_matrix MMA."""
     M, heads, hd = q.shape
     kv_heads, S = keys.shape[1], keys.shape[2]
+    assert hd == 128 and heads % kv_heads == 0, f'attend_seq_mma requires hd==128 and heads%kv_heads==0 (got hd={hd}, heads={heads}, kv_heads={kv_heads})'
     G = heads // kv_heads
+    assert 1 <= G <= 4, f'attend_seq_mma requires 1 <= G <= 4 for 32 KB tgmem budget (got G={G})'
     T = q.dtype
     eff = S if window_size == 0 else min(S, window_size + M - 1)
     nsplit = _mma_nsplit(eff, kv_heads)
     po, pm, pl = _kernel("attend_seq_s1", ["q", "keys", "values", "bias", "meta", "counts", "prm"],
                          ["part_o", "part_m", "part_l"], _ATTEND_SEQ_S1_SRC, False, _MMA_HEADER)(
         inputs=[q, keys, values, bias, _small(mx.int32, (idx,)), counts, _f(scale)],
-        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("G", G), ("HD", hd), ("R", bias.shape[-1]),
+        template=[("T", T), ("HQ", heads), ("G", G), ("HD", hd), ("R", bias.shape[-1]),
                   ("WINDOW", window_size), ("NSPLIT", nsplit)],
         grid=(kv_heads * nsplit * G * 32, 1, 1), threadgroup=(G * 32, 1, 1),
         output_shapes=[(nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)],
