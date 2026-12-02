@@ -54,6 +54,17 @@ _HEADER = """
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const uint2 u = *((const device packed_uint2*)p);
+    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+}
+template <typename T> inline float4 load_f4_(const constant T* p) {
+    return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+}
 """
 
 # A GPU thread takes 25 to 45 ns an iteration of a loop, and a step is one chain of kernels, each waiting for the
@@ -64,8 +75,6 @@ _MIX_SRC = """
     constexpr int NS = TG / 32;
     constexpr int DPT = (D + TG - 1) / TG;
     constexpr int NSRC = K + 1;
-    constexpr int NCH = TG / RANK;  // (the gate: a thread a rank and a chunk of the dimensions)
-    constexpr int CD = (D + NCH - 1) / NCH;
     const uint j = threadgroup_position_in_grid.x;  // an output a threadgroup: the loop's three gates side by side
     const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
@@ -138,10 +147,10 @@ _MIX_SRC = """
     }
 
     // the loop's gate: some of the state forgotten, some of the pass before's message added
-    if (GATE) {
+    if constexpr (GATE) {
+        constexpr int D4 = D / 4;
         threadgroup float on[D];
         threadgroup float mn[D];
-        threadgroup float pg[TG];
         threadgroup float low[RANK];
         float mm[DPT], two[2], tt[2];
         two[0] = 0.0f; two[1] = 0.0f;
@@ -157,24 +166,31 @@ _MIX_SRC = """
             if (d < D) { on[d] = float(GT(o[c] * io)); mn[d] = float(GT(mm[c] * im)); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int r = tid % RANK, chunk = tid / RANK;  // the low-rank projection of both: a rank's row, a chunk a thread
-        const size_t base = (size_t(j) * RANK + r) * 2 * D;
-        float gp = 0.0f;
-        for (int d = chunk * CD; d < min(D, (chunk + 1) * CD); d++)
-            gp += float(down[base + d]) * on[d] + float(down[base + D + d]) * mn[d];
-        pg[tid] = gp;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (chunk == 0) {
-            for (int c = 1; c < NCH; c++) gp += pg[c * RANK + r];
-            low[r] = float(GT(gp));
+        for (int r = int(sg); r < RANK; r += NS) {  // coalesced down projection: 1 simdgroup per rank, 32 contiguous lanes
+            const size_t base = (size_t(j) * RANK + r) * 2 * D;
+            float gp = 0.0f;
+            for (int i = int(lane); i < D4; i += 32) {
+                const int d = i * 4;
+                gp += dot(load_f4_(down + base + d), *((const threadgroup packed_float4*)(on + d)))
+                    + dot(load_f4_(down + base + D + d), *((const threadgroup packed_float4*)(mn + d)));
+            }
+            for (int d = D4 * 4 + int(lane); d < D; d += 32)
+                gp += float(down[base + d]) * on[d] + float(down[base + D + d]) * mn[d];
+            gp = simd_sum(gp);
+            if (lane == 0) low[r] = float(GT(gp));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const size_t jbase = size_t(j) * RANK * D;  // forget/gain transposed to (n, RANK, D) for contiguous d reads
         for (int c = 0; c < DPT; c++) {
             const int d = tid + c * TG;
             if (d >= D) continue;
-            const size_t fb = (size_t(j) * D + d) * RANK;
             float f = 0.0f, gn = 0.0f;
-            for (int k = 0; k < RANK; k++) { f += forget[fb + k] * low[k]; gn += gain[fb + k] * low[k]; }
+            for (int k = 0; k < RANK; k++) {
+                const float lk = low[k];
+                const size_t idx = jbase + size_t(k) * D + d;
+                f = fma(float(forget[idx]), lk, f);
+                gn = fma(float(gain[idx]), lk, gn);
+            }
             o[c] = (1.0f - metal::precise::tanh(f)) * o[c] + metal::precise::tanh(gn) * mm[c];
         }
     }
@@ -378,21 +394,26 @@ _ATTEND_SRC = """
 """
 
 _ROUTE_SRC = """
-    constexpr int CHUNK = (D + PARTS - 1) / PARTS;
+    constexpr int D4 = D / 4;
     const uint row = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const int e = tid / PARTS, part = tid % PARTS;
-    threadgroup float partial[E * PARTS];
     threadgroup float score[E];
     threadgroup float chosen[K];
-    float dot = 0.0f;  // an expert's score, PARTS threads to it
-    for (int d = part * CHUNK; d < min(D, (part + 1) * CHUNK); d++) dot += float(x[size_t(row) * D + d]) * w[size_t(e) * D + d];
-    partial[tid] = dot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) {
-        for (int i = 1; i < PARTS; i++) dot += partial[e * PARTS + i];
-        score[e] = sigmoid_(dot);
+    const device T* xp = x + size_t(row) * D;
+    const device WT* wp = w + size_t(e) * D;
+    float dot_v = 0.0f;
+    for (int i = part; i < D4; i += PARTS) {
+        dot_v += dot(load_f4_<T>(xp + i * 4), load_f4_<WT>(wp + i * 4));
     }
+    for (int d = D4 * 4 + part; d < D; d += PARTS) {
+        dot_v += float(xp[d]) * float(wp[d]);
+    }
+    if (PARTS >= 16) dot_v += simd_shuffle_xor(dot_v, 8);
+    if (PARTS >= 8) dot_v += simd_shuffle_xor(dot_v, 4);
+    if (PARTS >= 4) dot_v += simd_shuffle_xor(dot_v, 2);
+    if (PARTS >= 2) dot_v += simd_shuffle_xor(dot_v, 1);
+    if (part == 0) score[e] = sigmoid_(dot_v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (part == 0) {  // its place among score + bias (the lower expert first at a tie); the K first are chosen
         const float mine = score[e] + bias[e];
@@ -549,7 +570,7 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     new_state]): ``out`` (M, outputs or Q, D), each query's attention over the block states and the normalized
     state ``partial`` (M, D), then:
 
-    * with ``messages`` (M, 4, D) and ``gates`` = (down (n, rank, 2D), forget (n, D, rank), gain (n, D, rank)), the
+    * with ``messages`` (M, 4, D) and ``gates`` = (down (n, rank, 2D), forget (n, rank, D), gain (n, rank, D)), the
       loop's gate of output j with message ``moff + j`` (one query's output gated ``outputs`` ways);
     * with ``norm_w`` (1 or n, D), the layer norm of each, in x's dtype; float32 without.
 
@@ -567,7 +588,7 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     TG = 1024 if D >= 1024 else 256 if D >= 256 else 32
     assert TG % rank == 0, (TG, rank)
     state, taps, res = conv if conv is not None else (_zero(_F32), _zero(_F32), None)
-    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(_F32), _zero(_F32))
+    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(x.dtype), _zero(x.dtype))
     T, OT = x.dtype, x.dtype if norm_w is not None else _F32
     out = _kernel("mix", ["x", "blocks", "queries", "state", "taps", "res", "messages", "down", "forget", "gain", "norm_w", "prm"],
                   ["out", "partial", "resid", "new_state"], _MIX_SRC)(
@@ -732,9 +753,12 @@ def route(x, weight, bias, k: int, route_scale: float):
     their weights (the scores, normalized to sum to ``route_scale``)."""
     E, D = weight.shape
     M = x.size // D
-    parts = max(1, min(8, 1024 // E))
+    parts = 1
+    while parts * 2 <= 8 and E * parts * 2 <= 1024:
+        parts *= 2
     return _kernel("route", ["x", "w", "bias", "prm"], ["inds", "weights"], _ROUTE_SRC)(
-        inputs=[x, weight, bias, _f(route_scale)], template=[("T", x.dtype), ("D", D), ("E", E), ("K", k), ("PARTS", parts)],
+        inputs=[x, weight, bias, _f(route_scale)],
+        template=[("T", x.dtype), ("WT", weight.dtype), ("D", D), ("E", E), ("K", k), ("PARTS", parts)],
         grid=(M * E * parts, 1, 1), threadgroup=(E * parts, 1, 1), output_shapes=[(M, k), (M, k)],
         output_dtypes=[mx.uint32, _F32])
 
@@ -802,8 +826,10 @@ class _Consts:
         self.attn_gates = self.mlp_gates = None
         if hasattr(layer, "q_message_gate"):
             def stack(gates):
-                return (mx.stack([g.down_proj.weight for g in gates]), mx.stack([f32(g.forget_gate_proj.weight) for g in gates]),
-                        mx.stack([f32(g.message_gate_proj.weight) for g in gates]))
+                gt = gates[0].down_proj.weight.dtype
+                return (mx.stack([g.down_proj.weight for g in gates]),
+                        mx.contiguous(mx.stack([g.forget_gate_proj.weight.astype(gt).T for g in gates])),
+                        mx.contiguous(mx.stack([g.message_gate_proj.weight.astype(gt).T for g in gates])))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
         self.router_w, self.router_b = f32(layer.mlp.gate.weight), f32(layer.mlp.gate.e_score_correction_bias)

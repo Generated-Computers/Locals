@@ -844,3 +844,16 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_route_handles_non_multiple_of_4_dim():
+    """Vectorized route handles tail elements when D % 4 != 0."""
+    mx.random.seed(31)
+    x = mx.random.normal((3, 66)).astype(mx.bfloat16)
+    w, bias = mx.random.normal((16, 66)) * 0.3, mx.random.normal((16,)) * 0.1
+    scores = mx.sigmoid(x.astype(mx.float32) @ w.T)
+    want = mx.argsort(-(scores + bias), axis=-1)[:, :4]
+    inds, weights = inkling.route(x, w, bias, 4, 2.0)
+    assert inds.tolist() == want.tolist()
+    picked = mx.take_along_axis(scores, want, axis=-1)
+    assert float(mx.abs(weights - picked / picked.sum(axis=-1, keepdims=True) * 2.0).max()) < 1e-4
