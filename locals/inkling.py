@@ -768,15 +768,19 @@ ONCE_MAX = 32  # rows whose experts are read once (inkling_experts.xmm: 16 rows 
 
 
 def _read_once(E) -> bool:
-    """Whether the experts are of the kind ``inkling_experts.xmm`` reads: NVFP4 with a scale an expert, the release's
-    (and a build's for every layer; MXFP8 ones, and experts not quantized, stay MLX's). ``LOCALS_INKLING_XMM=0``:
-    MLX's gather for all."""
+    """Whether the experts are of the kind ``inkling_experts.xmm`` reads: NVFP4 with a scale an expert, or MXFP8.
+    ``LOCALS_INKLING_XMM=0``: MLX's gather for all."""
     ok = getattr(E, "_ink_read_once", None)
     if ok is None:
         ok = os.environ.get("LOCALS_INKLING_XMM", "1") != "0"
-        for lin in (E.gate_up_proj, E.down_proj):
-            ok = ok and (getattr(lin, "mode", None) == "nvfp4" and lin.bits == 4 and lin.group_size == 16 and "global_scale" in lin
-                         and lin.weight.shape[1] % 8 == 0 and lin.weight.shape[2] % 2 == 0 and "bias" not in lin)
+        if ok:
+            nv = all(getattr(lin, "mode", None) == "nvfp4" and lin.bits == 4 and lin.group_size == 16 and "global_scale" in lin
+                     and lin.weight.shape[1] % 8 == 0 and lin.weight.shape[2] % 2 == 0 and "bias" not in lin
+                     for lin in (E.gate_up_proj, E.down_proj))
+            mx8 = all(getattr(lin, "mode", None) == "mxfp8" and lin.bits == 8 and lin.group_size == 32
+                      and lin.weight.shape[1] % 8 == 0 and lin.weight.shape[2] % 8 == 0 and "bias" not in lin
+                      for lin in (E.gate_up_proj, E.down_proj))
+            ok = nv or mx8
         object.__setattr__(E, "_ink_read_once", ok)
     return ok
 
@@ -972,7 +976,8 @@ class FusedText(ink.TextModel):
         if _read_once(E) and M <= ONCE_MAX:
             # each expert read once for the rows routed to it (locals/inkling_experts.py): MLX's gather reads it
             # again for every row, 8 ms a row over the 48 visits whatever the rows share
-            table = once.slots(inds, E.gate_up_proj.weight.shape[0], 1 if M == 1 else 2)
+            most = 1 if M == 1 else (8 if (M >= 3 and once.can_mma(E, mlp_in.dtype, M)) else 2)
+            table = once.slots(inds, E.gate_up_proj.weight.shape[0], most)
             hidden = once.xmm(E.gate_up_proj, mlp_in.reshape(M, D), table, inds.size, inds.shape[-1], False, (E.gate_softcap, E.up_softcap))
             ys = once.xmm(E.down_proj, hidden, table, inds.size, inds.shape[-1], True)
         elif inds.size >= 64:  # by expert, as mlx-lm: MLX then reads an expert once for its tokens

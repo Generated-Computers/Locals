@@ -844,3 +844,54 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_parallel_slots_partitions_all_pairs():
+    """Parallel threadgroup slots (E=128) groups every (token, expert) pair exactly once."""
+    mx.random.seed(99)
+    inds = mx.array([[0, 5, 12, 33, 47, 64, 91, 127],
+                     [0, 5, 12, 33, 48, 65, 92, 127],
+                     [0, 5, 12, 34, 49, 66, 93, 127],
+                     [0, 5, 13, 35, 50, 67, 94, 127]], dtype=mx.uint32)
+    slot_e, slot_n, slot_p = inkling.once.slots(inds, 128, 8)
+    mx.eval(slot_e, slot_n, slot_p)
+    seen = []
+    flat = inds.reshape(-1).tolist()
+    for e, n, ps in zip(slot_e.tolist(), slot_n.tolist(), slot_p.tolist()):
+        if e < 0:
+            assert n == 0
+            continue
+        assert 1 <= n <= 8
+        for p in ps[:n]:
+            assert flat[p] == e
+            seen.append(p)
+    assert sorted(seen) == list(range(inds.size))
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+def test_hybrid_moe_mma_matches_reference(mode):
+    """Hybrid NVFP4 and MXFP8 kernels (most=8, MMA for m>=2 and scalar for m==1) match MLX SwitchLinear."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    mx.random.seed(17 if mode == "nvfp4" else 19)
+    E, IN, OUT, M, K = 32, 128, 128, 6, 4
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.1).astype(mx.bfloat16)
+    if mode == "nvfp4":
+        q = lin.to_quantized(group_size=16, bits=4, mode="nvfp4")
+        q.global_scale = mx.ones((E,), dtype=mx.float32) * 2688.0
+    else:
+        q = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    x = (mx.random.normal((M, IN)) * 0.1).astype(mx.bfloat16)
+    inds = mx.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 2, 5], [0, 6, 7, 8], [0, 6, 9, 10], [0, 11, 12, 13]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x, inds)
+    tbl = inkling.once.slots(inds, E, 8)
+    got_act = inkling.once.xmm(q, x, tbl, inds.size, K, False, (4.0, 25.0))
+    got_lin = inkling.once.xmm(q, x, tbl, inds.size, K, False, None)
+    ref_raw = q(x.reshape(M, 1, 1, IN), inds).reshape(M * K, OUT)
+    if mode == "nvfp4":
+        ref_raw = ref_raw * (q.global_scale[inds.reshape(-1)][:, None] / 2688.0).astype(mx.bfloat16)
+    ref_act = inkling.act(ref_raw, 4.0, 25.0)
+    mx.eval(got_act, got_lin, ref_act, ref_raw)
+    assert float(mx.abs(got_lin.astype(mx.float32) - ref_raw.astype(mx.float32)).max()) < 2e-2
+    assert float(mx.abs(got_act.astype(mx.float32) - ref_act.astype(mx.float32)).max()) < 2e-2
