@@ -33,12 +33,24 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
   a tower in which every position starts open, keeps an open position at a single depth with
   small enough probability (Hypothesis H(eps); Lemma 171 shows that one depth suffices). The
   hypothesis holds in simulation at noise 0.2 and is stated for every noise level as
-  Conjecture 175; with the short-pointer theorem it would give O(log^3 n) rounds for every
+  Conjecture 181; with the short-pointer theorem it would give O(log^3 n) rounds for every
   fixed-distance base at every positive noise level (Corollary 173). The exploration behind it is
   in `verification/exploration/every_noise/`.
-- **Dependent reads (Theorem 241).** A first proved bound for designs whose reads depend on each
+- **The estimate from noise 0.008 to 0.22 (Theorem 178).** The open tower is dominated by a
+  one-dimensional cellular automaton read along its diagonals (Lemma 175). Weight functions on
+  windows of 3 to 6 sites, in the style of Holroyd, Marcovici and Martin, decrease in every step
+  of that automaton (Lemma 176). They are found by linear programming and checked in exact
+  rational arithmetic (Lemma 177): on 183 boxes of noise levels and densities from noise 0.02 on
+  (`diag_check.py`), and from 0.008 to 0.02 on 91 boxes with weights bilinear in the noise level
+  and the density (`diag_pcheck.c`). The certificates are in `verification/scripts/diag_cover/`,
+  and an automated referee rechecked the second part with an independent floating-point program
+  (`diag_fcheck.c`). So fixed-distance bases with a large distance need O(log n) rounds from
+  noise 0.008 on. Below 0.008 the hypothesis is still Conjecture 181: windows of 6 sites stop
+  near 0.0077, and in simulation the automaton decays like a function of eps^2 s alone
+  (Remark 180).
+- **Dependent reads (Theorem 247).** A first proved bound for designs whose reads depend on each
   other (`scan_check.c`).
-- **Greedy independent sets (Corollary 249).** The problem is the lexicographically first maximal
+- **Greedy independent sets (Corollary 255).** The problem is the lexicographically first maximal
   independent set on a path with one extra edge per vertex. With a fraction of those edges
   random it stays as hard as the worst case up to 0.4468, is in NC for every such graph from
   0.7288 on, and the standard parallel greedy algorithm is slow on some of these graphs below

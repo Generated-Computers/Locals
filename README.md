@@ -649,8 +649,9 @@ If you use Locals in your research, please cite the paper:
 an errorless logspace algorithm above noise 3/4, a parallel iteration that is fast on every
 base above noise 0.7288, hardness up to noise 0.4468 unless P is in BPNC, and lower bounds for
 the natural parallel iterations. On bases in which every gate reads a fixed large distance back
-it is fast from noise 0.22 on, which is below the hardness level, and at every noise level if
-one explicit model loses its open positions fast enough at one depth, as it does in simulation.
+it is fast from noise 0.008 on, far below the hardness level, and at every positive noise level
+if one explicit model loses its open positions fast enough at one depth, as it does in
+simulation; below 0.22 that model is controlled by weight functions checked in exact arithmetic.
 It is one standalone paper
 that merges the Generated Computers manuscripts on random and smoothed Sequential NOR. Its source, the
 programs behind its computer-assisted proofs and the records of automated referees are in

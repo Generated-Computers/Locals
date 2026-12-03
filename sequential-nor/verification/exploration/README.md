@@ -99,7 +99,7 @@ that needs an argument that is not a computation.
 
 The outcome is in the paper as Subsection 15.6: the open tower (Definition 170), the one-scale
 bootstrap (Lemma 171), and Theorem 172, which proves logarithmic depth for large distances at
-every noise level at which Hypothesis H(eps) holds; the hypothesis itself is Conjecture 175. The
+every noise level at which Hypothesis H(eps) holds; the hypothesis itself is Conjecture 181, and Theorem 178 proves it for 0.008 <= eps <= 0.22. The
 notes below are the exploration that led there.
 
 All statements here are about the ideal model (rows of the fixed-distance base, resampled reads
@@ -297,7 +297,7 @@ Toward bases with nondecreasing pointers ("ordered" bases). Two cases beyond a f
 
 ## Other closed routes (from the work before Theorem 160)
 
-- A fixed distribution of hard instances does not follow from the embeddings (Remark 251).
+- A fixed distribution of hard instances does not follow from the embeddings (Remark 257).
 - For all bases: no choice of norm or weights improves the chain count (the row sums of the
   powers of the kernel are exact); conditioning only on long pointers gives a relevance of about
   0.889 against 0.9 per gate; fractional moments give the same recursion.

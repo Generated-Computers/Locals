@@ -59,9 +59,12 @@ give one for circuit evaluation.
 On random block bases, fixed in advance, they need $\Omega(n/\log n)$ rounds below explicit noise
 levels, and $4/9$ is the exact level of the relevance-pruned iteration there. A first-moment count
 of dependency chains cannot reach below about $0.72$ for all bases. On fixed-distance bases with
-a large distance, a count of positions gives $O(\log n)$ rounds from noise $0.22$ on, and at every
-noise level if one explicit model, a tower in which every position starts open, loses its open
-positions fast enough at a single depth, as it does in simulation. A table iteration gives
+a large distance, a count of positions gives $O(\log n)$ rounds at every noise level if one
+explicit model, a tower in which every position starts open, loses its open positions fast enough
+at a single depth. It does in simulation, and from noise $0.008$ to $0.22$ we prove it: the tower
+is dominated by a one-dimensional cellular automaton, and weight functions on windows of three to
+six sites, checked in exact arithmetic on boxes of noise levels and densities, decrease in every
+step. With a count of four rows above $0.22$, this gives $O(\log n)$ rounds from noise $0.008$ on. A table iteration gives
 $O(\sqrt{\eps n}+\log n)$ rounds on the block bases; a sound variant keeps sets of windows and is
 fast, in simulation, on a base where the two iterations are slow. In the ideal model of the latch, layered
 designs with independent reads forget their input from noise $0.455$ on, while the design of
@@ -112,7 +115,7 @@ $\mathrm P\subseteq\mathrm{BPNC}$.
 
 Sections~\ref{sec:adaptive}--\ref{sec:table} are about the upper end and the two
 iterations: a barrier against adaptive adversaries, a two-valued iteration that is never slower,
-bounds below $3/4$ for fixed-distance and ordered bases, bounds for fixed-distance bases with a large distance, from noise $0.22$ on and, given one
+bounds below $3/4$ for fixed-distance and ordered bases, bounds for fixed-distance bases with a large distance, from noise $0.008$ on and, given one
 estimate about one model, at every noise level (Sections~\ref{sec:rows}--\ref{sec:rowsall}), a base on which the expected number of
 dependency chains grows exponentially at noise $0.72$, short pointers, lower bounds on random
 block bases with the exact level $4/9$ for the pruned iteration, a proof that the relevance-pruned
@@ -7163,8 +7166,10 @@ at noise $0.02$ there are input rows above which the open count of the top rows 
 (the exploration notes, \texttt{every\_noise}). In the instance the input row is never arbitrary.
 Every position is open at level $0$, so the open positions of a row at level $t$ are what is
 left, $t$ rows higher, of a row in which every position was open. This subsection shows that an
-estimate about such a tower, at a single depth, gives logarithmically many rounds. We cannot prove
-the estimate; it holds in simulation (Remark~\ref{rem:rowsall}).
+estimate about such a tower, at a single depth, gives logarithmically many rounds. We prove the
+estimate from noise $0.008$ to $0.22$ (Theorem~\ref{thm:Hlow}), with weight functions on a
+one-dimensional cellular automaton that dominates the tower; below $0.008$ it holds in simulation
+(Remark~\ref{rem:rowsall}).
 
 \begin{definition}[the open tower]\label{def:opentower}
 Let $0<\eps\le1$ and $0<d\le1$. The cells are the pairs $(r,c)$ of integers with $r\ge0$.
@@ -7394,6 +7399,185 @@ $a_{t_1}\le2^{-\lfloor(t_1-t_0)/m_1\rfloor}$ for $t_1\ge t_0$, and the proof end
 Theorem~\ref{thm:rows}, with $\vartheta=1/2$.
 \end{proof}
 
+\paragraph{The estimate from noise $0.008$ to $0.22$.} Read along its diagonals, the open tower is
+dominated by a one-dimensional cellular automaton, and for that automaton a weight function on
+windows of three to six sites decreases by a fixed factor in every step. This is the method by
+which Holroyd, Marcovici and Martin show that percolation games on $\mathbb Z^2$ have no
+draws~\cite{hmm}; there the weight function is found by hand and no rate is needed. Here the
+weight functions are found by linear programming and checked in exact arithmetic on boxes of noise
+levels and densities; below noise $0.02$ they depend bilinearly on the noise level and the density
+inside each box.
+
+\begin{definition}[the diagonal automaton]\label{def:diagca}
+Let $0<\eps\le1$ and $0<d\le1$. The symbols are $0$, $1$ and $\star$ (open). Let
+$\mathrm{NOR}_\star(a,b)$ be $0$ if $a=1$ or $b=1$, $1$ if $a=b=0$, and $\star$ otherwise, and let
+$\mathrm{NOT}_\star$ exchange $0$ and $1$ and fix $\star$. One step of the automaton maps
+$y\in\{0,1,\star\}^{\mathbb Z}$ to $z$ with, independently over $i$, $z_i=\mathrm{NOR}_\star(y_{i-1},y_i)$
+with probability $1-\eps$, $z_i=0$ with probability $\eps d$, and $z_i=\mathrm{NOT}_\star(y_{i-1})$
+with probability $\eps(1-d)$. Let $q_s(\eps,d)$ be the probability that site $0$ is $\star$ after
+$s$ steps from the configuration in which every site is $\star$.
+\end{definition}
+
+\begin{lemma}[comparison]\label{lem:diagcomp}
+$p_s(\eps,d)\le q_s(\eps,d)$ for all $s\ge1$.
+\end{lemma}
+
+\begin{proof}
+Give a pair the symbol $\star$ if it is open, and its value if it is closed. By the four cases of
+$f$, a pair with symbol $L$ that reads a pair with symbol $B$ gets the symbol
+$\mathrm{NOR}_\star(L,B)$. Reading $(1,0)$ therefore gives $0$, and reading $(0,0)$ gives
+$\mathrm{NOT}_\star(L)$. So in the open tower the symbol $\sigma(r,c)$ of a cell with $r\ge1$ is
+$\mathrm{NOR}_\star(\sigma(r,c-1),\sigma(r-1,c))$, $0$ or $\mathrm{NOT}_\star(\sigma(r,c-1))$, with
+the probabilities of Definition~\ref{def:diagca}, independently over the cells, and $\sigma(0,c)=\star$.
+
+Let $\mathcal K$ be the set of cells $(r,c)$ with $0\le r\le s$, $c\le0$ and $r+c\ge0$. A cell of
+$\mathcal K$ with $r+c\ge1$ has $r\ge1$, and the two cells it reads from lie in $\mathcal K$ and
+have the sum $r+c-1$. So $\sigma(s,0)$ is a function of the symbols on the diagonal
+$\{(r,-r):0\le r\le s\}$ and of the choices of the other cells of $\mathcal K$. Order the symbols
+by $0\sqsubset\star$ and $1\sqsubset\star$. The three maps are nondecreasing for this order, so if
+the symbols on the diagonal are replaced by $\star$ and the same choices are used, no symbol in
+$\mathcal K$ goes down, and an open $(s,0)$ stays open. After the replacement put
+$y^k_{k-r}=\sigma(r,k-r)$ for $0\le k\le r\le s$. Then $y^0_i=\star$ for $-s\le i\le0$, the
+symbol $y^k_i$ is obtained from $y^{k-1}_{i-1}$ (the cell on the left) and $y^{k-1}_i$ (the cell
+below) as in Definition~\ref{def:diagca}, and $\sigma(s,0)=y^s_0$. In the automaton, site $0$
+after $s$ steps depends only on the sites $-s,\dots,0$ at the start and on the choices in its
+cone. Hence $p_s(\eps,d)\le\PP[y^s_0=\star]=q_s(\eps,d)$.
+\end{proof}
+
+\noindent For a shift-invariant probability $\mu$ on $\{0,1,\star\}^{\mathbb Z}$ let $\mu(\star)$ be
+the probability of $\star$ at a site and $\mu(z)$ that of the word $z$ at the sites $1,\dots,m$.
+For a function $a$ on the words of length $m$ put $w_a(\mu)=\sum_za(z)\mu(z)$. The law $F\mu$
+after one step is again shift-invariant.
+
+\begin{lemma}[weight functions]\label{lem:diagweights}
+Let $m\ge1$ and $c,C>0$, and let $a$ be a function on $\{0,1,\star\}^m$ such that, for every
+shift-invariant $\mu$,
+\[
+\mu(\star)\le w_a(\mu)\le C\mu(\star)\qquad\text{and}\qquad w_a(F\mu)+c\,(F\mu)(\star)\le w_a(\mu).
+\]
+Then $q_s(\eps,d)\le C(1+c/C)^{-s}$ for all $s\ge0$.
+\end{lemma}
+
+\begin{proof}
+Let $\mu_s$ be the law after $s$ steps from all $\star$. By the hypotheses,
+$(1+c/C)w_a(\mu_{s+1})\le w_a(\mu_{s+1})+c\,\mu_{s+1}(\star)\le w_a(\mu_s)$, so
+$q_s=\mu_s(\star)\le w_a(\mu_s)\le(1+c/C)^{-s}w_a(\mu_0)\le C(1+c/C)^{-s}$.
+\end{proof}
+
+\noindent The hypotheses are finitely many linear inequalities. The words of $\mu$ at the sites
+$0,\dots,m$ form a circulation on the de Bruijn graph whose vertices are the words of length $m$
+and whose edges are the words $y$ of length $m+1$, from $y_0\cdots y_{m-1}$ to $y_1\cdots y_m$; a
+nonnegative circulation is a nonnegative combination of cycles. The symbols of $F\mu$ at the
+sites $1,\dots,m$ depend only on the word $y$ at the sites $0,\dots,m$, and by shift-invariance
+$(F\mu)(\star)$ is the average over $i=1,\dots,m$ of the probability that site $i$ is $\star$. So
+the third hypothesis holds if no cycle has positive total weight for the edge weights
+\[
+\varphi_y=\sum_za(z)\PP[y\to z]-a(y_1\cdots y_m)+\frac cm\sum_{i=1}^m\PP[z_i=\star\mid y],
+\]
+and the first two are the same statement on the graph of the words of length $m-1$, with the edge
+weights $[z_1=\star]-a(z)$ and $a(z)-C[z_1=\star]$. Since each site has the probabilities
+$1-\eps$, $\eps d$ and $\eps(1-d)$, for fixed $a$ and $c$ every $\varphi_y$ is a polynomial of
+degree at most $m$ in $\eps$ and at most $m$ in $d$.
+
+\begin{lemma}[the cover]\label{lem:diagcover}
+\begin{enumerate}[label=(\roman*),leftmargin=2.4em]
+\item For every $\eps\in[0.02,0.22]$ and $d\in[0.328,0.505]$ there are $m\in\{3,4,5\}$, $c$ and $a$
+that satisfy the hypotheses of Lemma~\ref{lem:diagweights} with $C=21$ and $c/C\ge7.99\cdot10^{-7}$.
+\item For every $\eps\in[0.008,0.02]$ and $d\in[0.332,0.502]$ there are $m\in\{5,6\}$, $c$ and $a$
+that satisfy them with $C=21$ and $c/C\ge1.61\cdot10^{-8}$.
+\end{enumerate}
+\end{lemma}
+
+\begin{proof}
+By computation, in exact rational arithmetic. (i) The rectangle is covered by $183$ boxes
+$[e_a,e_b]\times[d_a,d_b]$, each with one window length $m$, one number $c$ and one function $a$
+with values that are multiples of $10^{-6}$. For each box the program \texttt{diag\_check.py}
+checks the first two hypotheses by a test for a cycle of positive weight, and the third on the
+whole box: it computes each $\varphi_y$ as a polynomial by exact interpolation on an
+$(m+1)\times(m+1)$ grid of the box, bounds it on the box by its largest coefficient in the
+Bernstein basis of degree $(m,m)$, and tests the graph with these bounds for a cycle of positive
+weight. It also checks that the boxes cover the rectangle.
+
+(ii) Here one function for a box of practical size does not suffice (Remark~\ref{rem:diagcover}),
+and the function depends on the point. The rectangle is covered by $91$ boxes, each with one window length
+$m$, one number $c$, and functions $a$ and $h$ on the words of length $m$ that are bilinear in
+$u=(\eps-e_a)/(e_b-e_a)$ and $v=(d-d_a)/(d_b-d_a)$, with coefficients that are multiples of
+$10^{-10}$; at the point $(\eps,d)$ of the box we use $a(\cdot\,;u,v)$. It is a convex combination
+of its values at the four corners, so the first two hypotheses hold on the box if they hold at the
+corners, and the program \texttt{diag\_pcheck.c} checks them there by a test for a cycle of
+positive weight. For the third it computes, for every word $y$ of length $m+1$, the function
+$\varphi_y+h(y_1\cdots y_m)-h(y_0\cdots y_{m-1})$ exactly as a polynomial in $(u,v)$, of degree at
+most $m+1$ in each variable, and checks that all its coefficients in the Bernstein basis of that
+degree are at most $0$; the terms of $h$ cancel around every cycle, so no cycle has positive
+weight. (For a word $y$ without $\star$ the function is $0$, since $a$ and $h$ vanish on the
+words without $\star$ and every output is then free of $\star$; the program skips these words and
+rejects a certificate that gives such a word a weight.) It also checks that the boxes cover the
+rectangle; some of the boxes overlap.
+\end{proof}
+
+\begin{theorem}[fixed-distance bases from noise $0.008$ on]\label{thm:Hlow}
+$\mathrm H(\eps)$ holds for every $\eps\in[0.008,0.22]$. Hence Theorem~\ref{thm:rowsall} and
+Corollary~\ref{cor:rowsall} hold without hypothesis for these $\eps$, and, with
+Lemma~\ref{rem:rows4}, the statement of Theorem~\ref{thm:rows3} holds for every $\eps$ with
+$0.008\le\eps<1$.
+\end{theorem}
+
+\begin{proof}
+Take $\eta=1/1000$. Since $\ell_4\ge\ell_1=1/3$ and $\mu_4\le1/2$ (Lemma~\ref{lem:fddens}),
+$[\ell_4-\eta,\mu_4+\eta]\subseteq[0.332,0.502]$, which lies in both rectangles of
+Lemma~\ref{lem:diagcover}, and $\eta<\ell_4/4$. By Lemmas~\ref{lem:diagcomp},
+\ref{lem:diagweights} and~\ref{lem:diagcover}, $p^*_s\le\pi_s:=21(1+\kappa)^{-s}$ with
+$\kappa=1.61\cdot10^{-8}$. Let $q=\eps(\ell_4-2\eta)>0$ and
+$\lambda=-\ln(1-q/2)$. A variable $G$ with $\PP[G\ge k]=(1-q)^k$ has
+$\EE e^{\lambda G}=q/(1-(1-q)e^\lambda)=2-q<2$, so $\PP[\Xi_s(\ell_4-2\eta)\ge k]\le2^s(1-q/2)^k$.
+With $M=\lceil4s/q\rceil$,
+\[
+\beta^*_s\le(M+1)\pi_s+\sum_{k>M}2^s(1-q/2)^k\le\Bigl(\frac{4s}q+2\Bigr)\pi_s+\frac2q\,2^se^{-2s},
+\]
+which tends to $0$ as $s\to\infty$. So $\beta^*_s\le1/4$ for some $s$.
+\end{proof}
+
+\begin{remark}[the cover]\label{rem:diagcover}
+For part~(i) the weight functions are found by a linear program at the four corners and the centre
+of a box, solved in floating point by an interior-point method (\texttt{diag\_ipm.c}, driven by
+\texttt{diag\_search.py}); the box is split in four when no window of the allowed lengths passes the
+exact check. For part~(ii) the program imposes the third hypothesis, with the bilinear $a$ and $h$,
+on a grid of $4\times4$ or $5\times5$ points of the box (\texttt{diag\_ipmp.c}, driven by
+\texttt{diag\_psearch.py}); when the exact check fails, the same functions, re-parametrized, are
+tried on halves or quarters of the box before a new program is solved. This search is not part of the
+proof. A weight function found at a single point fails already at a distance $10^{-4}$ in $\eps$,
+so the several points are needed; the Bernstein bound loses only to second order in the size of
+the box, while a bound that lets every site take its own corner of the box loses to first order and
+fails on boxes of size $0.01$. Below $0.02$ the dependence on $d$ is what breaks this: at window
+$6$ the linear program for one function at the three points $\eps=0.015$, $d\in\{0.40,0.451,0.502\}$
+has no solution with $c>0$, while at the three points $d=0.45$, $\eps\in\{0.015,0.0175,0.02\}$ it
+has one, and with bilinear functions it has one at a $3\times3$ grid of
+$[0.015,0.02]\times[0.40,0.502]$.
+
+At $d=0.328$ the linear program at one point has a solution with $c>0$ for window $3$ from about
+$\eps=0.097$ on, for window $4$ from about $0.035$, for window $5$ from about $0.015$ and for
+window $6$ from about $0.008$; for $d\ge1/2$ window $3$ works at every noise level we tried, down
+to $10^{-3}$. These thresholds fit $0.1\,(3/m)^{3.6}$, and window $7$ works, at $d=0.332$, from
+about $0.0052$; so the window that is needed grows like a power of $1/\eps$, about $\eps^{-0.3}$.
+The program has $3^m$ unknowns (and the bilinear one four times as many); at window $7$ it already
+needs about $1.5$ GB at a single point, which is why part~(ii) stops at window $6$, and this
+computation does not reach every noise level. The reason is that the decay is of second order in $\eps$.
+Enumerating single noise events (\texttt{diag\_firstorder.py}) shows that in the automaton the
+expected change of the number of open sites in two steps vanishes to first order in $\eps$, for
+both kinds of noise separately, on every configuration that we tried in which the closed blocks,
+the runs of equal values inside them and the open runs all have length at least $3$; a closed
+block $00$ gives $+\eps(1-d)$ and an open run of length $1$ gives $+\eps d$. So on long
+structures a weight function can only decrease at second order, which makes $c$ of order $\eps^2$
+(Remark~\ref{rem:rowsall}(i)), while the positive first-order terms of short structures have to be
+absorbed inside the window. Heuristically, a window of length $m$ can do this only for the
+structures that it sees whole, and the structures that matter grow as $\eps$ decreases. Below
+$0.1$, at $d<1/2$, the
+linear program at window $3$ is limited by the periodic word $\star\star001\star\star\star100$:
+closed blocks of length $3$ between open runs, which the dynamics without noise shifts unchanged
+and on which the noise acts at first order through the drift $\eps(1-2d)$ of
+Remark~\ref{rem:rowsall}(iii).
+\end{remark}
+
 \begin{remark}[the evidence for $\mathrm H(\eps)$, and what it is]\label{rem:rowsall}
 \begin{enumerate}[label=(\roman*),leftmargin=2.4em]
 \item \emph{Simulation.} At noise $0.2$ the density range of Lemma~\ref{lem:fddens} is
@@ -7407,11 +7591,24 @@ simulations at the two ends and at $d=0.40$ suggest. At noise $0.1$ and $0.05$ t
 decays by a factor $e^{-\kappa\eps^2}$ per row, with $\kappa$ between $0.95$ (at $d=1/3$) and
 $1.48$ (at $d=1/2$), and the open cells form runs of mean length about $2.1\,\eps^{-1/2}$. Since
 $\EE\Xi_s$ grows like $s/\eps$, $\mathrm H(\eps)$ needs $\kappa\eps^2s$ of order $\ln(1/\eps)$, and
-whether it holds there depends on the prefactor of the decay; we have not checked it below
+whether it holds there depends on the prefactor of the decay; we have not checked it in simulation below
 noise $0.2$.
 Programs: \texttt{allopen.c}, \texttt{pca.c} and \texttt{onecopy2.c} in
-\texttt{verification/exploration/every\_noise}; this is evidence, not a proof. For $\eps\ge0.22$
-the theorem holds without the hypothesis (Lemma~\ref{rem:rows4}).
+\texttt{verification/exploration/every\_noise}; this is evidence, not a proof. For
+$0.008\le\eps\le0.22$ the hypothesis is proved (Theorem~\ref{thm:Hlow}), and for $\eps\ge0.22$ the
+theorem holds without it (Lemma~\ref{rem:rows4}).
+
+For the automaton of Definition~\ref{def:diagca}, which bounds $p_s$ by Lemma~\ref{lem:diagcomp},
+$q_s(\eps,d)$ is within the sampling error a function of $\eps^2s$ alone. At $d=0.328$ it is
+$0.64$, $0.41$, $0.11$ and $0.012$ at $\eps^2s=1$, $2$, $5$ and $10$, for each of
+$\eps=0.04$, $0.02$, $0.01$, $0.005$ and $0.0025$ (rings of $2^{19}$ or $2^{20}$ sites, from all
+$\star$), and at $d=0.505$ it is $0.47$, $0.22$, $0.022$ to $0.025$ and $3.7$ to
+$6.9\cdot10^{-4}$ for the same values of $\eps$. Later it decays like $e^{-\kappa\eps^2s}$ with $\kappa\approx0.4$ at $d=0.328$ and
+$\kappa\approx0.75$ at $d=0.505$, and the closed region that is left has about $0.55\sqrt\eps$
+changes of value per site. If this exponential decay in $\eps^2s$ persists as $\eps\to0$ for all
+$d$ in the range, then $p^*_s\le\sup_dq_s(\eps,d)$, and the estimate in the proof of
+Theorem~\ref{thm:Hlow}, applied with $\eps^2s$ a large enough multiple of $\ln(1/\eps)$ (about $60$
+at $\eps=0.005$), gives $\mathrm H(\eps)$ at every noise level (program \texttt{diag\_sim.c}).
 \item \emph{What $p_s$ is.} In the coordinates $y=x\oplus((r+c)\bmod2)$ every cell takes the
 minimum of two inputs or the maximum, by the colour of the cell, and a resampled read enters as a
 fixed value. So the open tower is a monotone system, and $(s,0)$ is open exactly when its value
@@ -7440,9 +7637,18 @@ $s$ independent geometric variables; so $\mathrm H(\eps)$ holds. The simulations
 order $\eps^2$.)
 \end{conjecture}
 
-\noindent With Corollary~\ref{cor:rowsall}, the conjecture would make the smoothing of every
-fixed-distance base solvable in $O_\eps(\log^3n)$ rounds at every positive noise level, uniformly in
-the distance, and in $O_\eps(\log n)$ rounds once the distance is large.
+\noindent For $0.02\le\eps\le0.22$ and $d\in[0.328,0.505]$ the bound holds with $C=21$ and
+$\kappa=\ln(1+7.99\cdot10^{-7})$, and for $0.008\le\eps\le0.02$ and $d\in[0.332,0.502]$ with $C=21$
+and $\kappa=\ln(1+1.61\cdot10^{-8})$ (Lemmas~\ref{lem:diagcomp}, \ref{lem:diagweights}
+and~\ref{lem:diagcover}); this is far from the order $\eps^2$, mainly because the windows are
+short (near $\eps=0.008$ window $6$ is close to its limit, and the linear program at the single
+point $(0.008,0.332)$ allows only $c$ of about $6\cdot10^{-6}$ with $C=20$), and because the search
+takes $c$ at $0.6$ (part~(i)) or $0.1$ (part~(ii)) of what the program allows; choosing one
+function for a box instead of a point costs less than a factor $2$ there. With
+Corollary~\ref{cor:rowsall}, the conjecture would make the smoothing of
+every fixed-distance base solvable in $O_\eps(\log^3n)$ rounds at every positive noise level,
+uniformly in the distance, and in $O_\eps(\log n)$ rounds once the distance is large; by
+Theorem~\ref{thm:Hlow} this holds from noise $0.008$ on.
 
 \section{All bases: at noise \texorpdfstring{$0.72$}{0.72} the expected number of chains can grow}\label{sec:barrier}
 
@@ -12749,6 +12955,41 @@ $(\kappa,r_1)=(0.8,0.8)$, $(0.9,0.9)$ and $(0.9,0.5)$; and it tested the bounds~
 to~\eqref{eq:rowsRb} entry by entry by Monte Carlo. Its programs are in
 \texttt{referee-scripts/rowsR/}.
 
+\medskip\noindent\textbf{\texttt{diag\_check.py}, \texttt{diag\_pcheck.c} and Lemma~\ref{lem:diagcover}.} For
+part~(i), the folder
+\texttt{diag\_cover/} holds the cover: three logs, for the noise levels $[0.1,0.22]$,
+$[0.05,0.1]$ and $[0.02,0.05]$, with $18$, $45$ and $120$ boxes ($23$ with window $3$, $59$ with
+window $4$ and $101$ with window $5$), and one file of weights per box. The run
+\texttt{python3 -I diag\_check.py 1/50 11/50 41/125 101/200} with the three logs prints
+\texttt{COVER VERIFIED}: $183$ boxes, none bad, no cell of the rectangle uncovered, and smallest
+$c/C=799/10^9$; it takes about $20$ minutes. Given a box made wider, a larger $c$ or a smaller $C$,
+it reports the box as bad. The cover was found by \texttt{diag\_search.py} with the
+interior-point solver \texttt{diag\_ipm.c} (the commands are in its header), which checks each box
+with \texttt{diag\_box.py}, an exact check written separately from \texttt{diag\_check.py} (it
+expands the polynomials by multiplication and uses Karp's maximum mean cycle); the search took
+about $25$ minutes. For part~(ii), the five folders \texttt{diag\_cover/noise\_0016\_002} to
+\texttt{diag\_cover/noise\_008\_0085} hold one certificate per box ($6$ with window $5$ and $85$
+with window $6$): the box, $m$, $C=21$, $c$, and the integer coefficients of $a$ and $h$ over the
+denominator $10^{10}$. The run \texttt{./diag\_pcheck -r 1/125 1/50 83/250 251/500} with all $91$
+files prints \texttt{COVER VERIFIED}: no box bad, no cell uncovered, smallest
+$c/C=42521/(2625\cdot10^9)$; it takes about $40$ seconds, and the box itself is read from each
+file, not from a log. It reports a box as bad if, for example, $c$ is multiplied by $10$, the
+range of $\eps$ is widened by $1\%$, the weight of $\star\star\star\star\star\star$ is set to $0$
+or raised by $22$, $u$ and $v$ are exchanged, or the potentials are negated or dropped (smaller
+changes can leave a valid certificate). With \texttt{PCHECK\_EVAL} set it prints the polynomials
+at one point, and these agree with a direct evaluation in floating point to about $12$
+significant digits. The floating-point program \texttt{diag\_fcheck.c}, written separately from
+\texttt{diag\_pcheck.c}, evaluates every edge on a grid of $41\times41$ points of every box and
+finds every value at most $-10^{-8}$ (a cross-check, not part of the proof). The cover was found by \texttt{diag\_psearch.py} with
+\texttt{diag\_ipmp.c}, with $59$ linear programs and about four hours of computing (the commands
+are in its header); window $6$ stops near $\eps=0.0077$ at $d=0.332$ (Remark~\ref{rem:diagcover}). The simulation
+\texttt{diag\_compare.c} runs the open tower and the automaton
+side by side; at noise $0.2$ and $d=0.4$ with $2\cdot10^6$ columns it gives, for example,
+$p_{125}=0.0023$ and $q_{125}=0.064$ (seed $1$), in line with Lemma~\ref{lem:diagcomp}. The
+simulation \texttt{diag\_sim.c} runs the automaton alone, $64$ sites per machine word, for the
+numbers of Remark~\ref{rem:rowsall}(i) (for example \texttt{diag\_sim 16384 0.005 0.328 1600000 2});
+\texttt{diag\_firstorder.py} enumerates the single noise events of Remark~\ref{rem:diagcover}.
+
 \medskip\noindent\textbf{\texttt{greedy\_steps\_check.py}.} For Lemma~\ref{lem:greedysteps}. On
 $3000$ random parent arrays of length up to $60$, of three kinds, it simulates the parallel greedy
 algorithm on the graph $\Gamma(j)$ and checks that the set it finds is $\{i:x_i=1\}$, the recursion
@@ -12972,6 +13213,8 @@ only by their authors.
 P-Completeness Theory}. Oxford University Press, 1995.
 \bibitem{hoeffding} W.~Hoeffding. Probability inequalities for sums of bounded random variables.
 \emph{J.\ Amer.\ Statist.\ Assoc.} 58, 1963.
+\bibitem{hmm} A.~E.~Holroyd, I.~Marcovici and J.~B.~Martin. Percolation games, probabilistic
+cellular automata, and the hard-core model. arXiv:1503.05614.
 \bibitem{krs} C.~P.~Kruskal, L.~Rudolph and M.~Snir. A complexity theory of efficient parallel
 algorithms. \emph{Theoret.\ Comput.\ Sci.} 71(1), 1990.
 \bibitem{okhotin} A.~Okhotin. A simple P-complete problem and its language-theoretic
