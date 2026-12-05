@@ -844,3 +844,19 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_quantized_sink_and_dynamic_conv_weights_match_reference():
+    """Models with quantized sink_proj and dynamic k/v conv weight_proj (e.g. 4-bit MLX quants) dequantize in _Consts."""
+    ref = _model(loop=False, seed=29, experts="", fused=False)
+    fused = _model(loop=False, seed=29, experts="", fused=False)
+    pred = lambda p, mod: isinstance(mod, nn.Linear) and p.endswith(("sink_proj", "weight_proj"))
+    nn.quantize(ref, group_size=64, bits=4, class_predicate=pred)
+    nn.quantize(fused, group_size=64, bits=4, class_predicate=pred)
+    mx.eval(ref.parameters(), fused.parameters())
+    assert inkling.fuse(fused) == TEXT["num_hidden_layers"]
+    toks = mx.random.randint(0, 120, (1, 14), key=mx.random.key(61))
+    c_r, c_f = ref.make_cache(), fused.make_cache()
+    assert _close(fused(toks[:, :10], cache=c_f), ref(toks[:, :10], cache=c_r))
+    for i in range(10, 14):
+        assert _close(fused(toks[:, i : i + 1], cache=c_f), ref(toks[:, i : i + 1], cache=c_r)), i
