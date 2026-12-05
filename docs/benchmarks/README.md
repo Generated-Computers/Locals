@@ -733,6 +733,48 @@ A 96k-token prompt is refused at once: 64,512 tokens fit beside the weights on a
 second after the first token, the build without it in brackets): a file written through a tool 70.9 (73.7), a new
 file through a tool 60.6 (57.2), prose 34.7 (35.1). What the adapter does to the answers was not measured here.
 
+## 14. Alibaba's Qwen4-35B-A3B (M4 Pro, 24 GB)
+
+Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`: 35B, 3B read a token, text only here) in Locals's build
+(`python -m locals.convert_qwen4`: 17.5 GB of weights in memory with the drafting head, and a 20.5 GB n-gram table
+on the SSD) on a MacBook Pro with an M4 Pro and 24 GB, December 2026, the GPU's memory limit at
+20,480 MB, thinking off. Stock MLX is the same build through mlx-lm's generator and the model's plain modules
+(`models/qwen4_moe.py` without `qwen4_fast.py`; no mlx-lm release has the model). How each part works:
+[Runtime and kernels](../runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy).
+
+**Requests at once** (through the server, each request writing 128 tokens at temperature 0; tokens per second all
+requests write together; measured before the drafting head was the engine's):
+
+| Requests at once | Stock MLX | Locals |
+|---|---|---|
+| 1 | 33.0 | 73.0 |
+| 2 | 57.6 | 114.6 |
+| 4 | 83.2 | 133 to 141 |
+| 8 | 103.0 | 164.8 |
+
+With the desktop's apps open (about 5.5 GB), eight at once left this Mac 5 to 7% of its memory and four at once
+13%: `--slots 4` on a 24 GB Mac.
+
+**A request alone, by what it writes** (in the process, 200 tokens, greedy, tokens per second after the prompt;
+the head's drafts stopped at a probability of 0.5, the default is 0.6):
+
+| | Without the drafting head | With it |
+|---|---|---|
+| Prose | 70.5 | 72.7 |
+| Code | 69.8 | 80.3 |
+| JSON | 78.6 | 91.2 |
+
+A story was 5 to 9% slower with the head in runs taken in turn (drafts that the model does not keep cost their
+pass until the engine pauses them). Sampling at temperature 0.7 keeps drafts too (74.6 tokens/s on code).
+
+**Prompts and long contexts**: 690 tokens/s in passes of 1,024 tokens under the 2,048-token budget of sparse
+attention (645 in passes of 512), 485 to 560 at 6,000 to 12,000 tokens. A token's step: 13.8 ms under the budget,
+14.2 at 3,000 tokens and 14.9 at 12,000. The server said 40,960 tokens fit beside the weights on this Mac before the head was loaded, and 28,672 with it
+and 4 GB of other apps open.
+
+**Memory**: 17.5 GB of the Mac's 24 for the weights. With 4 GB of other apps open, 13% of memory was free after
+loading, 9% after 200 tokens of code and 7% after a request with tools; nothing more was written to swap.
+
 ## How the measurements were made
 
 - **Decode speed**: n requests at once, 256 tokens each with the end-of-text token

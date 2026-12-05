@@ -1178,6 +1178,11 @@ class HybridBatchEngine(BatchEngine):
             from . import inkling
 
             return inkling.drafts_ok(cache)
+        if type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1] == "qwen4_moe":
+            # (Qwen4 only: its n-gram layer and its drafting head keep states a pass records per token too)
+            from . import qwen4_fast
+
+            return qwen4_fast.drafts_ok(self.lm, cache)
 
         n = getattr(self, "_solo_gdn", None)
         if n is None:  # the fused GDN layers, or 0 when any layer cannot record its states
@@ -1253,7 +1258,8 @@ class HybridBatchEngine(BatchEngine):
         over ``draft_min_p``: a token it gives 0.9 is the target's nine times in ten, one it gives 0.3 seldom) and
         as far as the row's grammar allows them."""
         mtp = self.lm.mtp
-        got = mtp.draft(r.out[-1], cache[len(cache) - len(mtp.layers):])
+        # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
+        got = mtp.draft(r.out[-1], cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):])
         if got is None:
             return []
         toks, probs = got[0].tolist(), got[1].tolist()

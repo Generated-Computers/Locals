@@ -566,6 +566,39 @@ its caches need; `locals start` says how to raise that, until the next restart.
 [How Locals runs it](docs/runtime/README.md#inkling-2-mini-modelsinkling2_looppy-inklingpy),
 [all its numbers](docs/benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb).
 
+### Qwen4-35B-A3B
+
+Alibaba's [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (text
+only here) needs a Mac with 24 GB of memory or more and about 50 GB of free
+disk while its build is made. For now it needs Locals from GitHub, as Inkling 2
+Mini does. Make its build once. This downloads the 113.6 GB release one file at
+a time, deleting each file once it is converted, and writes the 38 GB build to
+`~/models/Qwen4-35B-A3B-MLX-mixed-3-4bit` (17.5 GB of weights, and the model's
+20.5 GB table of n-gram embeddings, which stays on the SSD). It can be stopped
+and run again; it goes on where it stopped:
+
+```bash
+uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.convert_qwen4
+```
+
+Then use it by its folder:
+
+```bash
+locals code ~/my-project --model ~/models/Qwen4-35B-A3B-MLX-mixed-3-4bit
+```
+
+On an M4 Pro with 24 GB, through the server at temperature 0: 73 tokens/s for
+one request and 165 for eight at once, where mlx-lm's generator on the same
+build gives 33 and 103. The model's own drafting head guesses the next tokens
+for a request alone and Locals checks them in one pass: code went from 70 to
+80 tokens/s and JSON from 79 to 91; prose stays where it was (71 to 73).
+`LOCALS_QWEN4_DRAFT=0` runs without the head. Prompts are read at 690 tokens/s.
+The build takes 17.5 GB of memory, so a 24 GB Mac has little left: with 4 GB
+of other apps open, 7% of its memory was free after a request with tools.
+Close what you can, serve four requests at once at most (`--slots 4`), and
+raise the GPU's memory limit as for Inkling 2 Mini. [How Locals runs it](docs/runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy),
+[all its numbers](docs/benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
+
 ## Using it from your own code
 
 Locals understands the same requests as the OpenAI and Ollama services, so
