@@ -158,7 +158,7 @@ _SOURCE = r"""
                 const int d = lane * 4 + i;
                 const float xn = float(static_cast<T>(o4[i] * r * float(norm_w[d])));
                 const float z = float(zp[d]);
-                yo[d] = static_cast<T>((z / (1.0f + metal::exp(-z))) * xn);
+                yo[d] = static_cast<T>(((SG ? 1.0f : z) / (1.0f + metal::exp(-z))) * xn);  // (SG: Qwen4's gate, a sigmoid)
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -198,7 +198,8 @@ def supported(Hk: int, Hv: int, Dk: int, Dv: int, KC: int) -> bool:
 MAX_S = 16
 
 
-def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, Dk, Dv, NSG=8, states: bool = False, held=None):
+def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, Dk, Dv, NSG=8, states: bool = False, held=None,
+               sigmoid_gate: bool = False):
     """proj (B, S, P) -> y (B, S, Hv*Dv), new conv state, new recurrent state
     [, the recurrent state after each token, (S, B, Hv, Dv, Dk)]. ``held`` (B,) int32, a single token's step only: a
     row with a nonzero flag keeps its conv and recurrent state, its output 0."""
@@ -214,7 +215,7 @@ def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, 
     outs = _kernel(states, held is not None)(
         inputs=[proj, conv_state, conv_w, A_log, dt_bias, state, norm_w] + ([held] if held is not None else []),
         template=[("T", proj.dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv), ("KC", KC), ("NSG", NSG), ("S", S),
-                  ("B", B)],
+                  ("B", B), ("SG", bool(sigmoid_gate))],
         grid=(32, NSG, B * Hv),
         threadgroup=(32, NSG, 1),
         output_shapes=shapes,

@@ -265,11 +265,14 @@ class Runtime:
         from . import moe_kernel
 
         moe_kernel.enable(model)  # (mixture-of-experts models: each expert read once a decode step, however many requests)
-        enable_small_m(small_m_kernel, model)
-        if small_m_kernel:
-            from .kernels import tune_model
+        # (Qwen4 only: its steps are qwen4_fast.py's kernels; neither routed to the small-batch kernels nor tuned, as
+        # locals.lm.patch says and why. Every other model is routed and tuned as before.)
+        if type(model).__module__.rsplit(".", 1)[-1] != "qwen4_moe":
+            enable_small_m(small_m_kernel, model)
+            if small_m_kernel:
+                from .kernels import tune_model
 
-            tune_model(model, mode=tune or os.environ.get("LOCALS_TUNE", "auto"), log=log)
+                tune_model(model, mode=tune or os.environ.get("LOCALS_TUNE", "auto"), log=log)
         mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
         hf = tokenizer._tokenizer
         body = getattr(text_model(model), "model", None)

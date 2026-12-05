@@ -18,11 +18,14 @@ After these steps, `mx.set_wired_limit` is set to the GPU's `max_recommended_wor
 | `runtime.py` | `Runtime` (load, patch, constraint and prompt caches), `set_compute_dtype`, `native_bf16` |
 | `lm.py` | Drop-in replacement for mlx-lm: `load`, `patch`, and mlx-lm's `generate`, `stream_generate`, `batch_generate` and `BatchGenerator` re-exported unchanged |
 | `fuse.py` | Projection fusion, `FusedAttention`, `FusedFlintAttention`, `FusedMLP`, `FusedGatedDeltaNet`, `FusedGatedAttention`, `FusedHybridBody` |
-| `models/` | Architectures the pinned mlx-lm lacks, registered where mlx-lm imports models (`models.register`): Flint, LFM3, Inkling 2 |
+| `models/` | Architectures the pinned mlx-lm lacks, registered where mlx-lm imports models (`models.register`): Flint, LFM3, Inkling 2, Qwen4 |
 | `inkling.py` | Inkling 2's one-token step in kernels: `mix`, `kv_prep`, `attend`, `route`, `act`, `combine` |
 | `inkling_experts.py` | Inkling 2's NVFP4 experts read once for the rows that share them (`slots`, `xmm`) |
 | `inkling_draft.py` | Inkling 2's bundled draft model: up to 7 tokens ahead in one small pass, its context in caches the target's passes feed |
 | `convert_inkling.py` | Inkling 2 Mini's build for a 24 GB Mac from the release |
+| `qwen4_fast.py` | Qwen4's layers in kernels: hyper-connections, router and experts, gated delta projections, attention's heads and the indexer's pick; `bind_draft`, `drafts_ok` |
+| `qwen4_draft.py` | Qwen4's drafting head outside the engine: `write` (greedy text with drafts, for measuring) |
+| `convert_qwen4.py` | Qwen4-35B-A3B's build for a 24 GB Mac from the release, a file at a time |
 | `moe.py` | Flint's mixture-of-experts block: the router and expert kernels, fused expert gate/up |
 | `qk_kernel.py` | Per-head q/k RMS norms and RoPE in one kernel (Flint's attention) |
 | `qkv.py` | 8-bit keys and values for full-attention layers (`LOCALS_KV_BITS=8`): the attention kernels and the batch cache |
@@ -793,6 +796,71 @@ values is forced text. The
 first request with a set of tools: 2.0 s to the first token where the tables took 6.6; after it 45 to 52 tokens/s.
 
 
+## Qwen4-35B-A3B (`models/qwen4_moe.py`, `qwen4_fast.py`)
+
+Alibaba's Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, model type `qwen4_moe`): 35B parameters in 40 layers, about 3B of them
+read a token, a 20B table of n-gram embeddings, a 2B head that drafts tokens, and a vision tower Locals leaves out.
+No mlx-lm release has it. `models/qwen4_moe.py` is written from transformers' `modeling_qwen4_moe.py` with MLX
+operations, under the release's parameter names (`Model.sanitize` renames them to mlx-lm's Qwen3.5 layout), and the
+drafting head, which transformers leaves out, as vLLM and SGLang compute it. It was not compared with transformers
+number by number (the Mac it was written on has no PyTorch): its hashing, hyper-connections and attention masks are
+checked against NumPy in `tests/test_qwen4.py`, and the build answers questions and finds a fact placed in 14,000
+tokens.
+
+**The model.** The hidden state is four residual streams of 2,048 (8,192 wide). Each sublayer reads them through a
+hyper-connection (`GatedResidual`: an RMS norm a stream, a low-rank 8,192 to 256 to 8,192 sigmoid mix, the mean
+over streams) and its output is added to each stream with a weight of its own; a last one mixes the streams for the
+output layer, with no final norm. 30 layers are Qwen3.5's gated delta layers with a sigmoid output gate; 10 are
+attention with an indexer (4 query heads, one key head of 128; keys pooled in groups of four) that picks the 512
+groups a query reads, plus the unfinished group before it, so under about 2,050 tokens it is plain causal attention.
+Every layer routes a token to 8 of 256 experts and adds a gated shared one. The second layer adds n-gram embeddings:
+16 hashes of the last two and three tokens, each a row of the table.
+
+**The build.** The release is 113.6 GB in bfloat16. `python -m locals.convert_qwen4` downloads a file, converts it
+and deletes it (resumable; sha256 checked): routed experts 3-bit, their down projections 4-bit in the 20 layers
+mlx-lm's mixed_3_4 recipe gives more bits, the embedding, the output layer, the routers, the shared experts' gates,
+the hyper-connections, the n-gram layer's projections and the indexers 8-bit, every other linear layer 4-bit: 17.5
+GB with the drafting head (`model-mtp-*.safetensors`, 0.4 GB in memory). The n-gram table is not in the weights:
+160,003,584 rows of 128 as int8 with a scale a row (`ngram.i8`, 20.5 GB; 0.65% relative error), mapped from the
+SSD. `NgramTable` reads a token's 16 rows with `os.preadv` on 16 threads and keeps the last 65,536: 0.65 ms a token
+cold, 0.02 warm. In memory: 17.1 GB of weights, 17.5 with the head, which leaves a 24 GB Mac little: with 4 GB of other apps open,
+13% of its memory was free after loading and 7% after a request with tools (no swap written).
+
+**Caches.** A flat list, a layer's entry then its second where it has one: a gated delta layer's two arrays;
+attention's keys and values, then the indexer's as a KV cache too (a key a token, and each finished group's pooled
+key at the group's last column), so the engine's merge, filter, trim, padding and rewind work on it unchanged; the
+n-gram layer's conv window and last tokens, kept as a gated delta layer keeps its state per token. With the
+drafting head, three more at the end (`Draft.cache_entries`).
+
+**A token's step** (`qwen4_fast.fuse`, which `fuse_model` calls for this model alone). Hyper-connections: the
+group norm with the add before it in one kernel, the low-rank mix as two 8-bit kernels for up to 16 rows (MLX's
+products for prompts), the weighted add into the streams. Experts: the router and the shared gate in one product, a
+routing kernel, `moe.experts_up` and `experts_down(raw=True)` on the 3- and 4-bit experts, and one kernel for the
+weighted sum, the shared expert and the add. Gated delta layers: two products and `gdn_kernel.py`'s step with a
+sigmoid gate (template `SG`). Attention: q, k and v in one product, a kernel for the heads' norms and rotary
+positions, and past the 2,048-token budget two kernels that score the groups and copy the chosen keys and values
+out of the cache, where the module masks every key. `Body.hand_over` gives the GPU each layer as it is built
+(`mx.async_eval`): building a step's 900 kernels takes Python 4.5 ms, during which the GPU otherwise waits (17.4 to
+12.9 ms a token on an M4 Pro). For 3 to 16 rows a 4-bit projection takes the fastest of `kernels.py`'s kernels
+where this GPU's tune cache has timings for its shape; Qwen4 itself is never tuned and not routed by
+`enable_small_m` (`lm.patch`, `Runtime.__init__`, the service's idle tuner: tuning beside its 16 GB of weights left
+a 24 GB Mac 13% of its memory). Fused layers equal the plain modules to 4e-7 in float32; in bfloat16 they are as
+near a float32 copy of a layer as the modules are.
+
+**The drafting head** (`qwen4_moe.Draft`, `qwen4_fast.bind_draft`). One attention layer of its own that reads the
+model's four streams at a position with the embedding of the token after it; its mixed output through the model's
+output layer is the token after that, and a draft further ahead is the same layer on its own streams. `Draft.bind`
+makes it the model's draft model as Inkling 2's is (`lm.mtp`): every pass of the model writes the head's keys
+(`absorb`, from `Body.streams`), `draft` gives up to `depth` (2) greedy tokens with the probability of the drafts
+so far together and stops at `draft_min_p` (0.6), and the engine checks them in one pass for a request alone and
+takes back what the model did not write (`_solo_model_draft`, `_solo_rewind`; `qwen4_fast.drafts_ok`). A pass of 1,
+2 and 3 tokens takes 13.7, 18.6 and 22.7 ms on an M4 Pro and a draft 2.95 ms a token, 2.5 of them the 248,320-token
+output layer. Passes of different widths round differently in bfloat16, so text written with drafts and without
+agree until a near-tie between two tokens (the first 77 of 200 tokens in one check). `LOCALS_QWEN4_DRAFT=0` loads
+no head (prompt states saved on the SSD are kept apart, `@nodraft`); `LOCALS_QWEN4_DRAFT_MIN_P`,
+`LOCALS_QWEN4_DRAFT_DEPTH`, `LOCALS_QWEN4_DRAFT_TOKEN_COST` and `LOCALS_QWEN4_DRAFT_MODEL_COST` set what the engine
+weighs a draft by. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
+
 ## Quantized matmul routing (`kernels.py`)
 
 **Why.** MLX's quantized matrix-vector kernel runs one input row per threadgroup, so M rows read the weights M times. From M >= 6 (measured on an M2 Pro, for large matrices), MLX switches to a 32-row tiled kernel instead (`kernels.py`). With BM = 32 and a 2 x 2 simdgroup layout, a pass over 6 to 32 tokens costs as much as 32 rows (`mma_kernel.py`). Both kernels waste work at small M. Small M is the common case in Locals: forced spans and small decode batches.
@@ -988,6 +1056,9 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_QK_KERNEL` | `1` | `0`: Flint's q/k norms and RoPE as four MLX kernels (`qk_kernel.USE_QK_KERNEL`) |
 | `LOCALS_KV_BITS` | `16` | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing |
 | `LOCALS_GDN_FAST` | timed | `1`: unpadded prompts through MLX's `mx.fast.gated_delta_update` in Qwen3.5's recurrent layers; `0`: through mlx-lm's kernel (`kernels.gdn_fast`) |
+| `LOCALS_QWEN4_DRAFT` | `1` | `0`: Qwen4 without its drafting head (`qwen4_fast.bind_draft`) |
+| `LOCALS_QWEN4_DRAFT_MIN_P` | `0.6` | A round of Qwen4's drafts stops at the draft that takes the head's probability of them together to this or less |
+| `LOCALS_QWEN4_DRAFT_DEPTH` | `2` | Most tokens Qwen4's head drafts a round |
 
 ## Code switches
 

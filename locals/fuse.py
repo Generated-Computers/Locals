@@ -246,7 +246,7 @@ class FusedGatedDeltaNet(nn.Module):
             outs = gdn_decode(
                 proj, cache[0], self._conv_w, self.A_log, self.dt_bias, cache[1], self.norm.weight,
                 self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim, states=want,
-                held=held,
+                held=held, sigmoid_gate=getattr(self, "_sigmoid_gate", False),  # (Qwen4's output gate: qwen4_fast)
             )
             y = outs[0]
             if want:
@@ -392,6 +392,10 @@ def fuse_model(model) -> int:
         from . import inkling
 
         return inkling.fuse(model)
+    if type(model).__module__.rsplit(".", 1)[-1] == "qwen4_moe":  # (its own layers: qwen4_fast.py)
+        from . import qwen4_fast
+
+        return qwen4_fast.fuse(model)
     body = getattr(model, "model", None)
     if body is None or not hasattr(body, "layers"):
         return 0

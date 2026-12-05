@@ -2,6 +2,26 @@
 
 ## 0.2.3 (unreleased)
 
+- Alibaba's Qwen4-35B-A3B runs in Locals, text only (`models/qwen4_moe.py`, `qwen4_fast.py`,
+  `python -m locals.convert_qwen4`; no mlx-lm release has the model). 40 layers over four residual streams joined by
+  hyper-connections: 30 gated delta layers and 10 of sparse attention whose indexer picks the 512 groups of four
+  keys a query reads, 8 of 256 experts a token and a shared one, a table of 160 million n-gram embeddings read at
+  one layer, and a head that drafts tokens. The converter downloads the 113.6 GB release a file at a time and
+  writes a 38 GB build a 24 GB Mac runs: 17.5 GB of weights (experts 3-bit, their down projections 4-bit in the
+  layers mlx-lm's mixed_3_4 recipe gives more bits, the embedding, output layer, routers and hyper-connections
+  8-bit, the rest 4-bit) and the n-gram table as 20.5 GB of int8 rows that stay on the SSD (16 rows a token, read
+  on the CPU). A token's step is kernels of its own (hyper-connections, router and experts, gated delta, attention's
+  heads and the indexer's pick past 2,048 tokens), each layer handed to the GPU as it is built; rows are batched,
+  merged and taken back as any model's. The drafting head is the engine's draft model for a request alone, as
+  Inkling 2's (`LOCALS_QWEN4_DRAFT=0`: without it). On an M4 Pro with 24 GB, through the server, 128 tokens each at
+  temperature 0, for 1, 2, 4 and 8 requests at once: 73, 115, 133 to 141 and 165 tokens/s, where mlx-lm's generator
+  on the same build and the model's plain modules gives 33, 58, 83 and 103. A request alone with the head, 200
+  tokens: code 80 tokens/s (70 without), JSON 91 (79), prose 73 (71). Prompts are read at 690 tokens/s under 2,048
+  tokens. Every engine change is for Qwen4 alone: the gated delta kernel's sigmoid gate (`SG`, off for Qwen3.5),
+  `experts_down(raw=)`, and Qwen4 is neither routed to the small-batch kernels nor tuned (tuning beside 16 GB of
+  weights left a 24 GB Mac 13% of its memory). Not done: the vision tower, and a number-by-number comparison with
+  transformers' code (the model is written from it; checked here are its parts against NumPy, fused against plain
+  modules in float32, and the build's answers). [Its numbers](docs/benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 - Inkling 2: a reply the token limit ended at a message's header (`<|message_model|>`) is empty, where the marker was
   its content under a finish of `length`: a request with a `max_tokens` of 1, which some agent harnesses send to keep
   their prompt cache warm, or a reply cut right after its reasoning. The header comes off a reply's text with or

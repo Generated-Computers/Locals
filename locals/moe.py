@@ -463,11 +463,12 @@ def experts_up(x: mx.array, inds: mx.array, gate_up, order: Optional[mx.array] =
 
 
 def experts_down(h: mx.array, inds: mx.array, weights: mx.array, down, shared=None, order: Optional[mx.array] = None,
-                 r: Optional[int] = None, residual=None, norm=None):
+                 r: Optional[int] = None, residual=None, norm=None, raw: bool = False):
     """sum_k weights[t, k] * down_{inds[t, k]}(h[t, k]) (+ ``shared``) (+ ``residual``, added last as the decoder layer
     adds it): ``h`` (T * K, I) -> (T, D). Each slot's projection (rows sharing an expert read it once), then a combine
     that sums a token's slots in their order. ``r`` output rows a lane (default: 4 from EXPERT_ROWS_FROM tokens) give
-    the same bits. With ``residual`` and ``norm`` (an RMSNorm, the next layer's input norm): (that sum, its norm)."""
+    the same bits. With ``residual`` and ``norm`` (an RMSNorm, the next layer's input norm): (that sum, its norm).
+    ``raw`` (Qwen4 only, whose combine is its own: qwen4_fast.py): each slot's projection (T * K, D), not combined."""
     global _down_kernel, _combine_kernel
     if _down_kernel is None:
         _down_kernel = mx.fast.metal_kernel(name="locals_experts_down_rows",
@@ -487,6 +488,8 @@ def experts_down(h: mx.array, inds: mx.array, weights: mx.array, down, shared=No
                          template=[("T", h.dtype), ("BITS", down.bits), ("D", D), ("I", I), ("K", K), ("R", r)],
                          grid=(S * (D // (rps * r)) * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, D)],
                          output_dtypes=[h.dtype])
+    if raw:
+        return ys
     has, res = shared is not None, residual is not None
     none = mx.zeros((1,), dtype=h.dtype)
     if res and norm is not None:

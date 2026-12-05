@@ -478,7 +478,8 @@ class BatchService:
         eos = list(rt.vocab.eos_ids)
         from . import kernels
 
-        if kernels._DEFER:  # tuned while idle, smallest batches first
+        # (Qwen4 only: never tuned, while idle either: locals.lm.patch says why)
+        if kernels._DEFER and type(rt.model).__module__.rsplit(".", 1)[-1] != "qwen4_moe":  # tuned while idle, smallest batches first
             self._tune_work = kernels.pending_work(rt.model)
 
         class Free(Controller):
@@ -503,6 +504,10 @@ class BatchService:
 
             # (Qwenputer on another Qwen part, LOCALS_QWENPUTER_BASE: its cached states kept apart from the 4B's)
             cache_id = self.model_id if not calc or QP.BASE == QP.DEFAULT_BASE else self.model_id + "@" + Path(QP.BASE).name
+            text = getattr(rt.model, "language_model", rt.model)
+            if type(text).__module__.rsplit(".", 1)[-1] == "qwen4_moe" and getattr(text, "mtp", None) is None:
+                # (Qwen4 only: a state saved with its drafting head has the head's caches; one saved without is kept apart)
+                cache_id += "@nodraft"
             tag = (cache_id.strip("/").replace("/", "--")[-80:] + "--" + str(getattr(rt, "dtype", "")).split(".")[-1]
                    + "--" + _weights_fingerprint(QP.BASE if calc else self.model_id))
             root = Path(os.environ.get("LOCALS_DISK_CACHE_DIR") or Path.home() / ".cache" / "locals" / "prompts")
