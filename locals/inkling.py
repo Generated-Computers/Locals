@@ -767,6 +767,73 @@ def combine(ys, weights, state, taps, resid, seq: bool = False, direction=None):
 ONCE_MAX = 32  # rows whose experts are read once (inkling_experts.xmm: 16 rows 77 ms against MLX's 115; 64 rows 280 against 269)
 
 
+def _can_ring_update(kv, win: int, M: int) -> bool:
+    if not isinstance(kv, (BatchRotatingKVCache, RotatingKVCache)):
+        return False
+    if kv.keys is None or kv.max_size < win + M:
+        return False
+    if getattr(kv, "keep", 0) != 0 or getattr(kv, "_lengths", None) is not None:
+        return False
+    prev = kv._offset if isinstance(kv, BatchRotatingKVCache) else kv.offset
+    if prev < kv.max_size and prev + M > kv.max_size:
+        return False
+    if prev >= kv.max_size and kv.keys.shape[2] < kv.max_size:
+        return False
+    return True
+
+
+def _kv_update_ring(kv, ko: mx.array, vo: mx.array):
+    """In-place multi-token update for a sliding RotatingKVCache/BatchRotatingKVCache with slack >= M."""
+    cap = kv.max_size
+    M = ko.shape[2]
+    is_batch = isinstance(kv, BatchRotatingKVCache)
+    prev = kv._offset if is_batch else kv.offset
+    if kv.keys.shape[2] > cap:
+        trim_size = kv.keys.shape[2] - cap
+        kv.keys = kv._trim(trim_size, kv.keys)
+        kv.values = kv._trim(trim_size, kv.values)
+        kv._idx = cap
+        if is_batch:
+            kv.left_padding = kv.left_padding - trim_size
+    if prev < cap:
+        if kv.keys.shape[2] < prev + M:
+            B, H, _, D = ko.shape
+            add = min(max(kv.step, M), cap - kv.keys.shape[2])
+            kv.keys = mx.concatenate([kv.keys, mx.zeros((B, H, add, D), ko.dtype)], axis=2)
+            kv.values = mx.concatenate([kv.values, mx.zeros((B, H, add, vo.shape[3]), vo.dtype)], axis=2)
+        kv.keys[..., prev : prev + M, :] = ko
+        kv.values[..., prev : prev + M, :] = vo
+        kv._idx = prev + M
+        if is_batch:
+            kv._offset = prev + M
+            kv.offset = kv.offset + M
+            kv.keys = mx.depends(kv.keys, (kv.left_padding, kv.offset))
+        else:
+            kv.offset = prev + M
+        return kv.keys_and_values()
+    idx = 0 if kv._idx == cap else kv._idx
+    if idx + M <= cap:
+        kv.keys[..., idx : idx + M, :] = ko
+        kv.values[..., idx : idx + M, :] = vo
+        kv._idx = idx + M
+    else:
+        first = cap - idx
+        kv.keys[..., idx:cap, :] = ko[..., :first, :]
+        kv.keys[..., : M - first, :] = ko[..., first:, :]
+        kv.values[..., idx:cap, :] = vo[..., :first, :]
+        kv.values[..., : M - first, :] = vo[..., first:, :]
+        kv._idx = M - first
+    if is_batch:
+        kv.rotated = True
+        kv._offset += M
+        kv.offset = kv.offset + M
+        kv.left_padding = kv.left_padding - M
+        kv.keys = mx.depends(kv.keys, (kv.left_padding, kv.offset))
+    else:
+        kv.offset += M
+    return kv.keys, kv.values
+
+
 def _read_once(E) -> bool:
     """Whether the experts are of the kind ``inkling_experts.xmm`` reads: NVFP4 with a scale an expert, the release's
     (and a build's for every layer; MXFP8 ones, and experts not quantized, stay MLX's). ``LOCALS_INKLING_XMM=0``:
@@ -942,11 +1009,13 @@ class FusedText(ink.TextModel):
             qk_threshold=A.qk_threshold, rel_threshold=A.rel_l2_clip.threshold, eps=A.eps, seq=seq)
         if seq:  # (M, kv heads, 1, hd) to the cache's (1, kv heads, M, hd)
             ko, vo = ko.transpose(2, 1, 0, 3), vo.transpose(2, 1, 0, 3)
-        keys, values = kv.update_and_fetch(ko, vo)
+        if seq and layer.sliding and _can_ring_update(kv, A.window, M):
+            keys, values = _kv_update_ring(kv, ko, vo)
+        else:
+            keys, values = kv.update_and_fetch(ko, vo)
         S = keys.shape[2]
-        if S <= window(qo.shape[-1]) or (seq and layer.sliding):
-            # (a pass over several tokens leaves a window in order, with the keys the pass pushes out still there)
-            idx = kv._idx if not seq and isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
+        if S <= window(qo.shape[-1]) or (layer.sliding and A.window <= window(qo.shape[-1])):
+            idx = (kv._idx % S) if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
             a = attend(qo, keys, values, bias, sinks, gate, idx, counts, A.scale, gate_at, A.window, seq)
         else:  # a global layer past the kernel's window: MLX's attention
@@ -1099,8 +1168,18 @@ def rewind(cache, drop: int) -> None:
         if isinstance(c, ArraysCache):
             pass
         elif isinstance(c, BatchRotatingKVCache):
-            n = c.keys.shape[2] - drop
-            c.keys, c.values = c.keys[..., :n, :], c.values[..., :n, :]
-            c._idx, c._offset, c.offset = n, c._offset - drop, c.offset - drop
+            if c.keys.shape[2] > c.max_size:
+                n = c.keys.shape[2] - drop
+                c.keys, c.values = c.keys[..., :n, :], c.values[..., :n, :]
+                c._idx, c._offset, c.offset = n, c._offset - drop, c.offset - drop
+            elif c.rotated:
+                c._idx = ((c._idx - drop - 1) % c.max_size) + 1
+                c._offset -= drop
+                c.offset = c.offset - drop
+                c.left_padding = c.left_padding + drop
+            else:
+                c._idx -= drop
+                c._offset -= drop
+                c.offset = c.offset - drop
         else:
             c.trim(drop)
