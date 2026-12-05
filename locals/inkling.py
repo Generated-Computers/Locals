@@ -878,8 +878,14 @@ class FusedText(ink.TextModel):
         got, visit = {}, [0]
 
         def run(first, layers, x, blocks, bank=None):
+            if bank is not None and bank[1].shape[0] == 1:
+                D = bank[1].shape[1]
+                msgs = mix(bank[1], bank[0], self.message_input.query.reshape(-1, D),
+                           shape=(len(layers), 1, 4, D))[0]
+            else:
+                msgs = None
             for i, layer in enumerate(layers):
-                messages = None if bank is None else mix(bank[1], bank[0], self.message_input.query[i])[0]
+                messages = None if bank is None else (msgs[i] if msgs is not None else mix(bank[1], bank[0], self.message_input.query[i])[0])
                 if taps is not None and visit[0] in taps.visits:
                     got[visit[0]] = x
                 visit[0] += 1
@@ -972,7 +978,11 @@ class FusedText(ink.TextModel):
         if _read_once(E) and M <= ONCE_MAX:
             # each expert read once for the rows routed to it (locals/inkling_experts.py): MLX's gather reads it
             # again for every row, 8 ms a row over the 48 visits whatever the rows share
-            table = once.slots(inds, E.gate_up_proj.weight.shape[0], 1 if M == 1 else 2)
+            if M == 1:
+                k = inds.shape[-1]
+                table = (inds.reshape(-1).astype(mx.int32), _small(mx.int32, (1,) * k), _small(mx.int32, tuple((i,) for i in range(k))))
+            else:
+                table = once.slots(inds, E.gate_up_proj.weight.shape[0], 2)
             hidden = once.xmm(E.gate_up_proj, mlp_in.reshape(M, D), table, inds.size, inds.shape[-1], False, (E.gate_softcap, E.up_softcap))
             ys = once.xmm(E.down_proj, hidden, table, inds.size, inds.shape[-1], True)
         elif inds.size >= 64:  # by expert, as mlx-lm: MLX then reads an expert once for its tokens
