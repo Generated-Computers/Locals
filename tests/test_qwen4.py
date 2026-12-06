@@ -411,7 +411,8 @@ def test_writing_with_drafts_is_the_models_own_text():
     for drafts in (0, 2, 5):
         w = qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=drafts)
         assert w.tokens == plain and w.kept <= w.drafted <= w.rounds * drafts, drafts
-    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[9]]).tokens == plain[:10]
+    stop_idx = next(i for i in range(5, len(plain)) if plain[i] not in plain[:i])
+    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[stop_idx]]).tokens == plain[: stop_idx + 1]
 
 
 def test_a_fused_gated_delta_step_is_the_reference_step():

@@ -208,11 +208,32 @@ inline ulong chunk8(const device uint32_t* wp, int c) {
 // 3 bits: a masked value (below 2^23) becomes a float without an int-to-float conversion, ORed into the mantissa of
 // 2^23 and 2^23 subtracted (exact); value 7 (bits 21 to 23) is shifted down 3 first and its input divided by 2^18
 // instead of 2^21, the same product.
+template <typename T> inline void load8_(const device T* p, thread float* xv) {
+    for (int i = 0; i < 8; i++) xv[i] = float(p[i]);
+}
+template <> inline void load8_<half>(const device half* p, thread float* xv) {
+    const float4 a = float4(*((const device packed_half4*)p));
+    const float4 b = float4(*((const device packed_half4*)(p + 4)));
+    xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+    xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+}
+template <> inline void load8_<bfloat16_t>(const device bfloat16_t* p, thread float* xv) {
+    const uint4 u = *((const device packed_uint4*)p);
+    xv[0] = as_type<float>(u.x << 16); xv[1] = as_type<float>(u.x & 0xffff0000u);
+    xv[2] = as_type<float>(u.y << 16); xv[3] = as_type<float>(u.y & 0xffff0000u);
+    xv[4] = as_type<float>(u.z << 16); xv[5] = as_type<float>(u.z & 0xffff0000u);
+    xv[6] = as_type<float>(u.w << 16); xv[7] = as_type<float>(u.w & 0xffff0000u);
+}
+
 template <int BITS>
 inline float qdot8(ulong v, thread const float* xs) {
     constexpr uint mask = (1u << BITS) - 1;
     float s = 0.0f;
-    if (BITS == 3) {
+    if (BITS == 4) {
+        const uint w = uint(v), wh = w >> 12;
+        for (int i = 0; i < 5; i++) s += (as_type<float>((w & (15u << (4 * i))) | 0x4B000000u) - 8388608.0f) * xs[i];
+        for (int i = 5; i < 8; i++) s += (as_type<float>((wh & (15u << (4 * i - 12))) | 0x4B000000u) - 8388608.0f) * xs[i];
+    } else if (BITS == 3) {
         const uint w = uint(v);
         for (int i = 0; i < 7; i++) s += (as_type<float>((w & (7u << (3 * i))) | 0x4B000000u) - 8388608.0f) * xs[i];
         s += (as_type<float>(((w >> 3) & (7u << 18)) | 0x4B000000u) - 8388608.0f) * xs[7];
@@ -227,7 +248,10 @@ inline float qdot8(ulong v, thread const float* xs) {
 
 template <int BITS>
 inline void prescale8(thread float* xs) {
-    if (BITS == 3) {
+    if (BITS == 4) {
+        for (int i = 1; i < 5; i++) xs[i] *= 1.0f / float(1u << (4 * i));
+        for (int i = 5; i < 8; i++) xs[i] *= 1.0f / float(1u << (4 * i - 12));
+    } else if (BITS == 3) {
         for (int i = 1; i < 7; i++) xs[i] *= 1.0f / float(1u << (3 * i));
         xs[7] *= 1.0f / float(1u << 18);
     } else if (BITS * 8 <= 32) {
@@ -273,7 +297,8 @@ _UP_SRC = """
         for (int r = 0; r < R; r++) { qg[r] = 0.0f; qu[r] = 0.0f; }
         for (int c = 0; c < 8; c++) {
             float xv[8];
-            for (int i = 0; i < 8; i++) { xv[i] = float(xr[c * 8 + i]); xs += xv[i]; }
+            load8_<T>(xr + c * 8, xv);
+            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
             prescale8<BITS>(xv);
             for (int r = 0; r < R; r++) {
                 qg[r] += qdot8<BITS>(wg[r][c], xv);
@@ -324,7 +349,8 @@ _DOWN_SRC = """
         for (int r = 0; r < R; r++) qv[r] = 0.0f;
         for (int c = 0; c < 8; c++) {
             float xv[8];
-            for (int i = 0; i < 8; i++) { xv[i] = float(hr[c * 8 + i]); xs += xv[i]; }
+            load8_<T>(hr + c * 8, xv);
+            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
             prescale8<BITS>(xv);
             for (int r = 0; r < R; r++) qv[r] += qdot8<BITS>(wd[r][c], xv);
         }

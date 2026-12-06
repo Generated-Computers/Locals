@@ -28,10 +28,10 @@ _SOURCE = r"""
     const uint hv = n % Hv;
     const uint hk = hv / (Hv / Hk);
     constexpr int C = 2 * Hk * Dk + Hv * Dv;
-    constexpr int P = C + Hv * Dv + 2 * Hv;
+    constexpr int P = HAS_BA ? (C + Hv * Dv) : (C + Hv * Dv + 2 * Hv);
     constexpr int RPS = Dv / NSG;  // state rows per simdgroup
-    const device T* prb = proj + b * S * P;
-    const device T* csb = conv_state + b * (KC - 1) * C;
+    const device T* prb = proj + size_t(b) * S * P;
+    const device T* csb = conv_state + size_t(b) * (KC - 1) * C;
 
     threadgroup float q_s[Dk];
     threadgroup float k_s[Dk];
@@ -68,8 +68,8 @@ _SOURCE = r"""
         const device T* pr = prb + t * P;
         // 1. conv + silu over the window [conv state | inputs 0..t], and the gates.
         if (tid == 0) {
-            const float bb = float(pr[C + Hv * Dv + hv]);
-            const float aa = float(pr[C + Hv * Dv + Hv + hv]);
+            //BA// const float bb = float(ba[(b * S + t) * (2 * Hv) + hv]), aa = float(ba[(b * S + t) * (2 * Hv) + Hv + hv]);
+            //NOBA// const float bb = float(pr[C + Hv * Dv + hv]), aa = float(pr[C + Hv * Dv + Hv + hv]);
             const float beta = float(static_cast<T>(1.0f / (1.0f + metal::exp(-bb))));
             const float x = float(static_cast<T>(aa + float(dt_bias[hv])));
             const float sp = float(static_cast<T>(x > 20.0f ? x : metal::log(1.0f + metal::exp(x))));
@@ -77,13 +77,12 @@ _SOURCE = r"""
             gate_s[1] = beta;
         }
         for (uint i = tid; i < 2 * Dk + Dv; i += NSG * 32) {
+            const int seg = i < Dk ? 0 : (i < 2 * Dk ? 1 : 2);
             int ch;
-            if (i < Dk) {
-                ch = hk * Dk + i;
-            } else if (i < 2 * Dk) {
-                ch = Hk * Dk + hk * Dk + (i - Dk);
-            } else {
-                ch = 2 * Hk * Dk + hv * Dv + (i - 2 * Dk);
+            switch (seg) {
+                case 0: ch = hk * Dk + i; break;
+                case 1: ch = Hk * Dk + hk * Dk + (i - Dk); break;
+                default: ch = 2 * Hk * Dk + hv * Dv + (i - 2 * Dk); break;
             }
             float acc = 0.0f;
             for (int j = 0; j < KC; j++) {
@@ -93,9 +92,11 @@ _SOURCE = r"""
             }
             const float cv = float(static_cast<T>(acc));
             const float sv = float(static_cast<T>(cv / (1.0f + metal::exp(-cv))));
-            if (i < Dk) { q_s[i] = sv; }
-            else if (i < 2 * Dk) { k_s[i - Dk] = sv; }
-            else { v_s[i - 2 * Dk] = sv; }
+            switch (seg) {
+                case 0: q_s[i] = sv; break;
+                case 1: k_s[i - Dk] = sv; break;
+                default: v_s[i - 2 * Dk] = sv; break;
+            }
             if (t == S - 1 && (i >= 2 * Dk || qk_owner)) {
                 // New conv state: the last KC-1 entries of [conv state | inputs].
                 device T* co = conv_state_out + b * (KC - 1) * C + ch;
@@ -110,14 +111,15 @@ _SOURCE = r"""
         // 2. q/k RMS norms: simdgroup 0 for q, 1 for k.
         if (sgi < 2) {
             threadgroup float* src = sgi == 0 ? q_s : k_s;
-            float4 v4 = float4(src[lane * 4], src[lane * 4 + 1], src[lane * 4 + 2], src[lane * 4 + 3]);
+            const float4 v4 = *((const threadgroup packed_float4*)(src + lane * 4));
             const float ss = simd_sum(dot(v4, v4));
             const float r = metal::rsqrt((ss + 1e-6f) / float(Dk));  // reference l2norm eps on sum(x^2)
-            const float scale = sgi == 0 ? (1.0f / float(Dk)) : metal::rsqrt(float(Dk));
-            for (int i = 0; i < 4; i++) {
-                const float nv = float(static_cast<T>(v4[i] * r));
-                src[lane * 4 + i] = float(static_cast<T>(nv * static_cast<float>(static_cast<T>(scale))));
-            }
+            const float sc_t = static_cast<float>(static_cast<T>(sgi == 0 ? (1.0f / float(Dk)) : metal::rsqrt(float(Dk))));
+            const float4 nv = float4(float(static_cast<T>(v4.x * r)), float(static_cast<T>(v4.y * r)),
+                                     float(static_cast<T>(v4.z * r)), float(static_cast<T>(v4.w * r)));
+            *((threadgroup packed_float4*)(src + lane * 4)) = float4(
+                float(static_cast<T>(nv.x * sc_t)), float(static_cast<T>(nv.y * sc_t)),
+                float(static_cast<T>(nv.z * sc_t)), float(static_cast<T>(nv.w * sc_t)));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -125,8 +127,8 @@ _SOURCE = r"""
         {
             const float g = gate_s[0];
             const float beta = gate_s[1];
-            const float4 q4 = float4(q_s[lane * 4], q_s[lane * 4 + 1], q_s[lane * 4 + 2], q_s[lane * 4 + 3]);
-            const float4 k4 = float4(k_s[lane * 4], k_s[lane * 4 + 1], k_s[lane * 4 + 2], k_s[lane * 4 + 3]);
+            const float4 q4 = *((const threadgroup packed_float4*)(q_s + lane * 4));
+            const float4 k4 = *((const threadgroup packed_float4*)(k_s + lane * 4));
             for (int r = 0; r < RPS; r++) {
                 const uint dv = sgi * RPS + r;
                 float4 sr = (S > 1 ? st[r] : *((const device float4*)(state_in + (base + dv) * Dk) + lane)) * g;
@@ -149,10 +151,10 @@ _SOURCE = r"""
 
         // 4. gated RMS norm of the head's output.
         if (sgi == 0) {
-            float4 o4 = float4(o_s[lane * 4], o_s[lane * 4 + 1], o_s[lane * 4 + 2], o_s[lane * 4 + 3]);
+            const float4 o4 = *((const threadgroup packed_float4*)(o_s + lane * 4));
             const float ss = simd_sum(dot(o4, o4));
             const float r = metal::rsqrt(ss / float(Dv) + 1e-6f);
-            device T* yo = y + (b * S + t) * Hv * Dv + hv * Dv;
+            device T* yo = y + size_t(b * S + t) * Hv * Dv + hv * Dv;
             const device T* zp = pr + C + hv * Dv;
             for (int i = 0; i < 4; i++) {
                 const int d = lane * 4 + i;
@@ -161,7 +163,7 @@ _SOURCE = r"""
                 yo[d] = static_cast<T>(((SG ? 1.0f : z) / (1.0f + metal::exp(-z))) * xn);  // (SG: Qwen4's gate, a sigmoid)
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t + 1 < S) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (S > 1) {
         for (int r = 0; r < RPS; r++) {
@@ -173,18 +175,22 @@ _SOURCE = r"""
 _KERNEL = {}
 
 
-def _kernel(states: bool = False, held: bool = False):
-    k = _KERNEL.get((states, held))
+def _kernel(states: bool = False, held: bool = False, has_ba: bool = False):
+    key = (states, held, has_ba)
+    k = _KERNEL.get(key)
     if k is None:
         # the states variant also writes the state after every token (for
         # rewinding a partially accepted draft); the line is absent from the plain one.
         # The held variant takes a flag a row: a row held keeps its state (a parked row, hybrid_batch).
         src = _SOURCE.replace("//STATES//", "" if states else "//")
-        lines = src.split("\n")
-        src = "\n".join(l.replace("//HELD// ", "") for l in lines) if held else "\n".join(l for l in lines if "//HELD//" not in l)
-        k = _KERNEL[(states, held)] = mx.fast.metal_kernel(
-            name="locals_gdn_step2" + ("_states" if states else "") + ("_held" if held else ""),
-            input_names=["proj", "conv_state", "conv_w", "A_log", "dt_bias", "state_in", "norm_w"] + (["held"] if held else []),
+        tag_on, tag_off = ("//BA// ", "//NOBA//") if has_ba else ("//NOBA// ", "//BA//")
+        lines = [line.replace(tag_on, "") for line in src.split("\n") if tag_off not in line]
+        src = ("\n".join(line.replace("//HELD// ", "") for line in lines) if held
+               else "\n".join(line for line in lines if "//HELD//" not in line))
+        in_names = ["proj"] + (["ba"] if has_ba else []) + ["conv_state", "conv_w", "A_log", "dt_bias", "state_in", "norm_w"] + (["held"] if held else [])
+        k = _KERNEL[key] = mx.fast.metal_kernel(
+            name="locals_gdn_step2" + ("_ba" if has_ba else "") + ("_states" if states else "") + ("_held" if held else ""),
+            input_names=in_names,
             output_names=["y", "conv_state_out", "state_out"] + (["states_out"] if states else []),
             source=src,
         )
@@ -198,11 +204,11 @@ def supported(Hk: int, Hv: int, Dk: int, Dv: int, KC: int) -> bool:
 MAX_S = 16
 
 
-def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, Dk, Dv, NSG=8, states: bool = False, held=None,
-               sigmoid_gate: bool = False):
+def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, Dk, Dv, NSG=16, states: bool = False, held=None,
+               sigmoid_gate: bool = False, ba=None):
     """proj (B, S, P) -> y (B, S, Hv*Dv), new conv state, new recurrent state
-    [, the recurrent state after each token, (S, B, Hv, Dv, Dk)]. ``held`` (B,) int32, a single token's step only: a
-    row with a nonzero flag keeps its conv and recurrent state, its output 0."""
+    [, the recurrent state after each token, (S, B, Hv, Dv, Dk)]. ``ba`` (B, S, 2*Hv) optional separate beta/alpha
+    projection (eliminating Qwen4's per-layer concatenate). ``held`` (B,) int32, a single token's step only."""
     B, S = proj.shape[0], proj.shape[1]
     KC = conv_w.shape[1]
     C = conv_state.shape[-1]
@@ -212,10 +218,12 @@ def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, 
         shapes.append((S,) + tuple(state.shape))
         dtypes.append(state.dtype)
     assert held is None or (S == 1 and not states)
-    outs = _kernel(states, held is not None)(
-        inputs=[proj, conv_state, conv_w, A_log, dt_bias, state, norm_w] + ([held] if held is not None else []),
+    has_ba = ba is not None
+    inputs = ([proj, ba] if has_ba else [proj]) + [conv_state, conv_w, A_log, dt_bias, state, norm_w] + ([held] if held is not None else [])
+    outs = _kernel(states, held is not None, has_ba)(
+        inputs=inputs,
         template=[("T", proj.dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv), ("KC", KC), ("NSG", NSG), ("S", S),
-                  ("B", B), ("SG", bool(sigmoid_gate))],
+                  ("B", B), ("SG", bool(sigmoid_gate)), ("HAS_BA", has_ba)],
         grid=(32, NSG, B * Hv),
         threadgroup=(32, NSG, 1),
         output_shapes=shapes,
