@@ -411,7 +411,8 @@ def test_writing_with_drafts_is_the_models_own_text():
     for drafts in (0, 2, 5):
         w = qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=drafts)
         assert w.tokens == plain and w.kept <= w.drafted <= w.rounds * drafts, drafts
-    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[9]]).tokens == plain[:10]
+    stop_tok = plain[9]
+    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[stop_tok]).tokens == plain[: plain.index(stop_tok) + 1]
 
 
 def test_a_fused_gated_delta_step_is_the_reference_step():
@@ -439,3 +440,59 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+
+def test_sparse_flash_decode_matches_reference_split_and_multitoken():
+    """Zero-copy split-K sparse GQA Flash-Decode (DH=256, IK=128, SPLIT=16/8) matches plain Attention across L=1, L=4,
+    L=16, budget-straddling segments, and padded multi-row batches."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import BatchKVCache, KVCache
+
+    from locals import qwen4_fast
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+
+    def make_attn(dtype=mx.float32):
+        mx.random.seed(23)
+        args = q.TextArgs(hidden_size=256, num_hidden_layers=1, num_attention_heads=16, num_key_value_heads=2,
+                          head_dim=256, indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
+                          indexer_budget=68, indexer_compress_ratio=4, layer_types=["full_attention"], ple_layer_ids=[])
+        attn = q.Attention(args)
+        nn.quantize(attn, group_size=64, bits=4, class_predicate=lambda p, m: isinstance(m, nn.Linear) and "index" not in p)
+        if dtype != mx.float32:
+            attn.set_dtype(dtype)
+        mx.eval(attn.parameters())
+        return attn
+
+    ref, fused = make_attn(mx.float32), make_attn(mx.float32)
+    assert qwen4_fast.fuse_attention(fused)
+    x = mx.random.normal((1, 140, 256), key=mx.random.key(9))
+    rc, re, fc, fe = KVCache(), KVCache(), KVCache(), KVCache()
+    # Prefill 66 tokens (just below 68 budget), straddle budget with L=6 (66..72), then L=1, L=4, L=16 past budget
+    for lo, hi in ((0, 66), (66, 72), (72, 73), (73, 77), (77, 93), (93, 94), (94, 98), (98, 140)):
+        yr = ref(x[:, lo:hi], rc, re)
+        yf = fused(x[:, lo:hi], fc, fe)
+        assert _near(yf, yr, 1e-5), (lo, hi)
+
+    # Multi-row batch with left-padding (one row under budget at len 20, two rows past budget at len 85 and 110)
+    lens = [20, 85, 110]
+    xs = [mx.random.normal((1, n + 4, 256), key=mx.random.key(30 + n)).astype(mx.bfloat16) for n in lens]
+    ref_b, fused_b = make_attn(mx.bfloat16), make_attn(mx.bfloat16)
+    assert qwen4_fast.fuse_attention(fused_b)
+    f_cs, f_es, want = [], [], []
+    for xb, n in zip(xs, lens):
+        rc_i, re_i = KVCache(), KVCache()
+        ref_b(xb[:, :n], rc_i, re_i)
+        fc_i, fe_i = KVCache(), KVCache()
+        fused_b(xb[:, :n], fc_i, fe_i)
+        want.append([ref_b(xb[:, n + s : n + s + 1], rc_i, re_i) for s in range(4)])
+        f_cs.append(fc_i)
+        f_es.append(fe_i)
+    bc, be = BatchKVCache.merge(f_cs), BatchKVCache.merge(f_es)
+    for s in range(4):
+        step_x = mx.concatenate([xb[:, n + s : n + s + 1] for xb, n in zip(xs, lens)], axis=0)
+        got = fused_b(step_x, bc, be)
+        for b in range(3):
+            assert _near(got[b : b + 1], want[b][s], 2e-2), (b, s)
+
