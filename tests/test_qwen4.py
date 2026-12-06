@@ -411,7 +411,8 @@ def test_writing_with_drafts_is_the_models_own_text():
     for drafts in (0, 2, 5):
         w = qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=drafts)
         assert w.tokens == plain and w.kept <= w.drafted <= w.rounds * drafts, drafts
-    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[9]]).tokens == plain[:10]
+    stop_idx = next(i for i in range(5, len(plain)) if plain[i] not in plain[:i])
+    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[stop_idx]]).tokens == plain[: stop_idx + 1]
 
 
 def test_a_fused_gated_delta_step_is_the_reference_step():
@@ -439,3 +440,29 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+
+def test_fused_body_feed_norm_matches_layerwise_execution():
+    """FusedBody's cross-layer _FEED_NORM fusion (including across PLE and into hyper_connection_mixer)
+    produces identical outputs to unfused Body layer-by-layer stepping."""
+    from locals import qwen4_fast
+
+    m_body = _built(fused=True)
+    m_plain = _built(fused=True)
+    # Strip FusedBody from m_plain so it runs Body.__call__ with standalone FusedLayer calls
+    m_plain.model.__class__ = q.Body
+    assert isinstance(m_body.model, qwen4_fast.FusedBody) and not isinstance(m_plain.model, qwen4_fast.FusedBody)
+
+    toks = mx.random.randint(0, 98, (2, 12), key=mx.random.key(99))
+    c1, c2 = [m_body.make_cache() for _ in range(2)], [m_plain.make_cache() for _ in range(2)]
+    from locals.hybrid_batch import _merge_layerwise
+
+    bc1, bc2 = _merge_layerwise(c1), _merge_layerwise(c2)
+    y1, y2 = m_body(toks[:, :8], bc1), m_plain(toks[:, :8], bc2)
+    mx.eval(y1, y2)
+    assert _near(y1, y2, 1e-5)
+    for step in range(8, 12):
+        s1, s2 = m_body(toks[:, step : step + 1], bc1), m_plain(toks[:, step : step + 1], bc2)
+        mx.eval(s1, s2)
+        assert float(mx.abs(s1.astype(mx.float32) - s2.astype(mx.float32)).max()) == 0.0
+
