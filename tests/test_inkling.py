@@ -1221,3 +1221,17 @@ def test_a_full_layers_queries_a_block_at_a_time_are_the_same_attention(monkeypa
     at_once = run()
     monkeypatch.undo()
     assert len(evals) >= 8 and bool(mx.array_equal(in_turn, at_once)) and _close(in_turn, whole)
+
+
+def test_m1_step_skips_slots_with_exact_parity(monkeypatch):
+    ref, fused = _model(seed=13, experts="q"), _model(seed=13, experts="q", fused=True)
+    seen = []
+    real_slots = inkling.once.slots
+    a, b = _batch_of_one(ref, [1, 2, 3, 4]), _batch_of_one(fused, [1, 2, 3, 4])
+    monkeypatch.setattr(inkling.once, "slots", lambda *args: seen.append(args[0].shape) or real_slots(*args))
+    for tok in (10, 20, 30):
+        got, want = fused(mx.array([[tok]]), cache=b), ref(mx.array([[tok]]), cache=a)
+        assert float(mx.abs(got - want)[..., :120].max()) < 1e-5
+    assert seen == []
+    assert _close(fused(mx.array([[40, 50]]), cache=b), ref(mx.array([[40, 50]]), cache=a))
+    assert len(seen) > 0
