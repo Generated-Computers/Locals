@@ -844,3 +844,46 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_inplace_sliding_ring_update_and_rewind_across_wraparound(monkeypatch):
+    """Sliding caches with window >= 64 allocate ring slack (window + 32) and update/rewind in-place across wraparound."""
+    monkeypatch.setitem(TEXT, "sliding_window_size", 64)
+    monkeypatch.setitem(TEXT, "rel_extent", 64)
+    ref = _model(loop=False, seed=13, experts="q", fused=False)
+    fused = _model(loop=False, seed=13, experts="q", fused=True)
+    prompt = [int(t) for t in mx.random.randint(0, 120, (104,), key=mx.random.key(51)).tolist()]
+    c_ref = ref.make_cache()
+    mx.eval(ref(mx.array([prompt]), cache=c_ref))
+    c_fused = _batch_of_one(fused, prompt)
+    assert c_fused[0].max_size == 96
+    for c in c_fused:
+        if type(c).__name__ == "ArraysCache":
+            c.want_states = True
+
+    for step_idx in range(88):
+        t = (step_idx * 7 + 3) % 120
+        r_out = ref(mx.array([[t]]), cache=c_ref)[:, -1]
+        f_out = fused(mx.array([[t]]), cache=c_fused)[:, -1]
+        assert _close(f_out, r_out), f"step {step_idx}"
+    assert c_fused[0].rotated and c_fused[0].keys.shape[2] == 96
+
+    batches = [
+        ([11, 22, 33, 44, 55, 66], 4),
+        ([77, 88, 99, 10, 20], 3),
+        ([30, 40, 50, 60, 70, 80, 90], 2),
+    ]
+    for b_idx, (toks, drop) in enumerate(batches):
+        f_out = fused(mx.array([toks]), cache=c_fused)[0]
+        assert c_fused[0].keys.shape[2] == 96 and c_fused[0].rotated
+        keep = len(toks) - drop
+        ref_kept = mx.concatenate([ref(mx.array([[t]]), cache=c_ref)[:, -1] for t in toks[:keep]])
+        assert _close(f_out[:keep], ref_kept), f"batch {b_idx}"
+        inkling.rewind(c_fused, drop)
+        assert c_fused[0].keys.shape[2] == 96
+
+    for t in (5, 17, 63, 101):
+        assert _close(fused(mx.array([[t]]), cache=c_fused)[:, -1], ref(mx.array([[t]]), cache=c_ref)[:, -1]), t
+    extracted = [c.extract(0) if hasattr(c, "extract") else c for c in c_fused]
+    tail = mx.array([[12, 34, 56, 78]], dtype=mx.int32)
+    assert _close(ref(tail, cache=extracted), ref(tail, cache=c_ref))

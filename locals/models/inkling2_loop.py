@@ -44,6 +44,8 @@ QUERY_BLOCK = 256  # queries of a sliding layer's long chunk scored at once, ove
 EVAL_TOKENS = 128  # tokens of a pass from which each visit is evaluated on its own (TextModel.__call__)
 SHUT_OUT = -1e30  # the logit of a vocabulary id that is no token
 NVFP4_SCALE = 6.0 * 448.0  # the largest 4-bit value times the largest 8-bit scale
+RING_MIN_WINDOW = 64
+RING_SLACK = 32
 
 
 @dataclass
@@ -796,7 +798,8 @@ class Model(nn.Module):
         the last inputs of its four short convolutions. (ml-explore/mlx-lm#2086 pairs them in a CacheList; flat,
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
+        ring_size = window + RING_SLACK if window >= RING_MIN_WINDOW else window
         own = [c for layer in self.model.language_model.visits
-               for c in (RotatingKVCache(max_size=window) if layer.sliding else KVCache(), ArraysCache(4))]
+               for c in (RotatingKVCache(max_size=ring_size) if layer.sliding else KVCache(), ArraysCache(4))]
         # (then the draft model's three, where the build has it: what its attention reads of the text so far)
         return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])
