@@ -120,10 +120,17 @@ def project_digest(root: Path, limit: int = 20000) -> str:
     return "\n".join(out)
 
 
+def nameable(path: str) -> bool:
+    """Whether a file can have this name: no part over 255 bytes, 1,000 in all, no control characters (a model's
+    name of 3,000 characters raised "File name too long" where the plan looked for the file, and ended the run)."""
+    return (len(path.encode("utf-8", "replace")) <= 1000 and not any(ord(c) < 32 for c in path)
+            and all(len(d.encode("utf-8", "replace")) <= 255 for d in path.split("/")))
+
+
 def _clean(path: str) -> Optional[str]:
-    """A file name relative to the project, or None for one outside it (absolute, ~, ..)."""
+    """A file name relative to the project, or None for one outside it (absolute, ~, ..) or that no file can have."""
     p = path.strip().strip("`'\"")
-    if not p or p.startswith(("/", "~")) or ".." in Path(p).parts:
+    if not p or p.startswith(("/", "~")) or ".." in Path(p).parts or not nameable(p):
         return None
     while p.startswith("./"):
         p = p[2:]
@@ -266,7 +273,9 @@ _TEST_CHANGE = re.compile(r"\b(?:write|add|update|change|edit|rewrite|extend|rep
 
 
 _TESTS_ASKED = re.compile(r"\btests?\s+(?:for|in|into|to)\b", re.I)  # "Tests for both functions in tests/test_x.py"
-_MAKE_PASS = re.compile(r"\b(?:make|so\s+that|until|get)\b[^.\n]{0,60}\bpass", re.I)  # "make the tests for parse() pass"
+# "make the tests for parse() pass"; within a sentence, where a dot before a letter is a file's name, not its end ("fix
+# a.py so that the tests in test_a.py pass" was read as asking for tests: its agents owned the tests they had to pass)
+_MAKE_PASS = re.compile(r"\b(?:make|so\s+that|until|get)\b(?:[^.\n]|\.(?=\w)){0,80}\bpass", re.I)
 
 
 _RENAME = re.compile(r"\brenam(?:e|es|ed|ing)\b", re.I)  # a rename changes every use of the name, the tests' too
@@ -299,17 +308,25 @@ def protect_tests(parts: List[dict], task: str, project: Optional[Path]) -> List
     return keep
 
 
+def named_parts(task: str, project: Optional[Path] = None) -> Optional[List[dict]]:
+    """A part for each code file the task names, when it names its files: a plan without a planning call (10-15 s,
+    and the 4B planner chained parts and dropped files). None when it names none, or a name several files of the
+    project have (which one is the plan's call): then the model plans."""
+    named = protect_tests(cover([], task, project), task, project)  # files the task names, new or existing
+    ambiguous = project is not None and any(
+        "/" not in f and not (project / f).exists() and len(_existing(project, f)) > 1
+        for f in (_clean(raw) for raw in _CODE_FILE.findall(task)) if f)
+    return named if named and not ambiguous else None
+
+
 def make_plan(base_url: str, model: str, task: str, digest: str, max_tokens: int = 1200,
               project: Optional[Path] = None, log=lambda m: None) -> List[dict]:
     """A part for each code file the task names; else the model's plan under the JSON schema, made
     safe (normalize, writable, cover). A plan that does not parse (the server's loop guard cut one
     whose instructions went round in circles) is asked for once more; then there is no plan."""
-    named = protect_tests(cover([], task, project), task, project)  # files the task names, new or existing
-    ambiguous = project is not None and any(
-        "/" not in f and not (project / f).exists() and len(_existing(project, f)) > 1
-        for f in (_clean(raw) for raw in _CODE_FILE.findall(task)) if f)
-    if named and not ambiguous:  # (a name several files have: which one is the plan's call)  # the task names its files: a part each, no planning call (10-15 s, and the 4B planner chained
-        log(f"  the task names its files: a part for each ({', '.join(q['files'][0] for q in named)})")  # parts, dropped files)
+    named = named_parts(task, project)
+    if named:
+        log(f"  the task names its files: a part for each ({', '.join(q['files'][0] for q in named)})")
         return named
     body = {"model": model, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": PLANNER},
@@ -587,8 +604,9 @@ class _Checks:
     """The check on a set of files, each in a throwaway copy of the workspace, a few at once
     (a check costs a second or two; generating a part costs ten or more)."""
 
-    def __init__(self, team, at_once: int = 4):
+    def __init__(self, team, at_once: int = 4, brief: bool = False):
         self.team, self.sem, self.lock = team, threading.Semaphore(at_once), threading.Lock()
+        self.brief = brief  # the output as solve.brief_output leaves it (locals run: what its agents are shown)
         self.secs: List[float] = []
 
     def __call__(self, files: Dict[str, str], stop: Optional[threading.Event] = None) -> Tuple[bool, str]:
@@ -606,7 +624,7 @@ class _Checks:
                 _put(tmp, files)
                 with self.lock:  # a candidate that hangs (a loop, a read of stdin) costs a few checks' time, not 300 s
                     limit = max(30.0, 4 * statistics.median(self.secs)) if self.secs else 120.0
-                ok, out, secs = run_check(self.team.race.check, tmp, timeout=limit, keep=8000)
+                ok, out, secs = run_check(self.team.race.check, tmp, timeout=limit, keep=8000, brief=self.brief)
             finally:
                 _gone(tmp.parent)
         with self.lock:
@@ -620,7 +638,11 @@ class _Checks:
 _COPY_SKIP = (".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".DS_Store")
 
 
-_LOAD = re.compile(r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError)\b")
+# The tests could not be loaded. pytest's "1 error during collection" too: its summary, "1 error in 0.06s", counted as
+# one failure and so as better than "5 failed, 10 passed", and a repair round's pick replaced a project with ten tests
+# passing by one whose test file no longer imported (an AttributeError at its top level), which later rounds never undid
+_LOAD = re.compile(r"\b(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|NameError)\b"
+                   r"|\berrors? during collection\b|\bFailed to import test module\b")
 _MARK = re.compile(r"error|fail|expected|assert|exited|no such|not found|traceback", re.I)
 
 

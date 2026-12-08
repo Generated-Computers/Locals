@@ -355,6 +355,52 @@ def run_shell(cmd: str, cwd: Path, timeout: float, confine: Optional[Path] = Non
 
 _NO_TESTS = re.compile(r"^Ran 0 tests\b|^NO TESTS RAN\b|\bno tests ran\b", re.M)
 
+_FRAME_END = re.compile(r"^(?:_ ){8,}_?\s*$")  # pytest: between a traceback's frames
+_PART_HEAD = re.compile(r"^[=_-]{3,} .+ [=_-]{3,}\s*$")  # pytest: a failed test's name, "Captured stderr call", the summary
+_FRAME_AT = re.compile(r"^(\S[^:]*):\d+: (?:in \S+|[A-Za-z_][\w.]*)\s*$")  # a frame's last line: where, and in what or which error
+_LIBRARY = re.compile(r"(?:^|/)(?:site-packages|dist-packages|lib/python\d[\d.]*)/")
+
+
+def brief_output(out: str, cwd: Optional[Path] = None) -> str:
+    """A test run's output without the source of the libraries its tracebacks pass through: pytest prints the
+    function a failure was raised in whole, and a test that runs a program with subprocess.run(check=True) printed
+    4,300 characters of subprocess.py for each failure, so the end of the output an agent is shown (1,500
+    characters) was Python's own code, and of five failures it saw the last one's error line. A frame in a file
+    outside ``cwd`` (an absolute path elsewhere, site-packages, lib/python3.x) keeps its "E" lines and where it
+    is; the project's frames and everything else stay as they are (only what follows pytest's line between two
+    frames is a frame to shorten: other output that ends like one is not touched)."""
+    roots = set()
+    if cwd is not None:
+        for r in {str(cwd), str(Path(cwd).resolve())}:
+            roots |= {r.rstrip("/") + "/", "/private" + r.rstrip("/") + "/"}
+
+    def library(path: str) -> bool:
+        if _LIBRARY.search(path) or path.startswith(("..", "<frozen")):
+            return True
+        return path.startswith("/") and not any(path.startswith(r) for r in roots)
+
+    lines, block = [], []
+    inner = [False]  # the block follows a line between two frames: a frame below the test's own
+
+    def flush():
+        last = next((j for j in range(len(block) - 1, -1, -1) if block[j].strip()), None)
+        m = _FRAME_AT.match(block[last]) if last is not None and inner[0] else None
+        if m and library(m[1]):
+            lines.extend([b for b in block[:last] if b.startswith("E ")] + [block[last]])
+        else:
+            lines.extend(block)
+        block.clear()
+
+    for line in out.splitlines():
+        if _FRAME_END.match(line) or _PART_HEAD.match(line):
+            flush()
+            inner[0] = bool(_FRAME_END.match(line))
+            lines.append(line)
+        else:
+            block.append(line)
+    flush()
+    return "\n".join(lines)
+
 
 # test runners and linters a check runs as python -m: never the project's own module, which the task may create
 _TOOLS = {"pytest", "nose2", "tox", "nox", "mypy", "ruff", "flake8", "pylint", "black", "isort", "coverage", "hypothesis",
@@ -399,12 +445,12 @@ def check_cannot_run(cmd: str, cwd: Path) -> Optional[str]:
     return None
 
 
-def run_check(cmd: str, cwd: Path, timeout: float = 300, keep: int = 2000) -> Tuple[bool, str, float]:
+def run_check(cmd: str, cwd: Path, timeout: float = 300, keep: int = 2000, brief: bool = False) -> Tuple[bool, str, float]:
     """(passed, the end of the output, seconds). A run that ran no tests is a failure: unittest's
     discovery that finds nothing exits 0 ("Ran 0 tests ... OK"), and would pass every attempt. The check writes
     only in ``cwd`` (an attempt's copy), the temporary folders and the tools' caches, as the agents' commands do:
     through a link out of the project, or the project's own .venv, a failed run's check had changed files
-    outside the copy, while it said the project was not changed."""
+    outside the copy, while it said the project was not changed. ``brief``: the end of ``brief_output``'s."""
     t0 = time.time()
     code, out = run_shell(cmd, cwd, timeout, confine=cwd)
     if code is None:
@@ -413,6 +459,8 @@ def run_check(cmd: str, cwd: Path, timeout: float = 300, keep: int = 2000) -> Tu
         ok = code == 0
         if ok and _NO_TESTS.search(out):
             ok, out = False, out + "\n(the check ran no tests)"
+    if brief and not ok:
+        out = brief_output(out, cwd)
     return ok, out.strip()[-keep:], time.time() - t0
 
 

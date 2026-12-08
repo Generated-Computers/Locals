@@ -2,6 +2,43 @@
 
 ## 0.2.3 (unreleased)
 
+- `locals run` starts faster and wastes fewer steps. What every agent of a run reads first (the project, the task, the
+  parts) is an exchange of its own at the start of each conversation, read once by a request of one token before the
+  agents start, and so is what a stage's agents read alike (the code the test writers are shown, the failing output
+  the fixers read). As the start of each agent's message, every agent asked at once read all of it: six agents with
+  2,650-token prompts, Qwen3.5-4B on an M4 Pro, wrote their first tokens after 24 s, now 6 (a model that reads six
+  rows in the time of one gains little: Qwen3.8-Flash-Next's stand-in, 6 to 9 s either way). An agent whose write
+  leaves fewer tests failing and none of them in its part ends there, where it used to read and run on while its stage
+  waited; in a stage with no tests yet it is told so in place of running the check itself. "Fix a.py so that the tests
+  in test_a.py pass" is no longer read as asking for tests (the pattern stopped at the file name's dot, and the agents
+  owned the tests they had to pass). A bug-fix task with two parts: 46 to 62 s before, 9 to 17 s now; a task that
+  writes three files with their tests is as it was (the model passes it in one to five minutes or fails it, with
+  either). `--at-once` sets how many agents work at once (6): on that Mac one request writes at 67 to 79 tokens/s
+  alone and 37 a row with six, so fewer are faster where a task is easy for the model. The request helper's branch
+  without a stop event raised before sending (an import made `urllib` a local name); nothing used it until now.
+- `locals run` on a task its agents get stuck on, from the traces of runs that failed after ten minutes. (1) A test
+  run's output is shown without the source of the libraries its tracebacks pass through (`solve.brief_output`):
+  pytest printed 4,300 characters of `subprocess.py` for each test that runs a program, and an agent is shown the
+  last 1,500, so of five failures it saw one error line. (2) A change an agent tries to make to a file of another
+  part is still refused, and is now tried as a version of that part when the stage is picked, and the part gets a
+  fixer in the next round: a test writer that had found the fault in `cli.py` was refused three times, and the
+  fixers went to the two parts the output named. (3) Whole-task agents are renewed at each repair round: one that
+  has ended, or whose copy is no further than the project (as many tests failing), gives way to one that starts
+  from the project as the parts left it, shown the failing check, with every file its own. One of the first ones
+  wrote 2,000 tokens a step for nine minutes while the run waited for it. (4) An agent that runs the same command
+  five times (with another number in it each time: the server's loop guard compares calls exactly), or that has
+  written and then makes eight calls that change nothing, ends. (5) When the model has to plan (the task names no
+  files), the whole-task agents start while it does, on the project and the task alone: nothing ran during that
+  call. (6) A test file that no longer loads is ranked below any number of failed tests: pytest's "1 error in
+  0.06s" counted as one failure, and a repair round's pick replaced a project with ten of fifteen tests passing by
+  one whose tests did not import. (7) A file name no file can have (a part over 255 bytes, a control character)
+  is refused like a path outside the project, in the plan and in the agents' tools: a model with random weights
+  wrote 3,000 characters as a name, and "File name too long" ended the run. Measured with Qwen3.5-4B on an M4 Pro,
+  runs of the two harnesses in turn: a task the model plans (a small library with its tests) 38, 48, 42 and 51 s,
+  where it took 83, 109, 73 and 65 before these changes (the whole-task agents' first request 0.2 s into the run in
+  place of 11 to 13); the bug-fix task as before (10 to 16 s). The task of three files with their tests shows no
+  difference still: 55 to 134 s or a failure after ten minutes with these changes (three of five runs passed, made
+  before (6)), 53 to 232 s or a failure without (three of four).
 - Alibaba's Qwen4-35B-A3B runs in Locals, text only (`models/qwen4_moe.py`, `qwen4_fast.py`,
   `python -m locals.convert_qwen4`; no mlx-lm release has the model). 40 layers over four residual streams joined by
   hyper-connections: 30 gated delta layers and 10 of sparse attention whose indexer picks the 512 groups of four
