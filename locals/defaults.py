@@ -255,15 +255,24 @@ def flash_bits(model) -> "tuple | None":
 
 
 def flash_refused(model, gb: "float | None" = None) -> "str | None":
-    """Why Flash-Next's build is not made on this Mac (too little memory for it), or None."""
+    """Why Flash-Next's build is not made on this Mac (too little memory for it), or None. It names the Qwen 3.8 a
+    smaller Mac gets only where that one fits (a 16 GB Mac holds neither: the advice led to a second refusal)."""
     import os
 
     gb = memory_gb() if gb is None else gb
     if not gb or gb >= FLASH_FROM_GB or os.environ.get("LOCALS_IGNORE_MEMORY"):
         return None
-    return (f"Qwen3.8-Flash-Next needs a Mac with 128 GB of memory or more (73 GB of weights at 4 bits, made from a "
-            f"185.5 GB release); this Mac has {gb:.0f} GB. Here --model qwen3.8 is Qwen3.8-27B at 4 bits (16 GB of weights), "
-            f"which is also --model qwen3.8-27b")
+    why = (f"Qwen3.8-Flash-Next needs a Mac with 128 GB of memory or more (73 GB of weights at 4 bits, made from a "
+           f"185.5 GB release); this Mac has {gb:.0f} GB.")
+    small, limit = MEASURED_ELSEWHERE["qwen3.8-27b"]["weights_gb"], gpu_limit_gb()
+    if not limit or small + HEADROOM_GB <= limit:
+        return (f"{why} Here --model qwen3.8 is Qwen3.8-27B at 4 bits ({small:.0f} GB of weights), which is also "
+                f"--model qwen3.8-27b.")
+    if wired_limit_hint(small):  # (a 24 GB Mac as macOS sets it: the GPU may use 16 GB, and the model needs 17)
+        return (f"{why} Here --model qwen3.8 is Qwen3.8-27B at 4 bits ({small:.0f} GB of weights), also --model "
+                f"qwen3.8-27b: it fits once the GPU may use more of this Mac's memory, and that command says how.")
+    return (f"{why} Qwen3.8-27B at 4 bits, the Qwen 3.8 for smaller Macs, does not fit this one either "
+            f"({small:.0f} GB of weights; its GPU can use {limit:.1f} GB): --model {short_name(DEFAULT_MODEL)} does.")
 
 
 def is_qwenputer(model) -> bool:

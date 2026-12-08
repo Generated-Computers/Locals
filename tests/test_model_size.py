@@ -153,10 +153,39 @@ def test_flash_next_is_made_on_first_use_where_it_fits(monkeypatch, tmp_path, ca
         app.fetch_model(str(tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-4bit"))
     assert "qwen3.8-27b" in str(e.value)
     monkeypatch.setattr(d, "memory_gb", lambda: 24.0)
+    monkeypatch.setattr(d, "gpu_limit_gb", lambda: 20.0)
     assert d.model_id("qwen3.8") == d.MODELS["qwen3.8-27b"]
     with pytest.raises(SystemExit) as e:  # (a build not made: one that is there is measured like any folder)
         app.check_model(str(tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-mixed-8-4bit"))
     assert "128 GB" in str(e.value) and "24 GB" in str(e.value) and "qwen3.8-27b" in str(e.value)
+
+
+def test_flash_next_refused_names_the_27b_only_where_it_fits(monkeypatch):
+    """A Mac under 128 GB that asks for Flash-Next is told what to use instead: Qwen3.8-27B where its 15 GB of weights
+    fit, with the GPU's limit to raise first where that is what it takes, and the Mac's own default where they do
+    not (a 16 GB Mac was sent to "--model qwen3.8", which refused it again)."""
+    monkeypatch.delenv("LOCALS_IGNORE_MEMORY", raising=False)
+    build = "~/models/Qwen3.8-Flash-Next-MLX-4bit"
+
+    def said(gb, limit):
+        monkeypatch.setattr(d, "memory_gb", lambda: gb)
+        monkeypatch.setattr(d, "gpu_limit_gb", lambda: limit)
+        return d.flash_refused(build)
+
+    fits = said(32.0, 21.3)
+    assert "this Mac has 32 GB" in fits and "--model qwen3.8 is Qwen3.8-27B at 4 bits (15 GB of weights)" in fits
+    assert fits.endswith("which is also --model qwen3.8-27b.")
+    raised = said(24.0, 16.0)  # macOS's default on 24 GB: 15 + 2 GB do not fit under 16, and do once it is raised
+    assert "qwen3.8-27b" in raised and "once the GPU may use more" in raised and d.wired_limit_hint(15.0) == 18 * 1024
+    assert said(24.0, 20.0).endswith("which is also --model qwen3.8-27b.")
+    for gb, limit in ((16.0, 10.7), (8.0, 5.3), (18.0, 12.0)):
+        small = said(gb, limit)
+        assert "does not fit this one either" in small and "--model qwen3.8" not in small and "qwen3.8-27b" not in small
+        assert small.endswith(f"--model {d.short_name(d.DEFAULT_MODEL)} does.")
+    assert "16 GB of weights" not in fits + raised + small
+    assert said(128.0, 96.0) is None and said(512.0, 384.0) is None
+    monkeypatch.setenv("LOCALS_IGNORE_MEMORY", "1")
+    assert said(16.0, 10.7) is None
 
 
 def test_an_ollama_name_is_pointed_at_its_mlx_version(monkeypatch):
