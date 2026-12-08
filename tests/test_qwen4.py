@@ -440,3 +440,44 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_experts_compact_4bit_bit_exact_and_zero_copy_gdn_slice():
+    from locals import qwen4_fast
+    from locals.moe import experts_compact_4bit, experts_down, experts_up
+
+    import mlx.nn as nn
+    m = _built(mx.bfloat16, fused=True)
+    # Mixed 4/8-bit build falls back cleanly to split qz + ba; uniform 4-bit fuses _in_proj_all via zero-copy slices
+    assert getattr(m.layers[0].linear_attn, "_in_proj_all", None) is None
+    u_ref = _model(seed=32)
+    u_ref.set_dtype(mx.bfloat16)
+    nn.quantize(u_ref.layers[0].linear_attn, group_size=64, bits=4)
+    mx.eval(u_ref.parameters())
+    u_fus = _model(seed=32)
+    u_fus.set_dtype(mx.bfloat16)
+    nn.quantize(u_fus.layers[0].linear_attn, group_size=64, bits=4)
+    mx.eval(u_fus.parameters())
+    assert qwen4_fast.fuse_gdn(u_fus.layers[0].linear_attn)
+    assert getattr(u_fus.layers[0].linear_attn, "_in_proj_all", None) is not None
+    x_in = mx.random.normal((1, 3, u_fus.args.hidden_size), key=mx.random.key(33)).astype(mx.bfloat16)
+    assert _near(u_fus.layers[0].linear_attn(x_in), u_ref.layers[0].linear_attn(x_in), 0.08)
+
+    m4 = q.TextModel(q.TextArgs(**{**ARGS, **BUILD}))
+    nn.quantize(m4, group_size=64, bits=4)
+    m4.set_dtype(mx.bfloat16)
+    for layer in m4.layers:
+        if "ple" in layer:
+            layer.ple.table, layer.ple.consts = Table(), CONSTS
+    mx.eval(m4.parameters())
+    assert qwen4_fast.fuse(m4) == 4
+    sw = m4.layers[0].mlp.switch_mlp
+    D = m4.args.hidden_size
+    for R in (5, 8, 13):
+        rows = mx.random.normal((R, D), key=mx.random.key(100 + R)).astype(mx.bfloat16)
+        r_logits = m4.layers[0].mlp.route_proj(rows)
+        inds, weights, order, _, run_p, run_end, n_uniq = qwen4_fast.route(r_logits, m4.layers[0].mlp.top_k, want_runs=True)
+        got = experts_compact_4bit(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
+        want = experts_down(experts_up(rows, inds, sw.gate_up_proj, order), inds, weights, sw.down_proj, order=order, raw=True)
+        mx.eval(got, want)
+        assert mx.array_equal(got, want)

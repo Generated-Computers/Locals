@@ -521,7 +521,7 @@ _COMBINE_NORM_SRC = """
 _ONE_STACK = "#define WB w\n#define SB scales\n#define BB biases\n#define EB e\n"
 _AND_SHARED = ("#define WB (e >= NE ? sw : w)\n#define SB (e >= NE ? ss : scales)\n#define BB (e >= NE ? sb : biases)\n"
                "#define EB (e >= NE ? 0u : e)\n")
-_up_kernel = _down_kernel = _combine_kernel = _up_wide_kernel = _down_wide_kernel = None
+_up_kernel = _down_kernel = _combine_kernel = _up_wide_kernel = _down_wide_kernel = _up_compact_kernel = _down_compact_kernel = None
 _shared_kernels: dict = {}
 
 
@@ -548,6 +548,117 @@ EXPERT_MAX_ROWS = 16  # more tokens (a prompt): gather_qmm, sorted, reads each e
 # From this many tokens a simdgroup of experts_up takes 2 hidden units and a lane of experts_down 4 output rows; fewer
 # tokens have too few simdgroups to spread over the GPU that way.
 EXPERT_ROWS_FROM = 4
+EXPERT_COMPACT_FROM = 5  # from 5 rows (40+ slots), compact unique-expert runs with 128-bit uint4 4-bit weight loads
+
+_UP_COMPACT4_SRC = """
+    #define UNROLL_MOE _Pragma("clang loop unroll(full)")
+    constexpr int NG = D / 64, ROWW = NG * 8;
+    const uint sgid = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint u = sgid / I, j0 = sgid % I;
+    if (u >= n_uniq[0] || lane >= NG) return;
+    const uint p = run_p[u], q_end = run_end[u];
+    const uint e = inds[order[p]];
+    const size_t row0 = size_t(e) * 2 * I + j0;
+    const device uint32_t* wpg = w + row0 * ROWW + lane * 8;
+    const device uint32_t* wpu = w + (row0 + I) * ROWW + lane * 8;
+    const uint4 wg0 = *((const device packed_uint4*)(wpg + 0));
+    const uint4 wg1 = *((const device packed_uint4*)(wpg + 4));
+    const uint4 wu0 = *((const device packed_uint4*)(wpu + 0));
+    const uint4 wu1 = *((const device packed_uint4*)(wpu + 4));
+    const float sg = float(scales[row0 * NG + lane]), bg = float(biases[row0 * NG + lane]);
+    const float su = float(scales[(row0 + I) * NG + lane]), bu = float(biases[(row0 + I) * NG + lane]);
+    const uint gws[8] = {wg0.x, wg0.y, wg0.z, wg0.w, wg1.x, wg1.y, wg1.z, wg1.w};
+    const uint uws[8] = {wu0.x, wu0.y, wu0.z, wu0.w, wu1.x, wu1.y, wu1.z, wu1.w};
+
+    for (uint q = p; q < q_end; q++) {
+        const uint slot = order[q], t = slot / K;
+        const device T* xr = x + size_t(t) * D + lane * 64;
+        float qg = 0.0f, qu = 0.0f, xs = 0.0f;
+        UNROLL_MOE for (int c = 0; c < 8; c++) {
+            float xv[8];
+            load8_<T>(xr + c * 8, xv);
+            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            prescale8<4>(xv);
+            qg += qdot8<4>(gws[c], xv);
+            qu += qdot8<4>(uws[c], xv);
+        }
+        const T gt = T(simd_sum(sg * qg + bg * xs)), ut = T(simd_sum(su * qu + bu * xs));
+        if (lane == 0) {
+            const T sig = T(1.0f / (1.0f + metal::exp(-float(gt))));
+            const T act = T(float(gt) * float(sig));
+            h[size_t(slot) * I + j0] = T(float(act) * float(ut));
+        }
+    }
+    #undef UNROLL_MOE
+"""
+
+_DOWN_COMPACT4_SRC = """
+    #define UNROLL_MOE _Pragma("clang loop unroll(full)")
+    constexpr int NG = I / 64, RPS = 32 / NG, ROWW = NG * 8;
+    const uint sgid = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint u = sgid / (D / RPS), rb = sgid % (D / RPS);
+    const uint g = lane % NG, row0 = rb * RPS + lane / NG;
+    if (u >= n_uniq[0]) return;
+    const uint p = run_p[u], q_end = run_end[u];
+    const uint e = inds[order[p]];
+    const size_t wrow = size_t(e) * D + row0;
+    const device uint32_t* wp = w + wrow * ROWW + g * 8;
+    const uint4 wd0 = *((const device packed_uint4*)(wp + 0));
+    const uint4 wd1 = *((const device packed_uint4*)(wp + 4));
+    const float sc = float(scales[wrow * NG + g]), bi = float(biases[wrow * NG + g]);
+    const uint dws[8] = {wd0.x, wd0.y, wd0.z, wd0.w, wd1.x, wd1.y, wd1.z, wd1.w};
+
+    for (uint q = p; q < q_end; q++) {
+        const uint slot = order[q];
+        const device T* hr = h + size_t(slot) * I + g * 64;
+        float qv = 0.0f, xs = 0.0f;
+        UNROLL_MOE for (int c = 0; c < 8; c++) {
+            float xv[8];
+            load8_<T>(hr + c * 8, xv);
+            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            prescale8<4>(xv);
+            qv += qdot8<4>(dws[c], xv);
+        }
+        float pv = sc * qv + bi * xs;
+        for (uint off = NG / 2; off > 0; off /= 2) pv += simd_shuffle_xor(pv, off);
+        if (g == 0) ys[size_t(slot) * D + row0] = T(pv);
+    }
+    #undef UNROLL_MOE
+"""
+
+
+def experts_compact_4bit(x: mx.array, inds: mx.array, order: mx.array, run_p: mx.array, run_end: mx.array,
+                         n_uniq: mx.array, gate_up, down) -> mx.array:
+    """Bit-exact compact unique-expert 4-bit routed MLP (gate_up + swiglu + down -> raw (S, D)) for R >= 5 rows."""
+    global _up_compact_kernel, _down_compact_kernel
+    if _up_compact_kernel is None:
+        _up_compact_kernel = mx.fast.metal_kernel(
+            name="locals_experts_up_compact4",
+            input_names=["x", "inds", "order", "w", "scales", "biases", "run_p", "run_end", "n_uniq"],
+            output_names=["h"], source=_UP_COMPACT4_SRC, header=_QDOT_HEADER)
+        _down_compact_kernel = mx.fast.metal_kernel(
+            name="locals_experts_down_compact4",
+            input_names=["h", "inds", "order", "w", "scales", "biases", "run_p", "run_end", "n_uniq"],
+            output_names=["ys"], source=_DOWN_COMPACT4_SRC, header=_QDOT_HEADER)
+    T_, D = x.shape
+    K = inds.shape[-1]
+    I = gate_up["weight"].shape[1] // 2
+    S = T_ * K
+    rps = 32 // (I // 64)
+    flat_inds = inds.reshape(-1)
+    wu, su, bu = _experts_buffers(gate_up)
+    wd, sd, bd = _experts_buffers(down)
+    (h,) = _up_compact_kernel(
+        inputs=[x, flat_inds, order, wu, su, bu, run_p, run_end, n_uniq],
+        template=[("T", x.dtype), ("D", D), ("I", I), ("K", K)],
+        grid=(S * I * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, I)], output_dtypes=[x.dtype])
+    (ys,) = _down_compact_kernel(
+        inputs=[h, flat_inds, order, wd, sd, bd, run_p, run_end, n_uniq],
+        template=[("T", x.dtype), ("D", D), ("I", I), ("K", K)],
+        grid=(S * (D // rps) * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, D)], output_dtypes=[x.dtype])
+    return ys
 
 
 def _up_wide(D: int) -> bool:

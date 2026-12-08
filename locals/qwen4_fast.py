@@ -293,6 +293,24 @@ _ROUTE = """
         for (uint j = 0; j < S; j++) rnk += (pick_e[j] < e || (pick_e[j] == e && j < tid)) ? 1u : 0u;
         order[rnk] = tid;
     }
+    if constexpr (WANT_RUNS && (NR > 1 || KK > 32)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup uint sorted_e[NR > 1 || KK > 32 ? S : 1];
+        if (tid < S) sorted_e[tid] = pick_e[order[tid]];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint u = 0;
+            for (uint j = 0; j < S; j++) {
+                if (j == 0 || sorted_e[j] != sorted_e[j - 1]) {
+                    run_p[u] = j;
+                    if (u > 0) run_end[u - 1] = j;
+                    u++;
+                }
+            }
+            if (u > 0) run_end[u - 1] = S;
+            n_uniq[0] = u;
+        }
+    }
 """
 
 # a row's routed experts summed by their weights, plus its gated shared expert, added to each stream by its weight
@@ -577,8 +595,22 @@ def product(mod, x: mx.array) -> mx.array:
     return _run(choice, x.reshape(M, K), mod).reshape(*x.shape[:-1], -1)
 
 
+def _slice_quantized(src: nn.QuantizedLinear, lo: int, hi: int) -> nn.QuantizedLinear:
+    """Zero-copy row slice [lo:hi] of an affine nn.QuantizedLinear without duplicating buffers."""
+    q = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+    nn.Module.__init__(q)
+    q.group_size, q.bits, q.mode = src.group_size, src.bits, getattr(src, "mode", "affine")
+    q.weight, q.scales = src["weight"][lo:hi], src["scales"][lo:hi]
+    if src.get("biases") is not None:
+        q.biases = src["biases"][lo:hi]
+    return q
+
+
 class FusedQwen4GatedDeltaNet(FusedGatedDeltaNet):
     def __call__(self, inputs, mask=None, cache=None):
+        qall = getattr(self, "_in_proj_all", None)
+        if qall is not None and inputs.size // inputs.shape[-1] <= 3:
+            return product(self.out_proj, self._mix(qall(inputs), mask, cache))
         qz, ba = product(self.in_proj_qz, inputs), self.in_proj_ba(inputs)
         return product(self.out_proj, self._mix(qz, mask, cache, ba=ba))
 
@@ -589,7 +621,15 @@ def fuse_gdn(lin) -> bool:
         return False
     from .gdn_kernel import supported
 
-    lin.in_proj_qz, lin.in_proj_ba = _concat_quantized(wide), _concat_quantized(small)
+    if _fusable(wide + small):
+        w0 = sum(m["weight"].shape[0] for m in wide)
+        qall = _concat_quantized(wide + small)
+        mx.eval(qall.parameters())
+        lin.in_proj_qz = _slice_quantized(qall, 0, w0)
+        lin.in_proj_ba = _slice_quantized(qall, w0, qall["weight"].shape[0])
+        object.__setattr__(lin, "_in_proj_all", qall)
+    else:
+        lin.in_proj_qz, lin.in_proj_ba = _concat_quantized(wide), _concat_quantized(small)
     del lin.in_proj_qkv, lin.in_proj_z, lin.in_proj_b, lin.in_proj_a
     w = lin.conv1d.weight
     lin._gdn_ok = (abs(float(lin.norm.eps) - 1e-6) < 1e-12 and w.ndim == 3 and w.shape[-1] == 1
@@ -727,19 +767,23 @@ class FusedProjections:
     _project = FusedAttention._project
 
 
-def route(logits: mx.array, k: int, shared: bool = False):
-    """A block's routing of rows of its fused router's ``logits`` (rows, E + 1): (experts (rows, k), their weights
-    (rows, k) float32, the slots in expert order, the shared expert's gate (rows,) float32). ``shared``: a row has a
-    slot more, the shared expert's (index E, its weight the gate), last in expert order."""
+def route(logits: mx.array, k: int, shared: bool = False, want_runs: bool = False) -> tuple:
+    """A block's routing of rows of its fused router logits (rows, E + 1): (experts, weights, order, gate[, run_p, run_end, n_uniq]).
+    ``shared``: a row has a slot more, the shared expert's (index E, its weight the gate), last in expert order."""
     R, E = logits.shape[0], logits.shape[1] - 1
     kk = k + int(shared)
     S = R * kk
     tg = 32 if (R == 1 and kk <= 32) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
-    inds, weights, order, gate = _kernel("route", ["logits"], ["inds", "weights", "order", "gate"], _ROUTE)(
-        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared))], grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
-        output_shapes=[(S,), (S,), (S,), (R,)], output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32])
+    runs = want_runs and (R > 1 or kk > 32)
+    inds, weights, order, gate, run_p, run_end, n_uniq = _kernel(
+        "route", ["logits"], ["inds", "weights", "order", "gate", "run_p", "run_end", "n_uniq"], _ROUTE)(
+        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared)), ("WANT_RUNS", runs)],
+        grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
+        output_shapes=[(S,), (S,), (S,), (R,), (S if runs else 1,), (S if runs else 1,), (1,)],
+        output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32])
+    if runs:
+        return inds.reshape(R, kk), weights.reshape(R, kk), order, gate, run_p, run_end, n_uniq
     return inds.reshape(R, kk), weights.reshape(R, kk), order, gate
-
 
 class FusedMoe:
     """The experts' block (mlx-lm's Qwen3NextSparseMoeBlock) with the router and the shared expert's gate as one
@@ -777,7 +821,7 @@ class FusedMoe:
     def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
         weights before their sigmoid; None where the kernels do not take these (a prompt, another dtype)."""
-        from .moe import experts_down, experts_up
+        from .moe import EXPERT_COMPACT_FROM, experts_compact_4bit, experts_down, experts_fit, experts_up
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
         rows = x.reshape(-1, D)
@@ -787,9 +831,15 @@ class FusedMoe:
         # (the shared expert as a slot of the routed experts' kernels where it is quantized as they are: fuse_moe)
         se, T = self.shared_expert, rows.dtype
         slot = bool(getattr(self, "_slot", False)) and se.gate_up_proj["scales"].dtype == T and R * (k + 1) <= 1024
-        inds, weights, order, gate = route(self.route_proj(rows), k, slot)
-        h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
-        ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
+        r_logits = self.route_proj(rows)
+        if (not slot and R >= EXPERT_COMPACT_FROM and sw.gate_up_proj.bits == 4 and sw.down_proj.bits == 4
+                and experts_fit(rows, sw.gate_up_proj, sw.down_proj)):
+            inds, weights, order, gate, run_p, run_end, n_uniq = route(r_logits, k, want_runs=True)
+            ys = experts_compact_4bit(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
+        else:
+            inds, weights, order, gate = route(r_logits, k, slot)
+            h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
+            ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
         out = _kernel("feed", ["ys", "weights", "gate", "shared", "streams", "inj"], ["out"], _FEED)(
             inputs=[ys, weights, gate, gate if slot else self._shared(rows), streams.reshape(R, n * D), inj],
             template=[("T", T), ("N", n), ("D", D), ("K", k), ("SH", int(slot))], grid=(n * D, R, 1), threadgroup=(256, 1, 1),
@@ -897,12 +947,18 @@ class FusedLayer:
                 and cache[1].dtype == mx.float32 and cache[0].dtype == T and (S <= _GDN_MAX_S or (wants and S <= 16))):
             return None
         want = wants and S > 1
-        fn = fns.get(("gdn", want))
+        qall = getattr(lin, "_in_proj_all", None)
+        use_all = qall is not None and rows <= 3
+        key = f"gdn_all_{int(want)}" if use_all else ("gdn", want)
+        fn = fns.get(key)
         if fn is None:
 
             def step(streams, conv, state):
                 x, weights = a(streams)
-                qz, ba = product(lin.in_proj_qz, x), lin.in_proj_ba(x)
+                if use_all:
+                    qz, ba = qall(x), None
+                else:
+                    qz, ba = product(lin.in_proj_qz, x), lin.in_proj_ba(x)
                 outs = gdn_decode(qz, conv, lin._conv_w, lin.A_log, lin.dt_bias, state, lin.norm.weight, lin.num_k_heads,
                                   lin.num_v_heads, lin.head_k_dim, lin.head_v_dim, states=want,
                                   sigmoid_gate=lin._sigmoid_gate, ba=ba)
@@ -911,7 +967,7 @@ class FusedLayer:
                 out = mlp.into(x, moved, inj, m.n)
                 return (out, outs[1], outs[2]) + ((outs[3], qz[..., : lin.conv_dim]) if want else ())
 
-            fn = fns[("gdn", want)] = mx.compile(step)
+            fn = fns[key] = mx.compile(step)
         outs = fn(streams, cache[0], cache[1])
         if want:  # (what takes a pass back: FusedGatedDeltaNet._mix's)
             cache.token_states = outs[3]
