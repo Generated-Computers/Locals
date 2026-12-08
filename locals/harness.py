@@ -148,6 +148,7 @@ class Agent:
         self.proposed: List[tuple] = []
         self.pass_on = False  # set by the run when it has a check to try them by: the agent is told they are passed on
         self.failing: Optional[int] = None  # a whole-task agent: the tests failing in its copy after its last write
+        self.unread = False  # ... whose check's output has no summary read here (_ran_tests): not known to be behind
 
     def _relpath(self, p: str) -> Optional[str]:
         """_rel, and an absolute path inside the agent's own copy as relative: tracebacks print
@@ -307,14 +308,17 @@ class Agent:
                 idle = 0 if fn.get("name") in ("write_file", "edit_file") else idle + 1
                 quiet = 0 if fn.get("name") in ("write_file", "edit_file") else quiet + 1
                 key = json.dumps([fn.get("name"), args], sort_keys=True)
-                if fn.get("name") == "run":  # a command again with another number in it is the same command
-                    key = re.sub(r"\d+", "#", key)
-                same = same + 1 if last and last[-1] == key else 1
-                last = (last + [key])[-6:]
                 try:
                     result = self._tool(fn.get("name") or "", args)
                 except OSError as e:  # a folder for a file, a file for a folder, ...
                     result = f"error: {e.strerror or e}"
+                if fn.get("name") == "run":
+                    # A command again with only its numbers changed is the same call when what it says, its numbers
+                    # aside, is the same again (print('test1') to print('test20')). A file read a page at a time
+                    # (sed -n '1,80p' f, then '81,160p') is not: each page says something else.
+                    key = re.sub(r"\d+", "#", key + "\n" + result)
+                same = same + 1 if last and last[-1] == key else 1
+                last = (last + [key])[-6:]
                 self.trace.append(f"{fn.get('name')}({str(args.get('path') or args.get('command') or '')[:50]}) -> {result[:80]!r}")
                 if fn.get("name") in ("write_file", "edit_file") and result.startswith(("wrote", "changed")) and self.after_write:
                     word = self.after_write(self)
@@ -560,8 +564,25 @@ def worker_prompt(task: str, parts: List[dict], i: int, digest: str, check: Opti
     return "\n\n".join(text)
 
 
-# a check's output in which tests ran (pytest's "3 failed, 9 passed", unittest's "Ran 12 tests"), not only failed to load
+# a check's output in which tests ran (pytest's "3 failed, 9 passed", unittest's "Ran 12 tests") ...
 _RAN_TESTS = re.compile(r"\b[1-9]\d* (?:passed|failed)\b|\bRan [1-9]\d* tests?\b")
+# ... and one that says none did: pytest's "no tests ran in 0.01s" and its "1 error in 0.05s" (the tests did not
+# load), unittest's "Ran 0 tests" and "NO TESTS RAN"
+_NO_TESTS = re.compile(r"\bno tests ran\b|\bRan 0 tests\b|\bNO TESTS RAN\b|\b\d+ errors? in \d[\d.]*s\b")
+
+
+def _ran_tests(out: str) -> Optional[bool]:
+    """Whether the check's output says tests ran: True, False (its summary says none did), or None when it has no
+    summary read here (go test's "ok  pkg  0.01s" and "FAIL", node's "# pass 2", a script of the project's own).
+    None is not "none ran": nothing is known, and an agent is neither told to finish nor counted as behind."""
+    if _RAN_TESTS.search(out):
+        return True
+    return False if _NO_TESTS.search(out) else None
+
+
+def _count(out: str) -> Optional[int]:
+    """The tests that failed, where the check's output says tests ran (plan._failed), else None."""
+    return _failed(out) if _ran_tests(out) else None
 _GOES_ON = re.compile(r"[ \t]|\w*(Error|Exception)\b")  # a traceback's next line: indented, or the exception
 
 
@@ -830,7 +851,8 @@ class Run:
             if i in _blame(out, parts, cur):
                 return "The project's check after this write still fails in your part:\n" + out[-1500:]
             mine = parts[i]["files"]
-            if not _RAN_TESTS.search(out):
+            ran = _ran_tests(out)
+            if ran is False:
                 # (the code stage of a task that writes its own tests: every agent ran the check itself next, read
                 # "no tests ran", and some went on looking for them)
                 # (told it might try its own code with python3, a 4B did so for its ten steps: a part that imports
@@ -838,7 +860,7 @@ class Run:
                 return ("The project's check after this write ran no tests yet (they are written after the code, or "
                         "cannot load until the other parts are in): do not run it yourself. When your files are written, "
                         "call finish.")
-            now = _failed(out)
+            now = _failed(out) if ran else None  # (a summary not read here: as before, the agent decides)
             if mine and all((a.root / f).is_file() for f in mine) and before is not None and now is not None and now < before:
                 # Tests ran, fewer fail than where this copy started, and nothing they report is in this part, whose
                 # files are all written: the write fixed what was the part's, and finish would be allowed
@@ -904,7 +926,7 @@ class Run:
         for a in self.solo:
             if a.state not in ("done", "failed") and not a.stop.is_set():
                 ahead = a.failing is not None and (self._failing is None or a.failing < self._failing)
-                if not ahead:
+                if not ahead and not a.unread:  # (a check whose summary is not read here: it goes on, as before)
                     a.trace.append(f"stopped for repair round {r}: its copy is no further than the project")
                     a.stop.set()
         alive = sum(1 for a in self.solo if a.state not in ("done", "failed") and not a.stop.is_set())
@@ -945,16 +967,22 @@ class Run:
             self.won.set()
             a.stop.set()
             return "The project's check passes now. Call finish."
-        a.failing = _failed(out) if _RAN_TESTS.search(out) else None
+        a.failing, a.unread = _count(out), _ran_tests(out) is None
         return "The project's check after this change still fails:\n" + out[-1500:]
 
     def _take_solo(self) -> Optional[str]:
         """A winning whole-task agent's files, as they passed, into the staging copy if the check passes
-        there too; its output, or None (and the staging copy as it was)."""
+        there too; its output, or None (and the staging copy as it was). What the parts put in the staging copy
+        that the winner's copy does not have is taken out with it: an agent that started while the model planned
+        names its own files (todo_list_json.py where the plan said todo_json.py), and its todo_list.py beside
+        the parts' todo_json.py and their tests failed a check that its own copy had passed."""
         for a in self.solo:
             if a.won_files is None:
                 continue
-            before = {f: (read_source((self.root / f)) if (self.root / f).is_file() else None) for f in a.won_files}
+            gone = [f for f in sorted(self.touched) if f not in a.won_files and (self.root / f).is_file() and not (a.root / f).is_file()]
+            before = {f: (read_source((self.root / f)) if (self.root / f).is_file() else None) for f in list(a.won_files) + gone}
+            for f in gone:
+                (self.root / f).unlink()
             self._stage(a.won_files)
             ok, out, _ = run_check(self.check, self.root, keep=8000, brief=True)
             if ok:
@@ -1194,7 +1222,7 @@ class Run:
                         warm.start()  # while the check runs on the project as it is
             if self.check:
                 self.report["passed_before"], first = run_check(self.check, self.root, keep=6000, brief=True)[:2]
-                self._failing = _failed(first) if _RAN_TESTS.search(first) else None
+                self._failing = _count(first)
                 if self.report["passed_before"]:
                     # every first write would "pass": the agents stopped at once and a half-done task was written
                     self.check_ends = False
@@ -1298,7 +1326,7 @@ class Run:
                 tried = {j: f for j, f in self._proposers.items() if j not in todo}
                 todo = todo + list(tried)
                 fail_out = out
-                self._failing = _failed(out) if _RAN_TESTS.search(out) else None
+                self._failing = _count(out)
                 round_text = failing(parts, self.check, fail_out, self.root)
                 if solo:  # the run has whole-task agents: one that ended is started again, from the project as it is
                     solo += self._renew_solo(parts, r + 1, round_text)

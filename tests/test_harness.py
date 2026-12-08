@@ -804,7 +804,7 @@ def test_a_test_runs_output_comes_without_the_libraries_source(tmp_path):
 
 
 def test_an_agent_that_repeats_itself_or_stops_writing_ends(tmp_path, monkeypatch):
-    """A command run again with another number in it is a loop the server's guard does not see; and an agent that
+    """A command run again with another number in it, saying the same again, is a loop the server's guard does not see; and an agent that
     has written and then reads and runs eight times is not going to fix anything. Both end: their row is the others'."""
     def loop(body, k):
         return _reply("write_file", path="a.py", content="A = 1") if k == 1 else _reply("run", command=f"echo test{k}")
@@ -921,10 +921,147 @@ def test_a_whole_task_agent_behind_the_project_gives_way_at_a_repair_round(tmp_p
     from types import SimpleNamespace
 
     run = harness.Run("t", root, "http://x", "m", "true", log=lambda m: None)
-    ahead, behind, unknown = (SimpleNamespace(state="working", stop=threading.Event(), failing=f, trace=[]) for f in (1, 3, None))
+    ahead, behind, unknown = (SimpleNamespace(state="working", stop=threading.Event(), failing=f, unread=False, trace=[])
+                              for f in (1, 3, None))
     run.solo, run._failing, run.solos = [ahead, behind, unknown], 3, 0
     assert run._renew_solo([], 1, "") == []
     assert not ahead.stop.is_set() and behind.stop.is_set() and unknown.stop.is_set()
+
+
+def _says(text: str, code: int = 1) -> str:
+    """A check that prints ``text`` and exits with ``code``."""
+    return f"python3 -c \"import sys; sys.stdout.write(bytes.fromhex('{text.encode().hex()}').decode()); raise SystemExit({code})\""
+
+
+# go test, one test failing (without -v it lists only the tests that fail), and a package that does not compile
+GO_FAILS = ("--- FAIL: TestTotal (0.00s)\n    ledger_test.go:12: Total() = 3, want 4\nFAIL\n"
+            "FAIL\texample.com/ledger\t0.012s\nok  \texample.com/ledger/rows\t0.011s\nFAIL\n")
+GO_NO_BUILD = ("# example.com/ledger [example.com/ledger.test]\n./ledger_test.go:9:7: undefined: Total\n"
+               "FAIL\texample.com/ledger [build failed]\nFAIL\n")
+# node --test (node 26, through "npm test --silent"), one test of two failing
+NODE_FAILS = ("\u2716 total of none (1.036917ms)\n\u2714 a row (0.086125ms)\n\u2139 tests 2\n\u2139 suites 0\n\u2139 pass 1\n"
+              "\u2139 fail 1\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 78.974291\n\n"
+              "\u2716 failing tests:\n\ntest at ledger.test.js:4:1\n\u2716 total of none (1.036917ms)\n"
+              "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n  1 !== 0\n")
+
+
+def test_a_check_whose_summary_is_not_read_ends_nobody(tmp_path, monkeypatch):
+    """go test says "ok  pkg  0.01s" or "FAIL" and node "pass 1, fail 1" on lines of their own: no summary read here,
+    so nothing is known of the tests that ran or failed. That is not "no tests ran": an agent is told what it was
+    told before (nothing reported is in its files), not to finish, and a whole-task agent still at work when a
+    repair round starts goes on. Only a summary that says so (pytest's, unittest's) is read as no tests."""
+    for out in (GO_FAILS, GO_NO_BUILD, NODE_FAILS, "make: *** [test] Error 1\n", ""):
+        assert harness._ran_tests(out) is None and harness._count(out) is None
+    for out in ("1 failed, 2 passed in 0.03s", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", "test result: FAILED. 2 passed; 1 failed;",
+                "Tests:       1 failed, 2 passed, 3 total"):
+        assert harness._ran_tests(out) is True and harness._count(out) == 1
+    for out in ("no tests ran in 0.00s", "ERROR test_a.py\n1 error in 0.05s", "2 errors in 0.11s",
+                "Ran 0 tests in 0.000s\n\nNO TESTS RAN"):
+        assert harness._ran_tests(out) is False and harness._count(out) is None
+
+    parts = [{"title": "the code", "files": ["ledger.go"], "instructions": "", "needs": []},
+             {"title": "the rows", "files": ["rows/rows.go"], "instructions": "", "needs": []}]
+
+    def agent(body, k):  # writes its file, then would read on for as long as it is let
+        return _reply("write_file", path="rows/rows.go", content="package rows") if k == 1 else _reply("list_files", path=".")
+
+    _script(monkeypatch, agent)
+    for n, out in enumerate((GO_FAILS, GO_NO_BUILD, NODE_FAILS)):
+        root = tmp_path / f"p{n}"
+        root.mkdir()
+        run = harness.Run("t", root, "http://x", "m", _says(out), log=lambda m: None)
+        a = harness.Agent("w", root, "http://x", "m", parts[1]["files"], f"rows {n}", max_steps=4,
+                          after_write=run._after_write(parts, 1, 3)).run()
+        said = a.messages[3]["content"]
+        assert a.steps == 4 and not a.verified and not a.finish_now
+        assert "nothing it reports is in your files." in said and "no tests" not in said and "finish" not in said
+
+    # a whole-task agent: its copy is not known to be behind, and the repair round leaves it at work
+    from types import SimpleNamespace
+
+    root = tmp_path / "solo"
+    root.mkdir()
+    for out, unread, stopped in ((GO_FAILS, True, False), (NODE_FAILS, True, False), ("no tests ran in 0.00s", False, True),
+                                 ("3 failed, 1 passed in 0.1s", False, True), ("1 failed, 3 passed in 0.1s", False, False)):
+        run = harness.Run("t", root, "http://x", "m", _says(out), log=lambda m: None)
+        a = SimpleNamespace(root=root, state="working", stop=threading.Event(), failing=None, unread=False, trace=[],
+                            after_write=None, won_files=None, verified=False)
+        assert run._solo_word(a).startswith("The project's check after this change still fails:")
+        assert a.unread is unread
+        run.solo, run._failing, run.solos = [a], 3, 0
+        assert run._renew_solo([], 1, "") == [] and a.stop.is_set() is stopped, out
+
+
+def test_reading_a_file_a_page_at_a_time_is_not_a_loop(tmp_path, monkeypatch):
+    """sed -n '1,80p' f, then '81,160p', and so on: the same command but for its numbers, each time with other
+    lines. That is reading, and the agent goes on (the same command saying the same again is a loop: the test
+    above). Pages past the end of the file say nothing, again and again, and that is one."""
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo"]
+    (tmp_path / "long.txt").write_text("".join(f"{words[i % 11]} {words[i * i % 7]} {words[i // 9 % 11]}\n" for i in range(600)))
+
+    def pages(body, k):
+        if k > 7:
+            return _reply("finish", summary="read")
+        return _reply("run", command=f"sed -n '{80 * (k - 1) + 1},{80 * k}p' long.txt")
+
+    _script(monkeypatch, pages)
+    a = harness.Agent("w0", tmp_path, "http://x", "m", ["b.py"], "pages", max_steps=20).run()
+    said = [m["content"] for m in a.messages if m["role"] == "tool"]
+    assert a.steps == 8 and a.state == "done" and a.summary == "read" and not any("ended" in t for t in a.trace)
+    assert len(said) == 8 and all("alpha" in s for s in said[:7]) and len(set(said[:7])) == 7
+    assert not any("the same call" in s or "the same two calls" in s for s in said)
+
+    def past_the_end(body, k):
+        return _reply("run", command=f"sed -n '{700 + 80 * k},{779 + 80 * k}p' long.txt")
+
+    _script(monkeypatch, past_the_end)
+    a = harness.Agent("w1", tmp_path, "http://x", "m", ["b.py"], "past the end", max_steps=20).run()
+    assert a.steps == 5 and a.trace[-1] == "the same call five times: ended"
+
+
+def test_a_winner_that_named_its_own_files_takes_the_parts_files_out(tmp_path):
+    """A whole-task agent that started while the model planned names its files itself. When its copy passes, the run
+    takes its files and takes out what the parts put in the staging copy that its copy does not have: its lib.py
+    beside the parts' store.py and their tests failed a check its own copy had passed, and the run ended failed
+    with a passing project in hand. Where the check fails there all the same, the staging copy is as it was."""
+    import sys
+    from types import SimpleNamespace
+
+    from locals.solve import run_check
+
+    check = f"{sys.executable} -m pytest -q -p no:cacheprovider"
+    stage, copy = tmp_path / "stage", tmp_path / "s0"
+    stage.mkdir()
+    copy.mkdir()
+    for d in (stage, copy):  # the project's own file, in both
+        (d / "keep.py").write_text("K = 1\n")
+    # the parts' work, staged: lib.py with one name for the list, store.py and tests that use it
+    parts = {"lib.py": "class Todo:\n    def __init__(self):\n        self.tasks = []\n",
+             "store.py": "def dump(t):\n    return list(t.tasks)\n",
+             "test_store.py": "from lib import Todo\nfrom store import dump\n\n\ndef test_dump():\n    assert dump(Todo()) == [1]\n"}
+    # the winner's: lib.py with another, its own store and test under its own names
+    mine = {"lib.py": "class Todo:\n    def __init__(self):\n        self.items = []\n",
+            "lib_store.py": "def dump(t):\n    return list(t.items)\n",
+            "test_lib.py": "from lib import Todo\nfrom lib_store import dump\n\n\ndef test_dump():\n    assert dump(Todo()) == []\n"}
+    for f, c in mine.items():
+        (copy / f).write_text(c)
+    run = harness.Run("t", stage, "http://x", "m", check, log=lambda m: None)
+    run._stage(parts)
+    assert not run_check(check, stage)[0] and run_check(check, copy)[0]
+    run.solo = [SimpleNamespace(name="s0", root=copy, won_files=dict(mine))]
+    assert run._take_solo() is not None and run.report["won_by"] == "s0"
+    assert sorted(f.name for f in stage.glob("*.py")) == ["keep.py", "lib.py", "lib_store.py", "test_lib.py"]
+    assert (stage / "lib.py").read_text() == mine["lib.py"] and run_check(check, stage)[0]
+
+    # a winner whose files do not pass in the staging copy: every file there is as the parts left it
+    for f in mine:
+        (stage / f).unlink()
+    run = harness.Run("t", stage, "http://x", "m", check, log=lambda m: None)
+    run._stage(parts)
+    broken = dict(mine, **{"test_lib.py": mine["test_lib.py"].replace("== []", "== [2]")})
+    run.solo = [SimpleNamespace(name="s1", root=copy, won_files=broken)]
+    assert run._take_solo() is None and "won_by" not in run.report
+    assert {f.name: f.read_text() for f in stage.glob("*.py")} == dict(parts, **{"keep.py": "K = 1\n"})
 
 
 def test_whole_task_agents_start_while_the_model_plans(tmp_path, monkeypatch):
