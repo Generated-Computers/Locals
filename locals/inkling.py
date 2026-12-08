@@ -923,7 +923,7 @@ class FusedText(ink.TextModel):
         if first.left_padding is not None and not getattr(first, "_ink_live", False):
             # a batch's rows are padded on the left while their prompts are read: those passes are the reference's.
             # Padding only shrinks, so this is looked at once a cache
-            if int(mx.max(first.left_padding)) > 0:
+            if max(first.left_padding.tolist()) > 0:
                 return 0
             first._ink_live = True
         return 1 if L == 1 else 2
@@ -1153,7 +1153,7 @@ def rewind(cache, drop: int) -> None:
             if states is not None:  # (a pass in kernels: the state after each of its tokens)
                 for i, a in enumerate(states):
                     keep = a.shape[0] - drop
-                    c[i] = a[keep - 1 : keep] + 0
+                    c[i] = a[keep - 1 : keep]
             elif windows is not None:
                 for i, w in enumerate(windows):
                     keep = w.shape[1] - 3 - drop  # (tokens of the pass that stay)
