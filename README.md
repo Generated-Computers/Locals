@@ -26,6 +26,16 @@
   <a href="https://arxiv.org/abs/2610.09139"><b>Paper</b></a>
 </p>
 
+> **New: Alibaba's Qwen4-35B-A3B runs in Locals.** A 35-billion-parameter
+> mixture of experts that reads 3 billion of them a token, with a table of
+> n-gram embeddings and a head of its own that drafts tokens. Locals makes a
+> build of it that fits a 24 GB Mac: 17.5 GB of weights in memory, while the
+> 20.5 GB n-gram table is read from the SSD, and a token's step runs in
+> kernels of its own. On an M4 Pro with 24 GB: 73 tokens/s for one request,
+> where stock MLX writes 33; 165 tokens/s for eight requests at once (103);
+> and its drafting head takes code from 70 to 80 tokens/s and JSON from 79 to
+> 91. [How to install it](#qwen4-35b-a3b).
+
 > **New: Thinking Machines' Inkling 2 Mini runs in Locals.** A 26.4-billion-parameter
 > mixture of experts whose middle layers loop: 48 layer passes a token from 24
 > layers of weights. Locals makes a 16.2 GB build of it, its draft model
