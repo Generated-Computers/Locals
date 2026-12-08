@@ -47,9 +47,9 @@ template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
 template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
 template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
-    const uint2 u = *((const device packed_uint2*)p);
-    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 template <typename T> inline void store_f4_(device T* p, float4 v);
 template <> inline void store_f4_<float>(device float* p, float4 v) { *((device packed_float4*)p) = v; }
@@ -1046,8 +1046,14 @@ def drafts_ok(lm, cache) -> bool:
     n-gram layer's two tokens and the drafting head's streams."""
     from .fuse import USE_GDN_KERNEL
 
-    lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
-    if not USE_GDN_KERNEL or not all(getattr(m, "_gdn_ok", False) for m in lin):
+    if not USE_GDN_KERNEL:
+        return False
+    gdn_ok = getattr(lm, "_qwen4_gdn_ok", None)
+    if gdn_ok is None:
+        lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
+        gdn_ok = all(getattr(m, "_gdn_ok", False) for m in lin)
+        object.__setattr__(lm, "_qwen4_gdn_ok", gdn_ok)
+    if not gdn_ok:
         return False
     for c in cache:
         if isinstance(c, ArraysCache):
@@ -1181,7 +1187,8 @@ def fuse(model) -> int:
     n = sum(fuse_layer(layer) for layer in model.model.layers)
     fuse_hyper(model.model.hyper_connection_mixer)
     if not isinstance(model.model, FusedBody):
-        model.model.__class__ = type("FusedQwen4Body", (FusedBody, type(model.model)), {})
+        orig_body = type(model.model)
+        model.model.__class__ = type("FusedQwen4Body", (FusedBody, orig_body), {"__module__": orig_body.__module__})
     model.model.hand_over = True  # (a layer at a time to the GPU: see Body)
     mx.eval(model.parameters())
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)
