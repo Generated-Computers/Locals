@@ -2,6 +2,16 @@
 
 ## 0.2.3 (unreleased)
 
+- `--model qwen3.8` is the Qwen 3.8 the Mac holds: Qwen3.8-Flash-Next's build on a Mac with 128 GB of memory or more
+  (at the release's 8 bits from 256 GB, at 4 below), made from Alibaba's release by the first command that names it,
+  and Qwen3.8-27B at 4 bits (`mlx-community/Qwen3.8-27B-4bit`, 15 GB of weights) on a smaller one. `qwen3.8-flash` and
+  `qwen3.8-27b` name one of the two on any Mac; Flash-Next is refused with the reason where the memory is under 128
+  GB. `tests/test_qwen38_real.py` (`LOCALS_QWEN38_REAL=1`; nothing downloaded) asks the model a Mac gets, then
+  Qwen4-35B-A3B's build if it is there (Flash-Next's code at a size a 24 GB Mac holds), ten questions with one right
+  answer each through the server, and stops the server if the Mac runs short of memory. On a 24 GB M4 Pro with other
+  apps open, Qwen4-35B-A3B's build passed the eight it has room for (23 to 66 tokens/s); the 27B answered all but the
+  5,250-token prompt, which took that Mac to 3% of its memory free: it loads there in 13 s and writes 13 to 15
+  tokens/s at best, with under 5 GB left beside it, and is made for 32 GB and up. Flash-Next itself has still not run.
 - `locals run` starts faster and wastes fewer steps. What every agent of a run reads first (the project, the task, the
   parts) is an exchange of its own at the start of each conversation, read once by a request of one token before the
   agents start, and so is what a stage's agents read alike (the code the test writers are shown, the failing output

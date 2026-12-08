@@ -635,8 +635,13 @@ def check_model(model: str) -> None:
     """Exit with what to do if ``model`` cannot run here: a GGUF model, too big for this Mac, or a name that
     is neither a folder nor a model on Hugging Face (a typo). Nothing is downloaded; offline, a model not
     downloaded yet passes (its download says what is wrong)."""
-    from .defaults import cached_snapshot, gguf_hint, hf_repo, ollama_hint, too_big
+    from .defaults import cached_snapshot, flash_ready, flash_refused, gguf_hint, hf_repo, is_flash_build, ollama_hint, too_big
 
+    if is_flash_build(model) and not flash_ready(model):  # Qwen3.8-Flash-Next's build, not made yet: fetch_model makes it
+        why = flash_refused(model)
+        if why:
+            sys.exit(f"locals: {why}")
+        return
     remembered = _load_saved().get("model") == model
     hint = (f" ({model} is the model locals remembered from an earlier command; choose one with --model, e.g. "
             f"--model qwen)") if remembered else ""
@@ -670,6 +675,10 @@ def check_model(model: str) -> None:
 def fetch_model(model: str) -> None:
     """Download the model (first run only), with progress, before the server needs it."""
     check_model(model)
+    from .defaults import flash_ready, is_flash_build
+
+    if is_flash_build(model) and not flash_ready(model):
+        return make_flash(model)
     if Path(model).expanduser().exists():
         return
     from huggingface_hub import snapshot_download
@@ -688,6 +697,28 @@ def fetch_model(model: str) -> None:
         from .server import _load_error
 
         sys.exit(f"locals: {_load_error(model, e) or f'could not download {model}: {e}'}")
+
+
+def make_flash(model: str) -> None:
+    """Qwen3.8-Flash-Next's build in its folder, made from Alibaba's release by the converter in a process of its own
+    (first use on a Mac that holds the model; a stopped run goes on where it stopped). The converter says what it
+    takes and refuses to start without the disk for it."""
+    from .defaults import FLASH_RELEASE, flash_bits
+
+    out, bits = Path(model).expanduser(), flash_bits(model)
+    cmd = [sys.executable, "-m", "locals.convert_qwen38", "--out", str(out)]
+    if bits:
+        cmd += ["--expert-bits", str(bits[0]), "--bits", str(bits[1])]
+    print(f"making Qwen3.8-Flash-Next's build in {out} from {FLASH_RELEASE} (first run only): a 185.5 GB download, a "
+          f"file at a time, each converted and removed. This takes as long as the download; stopping it and running "
+          f"the command again goes on where it stopped.", flush=True)
+    try:
+        code = subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: Qwen3.8-Flash-Next's build was not made (python -m locals.convert_qwen38 --out {out} runs "
+                 f"the conversion alone and says why); --model qwen3.8-27b is the Qwen 3.8 that needs no conversion")
 
 
 # --- the server ---------------------------------------------------------------------------------

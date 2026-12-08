@@ -875,6 +875,26 @@ that holds it**: it was written on a 24 GB Mac against a stand-in (below), with 
 of its 131 weight files for what a stand-in cannot say ("On the release's own files", below), and
 `python -m locals.qwen38_check` is how the first Mac that holds it says what is true there.
 
+**By the Mac's memory** (`defaults.qwen38`, `app.make_flash`). `--model qwen3.8` is this model's build on a Mac with
+128 GB of memory or more (the folder and the bits the converter chooses there: `~/models/Qwen3.8-Flash-Next-MLX-8bit`
+from 256 GB, `...-4bit` below; a whole build of other bits, made by hand, where that one is not there) and
+`mlx-community/Qwen3.8-27B-4bit` on a smaller one. A build is whole once it has its `config.json`, which the converter
+writes last; until then the first command that names the model runs the converter in a process of its own
+(`fetch_model`), and a stopped run goes on at the next command. `qwen3.8-flash` is the build on any Mac, refused with
+the reason where the memory is under 128 GB; `qwen3.8-27b` is the 27B on any Mac. The 27B is not this architecture
+but Qwen3.5's (64 layers, 48 gated delta and 16 attention, 5,120 wide, dense), so it runs on the Qwen3.5 path and
+says nothing of the code in this section: the model that does, on a Mac that cannot hold Flash-Next, is
+Qwen4-35B-A3B. `tests/test_qwen38_real.py` (`LOCALS_QWEN38_REAL=1`) asks whichever model `qwen3.8` is on the Mac,
+then Qwen4-35B-A3B's build, ten questions with one right answer each through the server. On a 24 GB M4 Pro (9 December
+2026, other apps holding 4.6 GB): Qwen4-35B-A3B's build passed the eight it has room for (a fact continued, a sum, a
+timetable thought through, a tool called and its result used, an answer in a JSON schema, a stream equal to the reply,
+code that ran, no traceback), at 23 to 66 tokens/s, and its four requests at once took the Mac to 4% of its memory
+free, where the test stops the server; the 27B (15.0 GB of weights, loaded in 13 s) answered the same seven questions and
+four at once in its best run, at 13 to 15 tokens/s for the longer replies, then went to 3% free reading 5,250 tokens
+(4% reading 1,390) and was stopped; in other runs it wrote 1 to 3 tokens/s and was stopped at four at once: with under
+5 GB left beside it, that Mac holds it and no more. The two tests that need room are skipped where under 6 GB is left. The server's memory
+guard counts the GPU's limit, not what the Mac's other apps hold, which is why the test watches the Mac itself.
+
 **The release and the build** (`convert_qwen38.py`). The release is 185.5 GB in 131 files. Its experts are a tensor
 each (73,728 of them; a projection's 512 in one file, a layer's across two) of 8-bit floats (FP8 E4M3: a sign, four bits of exponent, three of
 mantissa) with a scale for each block of 128 x 128 (`weight_scale_inv`: the weight is the byte's value times it,
