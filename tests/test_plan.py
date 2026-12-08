@@ -305,6 +305,11 @@ def test_a_failure_further_on_scores_better():
     assert plan._score(further, key) < plan._score(same, key) == plan._score(base, key) < plan._score(broken, key)
     assert plan._failed(tests) == 2 and plan._failed("3 failed, 9 passed in 0.2s") == 3 and plan._failed(base) is None
     assert plan._score(tests, key) < plan._score(further, key)  # tests that ran beat no count at all
+    # a test file that no longer loads is not one failure: pytest's "1 error" is worse than any count of failed tests
+    ran = "FAILED test_i.py::test_a - PermissionError\n5 failed, 10 passed in 0.15s"
+    unloaded = ("E   AttributeError: module 'cli' has no attribute 'main'\nERROR test_i.py - AttributeError: module 'cli'\n"
+                "!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!\n1 error in 0.06s")
+    assert plan._score(ran, None) < plan._score(unloaded, None)
 
 
 def test_chat_files_streams_and_stops(tmp_path):

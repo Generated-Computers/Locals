@@ -14,13 +14,21 @@ def _reply(name, **args):
         "usage": {"completion_tokens": 5}}
 
 
+def _own(body):
+    """An agent's own first message: after the run's shared exchange (harness.team_messages) where it has one."""
+    m, i = body["messages"], 1
+    while len(m) > i + 2 and m[i + 1] == {"role": "assistant", "content": harness.ACK}:
+        i += 2  # (the run's shared exchange, then a stage's)
+    return m[i]["content"]
+
+
 def _script(monkeypatch, by_agent):
     """by_agent: a function (the agent's last user prompt, step) -> reply."""
     lock = threading.Lock()
     steps = {}
 
     def chat(base_url, body, timeout=900, stop=None):
-        key = body["messages"][1]["content"] + str(body.get("temperature"))  # one agent: its prompt and its temperature
+        key = _own(body) + str(body.get("temperature"))  # one agent: its prompt and its temperature
         with lock:
             steps[key] = steps.get(key, 0) + 1
             k = steps[key]
@@ -68,7 +76,7 @@ def test_versions_in_copies_and_the_check_picks(tmp_path, monkeypatch):
     root = tmp_path / "p"
 
     def agent(body, k):
-        prompt = body["messages"][1]["content"]
+        prompt = _own(body)
         mine = "a.py" if "Your files: a.py" in prompt else "b.py"
         good = body.get("temperature") is not None  # the second version of each part is the right one
         value = {"a.py": "A = 1" if good else "A = 0", "b.py": "B = 2" if good else "B = 0"}[mine]
@@ -126,7 +134,7 @@ def test_a_whole_task_agent_races_the_parts_and_wins(tmp_path, monkeypatch):
     root = tmp_path / "p"
 
     def agent(body, k):
-        prompt = body["messages"][1]["content"]
+        prompt = _own(body)
         if "Your files: a.py, b.py" in prompt:
             return [_reply("write_file", path="a.py", content="A = 1"), _reply("write_file", path="b.py", content="B = 2"),
                     _reply("finish", summary="both")][min(k, 3) - 1]
@@ -271,6 +279,9 @@ def test_which_tasks_ask_for_tests():
     assert asks("write inventory.py, cli.py and test_inventory.py") and asks("add tests for parse() and make them pass")
     assert not asks("fix the failing tests") and not asks("Make the tests for parse() pass")
     assert not asks("fix inventory.py so that test_inventory.py passes")
+    # a file's name between "so that" and "pass" is not the sentence's end (its agents owned the tests they had to pass)
+    assert not asks("fix textstats.py and intervals.py so that the tests in test_all.py pass: words() must skip empty words")
+    assert asks("Get the build green. Then tests for the parser in test_parser.py are wanted")
     assert asks("Rename the function calc_area to area_of everywhere in this project: its definition, the imports, "
                 "the calls and the tests. Then run the tests")
 
@@ -375,7 +386,7 @@ def test_a_check_that_passes_before_the_run_does_not_end_it(tmp_path, monkeypatc
     root.mkdir()
 
     def agent(body, k):
-        prompt = body["messages"][1]["content"]
+        prompt = _own(body)
         f, v = ("a.py", "A") if "a.py" in prompt.split("Your part")[-1] else ("b.py", "B")
         return [_reply("write_file", path=f, content=f"{v} = 0  # a first draft"), _reply("write_file", path=f, content=f"{v} = 1"),
                 _reply("finish", summary="done")][min(k, 3) - 1]
@@ -551,7 +562,7 @@ def test_an_agents_copy_goes_once_its_files_are_read(tmp_path, monkeypatch):
     root.mkdir()
 
     def agent(body, k):
-        mine = "a.py" if "Your files: a.py" in body["messages"][1]["content"] else "b.py"
+        mine = "a.py" if "Your files: a.py" in _own(body) else "b.py"
         return [_reply("write_file", path=mine, content="A = 1" if mine == "a.py" else "B = 2"), _reply("finish", summary="ok")][min(k, 2) - 1]
 
     _script(monkeypatch, agent)
@@ -608,3 +619,379 @@ def test_a_stop_while_the_files_are_renamed_waits_for_the_last(tmp_path, monkeyp
             shutil.rmtree(c, ignore_errors=True)
     assert (root / "a.py").read_text() == "A = 1\n" and (root / "b.py").read_text() == "B = 1\n"
     assert run.report["changed"] == ["a.py", "b.py"] and signal.getsignal(signal.SIGINT) is before
+
+
+
+def test_an_agent_ends_when_the_check_has_nothing_left_for_its_part(tmp_path, monkeypatch):
+    """After a write, a check that ran its tests, with fewer failing than where the agent started and none of them in
+    its part, ends the agent there (what finish would be allowed on): told only that nothing was in its files, a small
+    model read and ran on for steps and its stage waited. A check that ran no tests ends nobody, nor one with as many
+    failures as before, nor one that leaves a file of the part unwritten."""
+    parts = [{"title": "a", "files": ["a.py"], "instructions": "", "needs": []},
+             {"title": "b", "files": ["b.py"], "instructions": "", "needs": []},
+             {"title": "c", "files": ["c.py", "d.py"], "instructions": "", "needs": []}]
+
+    def agent(body, k):  # writes its first file, then would read on for as long as it is let
+        me = _own(body)
+        return _reply("write_file", path=me.split()[0], content="X = 1") if k == 1 else _reply("list_files", path=".")
+
+    _script(monkeypatch, agent)
+
+    def one(i, path, check, steps=4, before=3):
+        root = tmp_path / f"{i}{path}{steps}{len(check)}{before}"
+        root.mkdir()
+        run = harness.Run("t", root, "http://x", "m", check, log=lambda m: None)
+        a = harness.Agent("w", root, "http://x", "m", parts[i]["files"], path, max_steps=steps,
+                          after_write=run._after_write(parts, i, before))
+        return a.run()
+
+    tests_ran = "python3 -c \"print('FAILED test_b.py::test_b - b.py: wrong'); print('1 failed, 2 passed'); raise SystemExit(1)\""
+    a = one(0, "a.py", tests_ran)
+    assert a.steps == 1 and a.verified and "nothing in a.py" in a.summary and "Your part is done" in a.messages[-1]["content"]
+    b = one(1, "b.py", tests_ran)  # its own part is what fails: it goes on
+    assert b.steps == 4 and not b.verified and "still fails in your part" in b.messages[3]["content"]
+    c = one(2, "c.py", tests_ran)  # d.py is not written yet
+    assert c.steps == 4 and not c.verified and "nothing it reports is in your files" in c.messages[3]["content"]
+    same = one(0, "a.py as many fail", tests_ran, before=1)  # as many tests fail as before its write: it fixed nothing seen
+    assert same.steps == 4 and not same.verified and "nothing it reports is in your files" in same.messages[3]["content"]
+    unknown = one(0, "a.py nothing known", tests_ran, before=None)
+    assert unknown.steps == 4 and not unknown.verified
+    none = one(0, "a.py once more", "python3 -c \"print('no tests ran in 0.00s'); raise SystemExit(5)\"")
+    assert none.steps == 4 and not none.verified and "ran no tests yet" in none.messages[3]["content"]
+
+
+def test_what_every_agent_reads_first_is_read_once_before_they_start(tmp_path, monkeypatch):
+    """The project and the task, then the parts, are exchanges of their own at the start of every agent's conversation,
+    in the same words (the server keeps a prompt's state where its last message starts), and a request of one token
+    reads them before any agent asks: agents that start together otherwise each read them. An agent's own message
+    has its part only."""
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+    (root / "notes.txt").write_text("the ledger keeps integers\n")
+    seen, lock = [], threading.Lock()
+
+    def chat(base_url, body, timeout=900, stop=None):
+        with lock:
+            seen.append(body)
+            k = sum(_own(b) == _own(body) and b.get("temperature") == body.get("temperature") for b in seen)
+        if body.get("max_tokens") == 1:
+            return {"choices": [{"message": {"role": "assistant", "content": "Yes"}}], "usage": {"completion_tokens": 1}}
+        prompt = _own(body)
+        mine = "a.py" if "Your files: a.py" in prompt else "b.py" if "Your files: b.py" in prompt else None
+        if mine is None:  # the whole-task agent
+            return [_reply("write_file", path="a.py", content="A = 1"), _reply("write_file", path="b.py", content="B = 2"),
+                    _reply("finish", summary="both")][min(k, 3) - 1]
+        return [_reply("write_file", path=mine, content="A = 1" if mine == "a.py" else "B = 2"), _reply("finish", summary="ok")][min(k, 2) - 1]
+
+    monkeypatch.setattr(harness, "_chat", chat)
+    run = harness.Run("Write a.py (A = 1) and b.py (B = 2).", root, "http://x", "m",
+                      "python3 -c 'import a, b; assert a.A == 1 and b.B == 2'", log=lambda m: None)
+    run.k, run.solos = 1, 1
+    report = run.go()
+    assert report["passed"] and "warm_s" in report
+    first = seen[0]
+    assert first["max_tokens"] == 1 and first["tools"] == harness.TOOLS  # (the tools are part of what the template writes first)
+    head = first["messages"][:5]
+    assert [m["role"] for m in first["messages"]] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert head[0]["content"] == harness.SYSTEM and head[2]["content"] == harness.ACK == head[4]["content"]
+    assert "the ledger keeps integers" in head[1]["content"] and "Write a.py (A = 1)" in head[1]["content"]
+    assert "part 0" in head[3]["content"] and "part 1" in head[3]["content"] and "part 0" not in head[1]["content"]
+    agents = [b for b in seen[1:] if b.get("max_tokens") != 1]
+    assert agents and all(b["messages"][:5] == head for b in agents)
+    assert all("the ledger keeps integers" not in _own(b) for b in agents)
+    assert any("Your part: the whole task" in _own(b) and "Your files: a.py, b.py" in _own(b) for b in agents)
+    assert any(_own(b).startswith("Your part: part 0") for b in agents)
+
+
+def test_a_request_without_a_stop_event_is_sent(monkeypatch):
+    """_chat with no stop event (the run's one-token request that reads its system message) goes through urllib: an
+    import further down the function made ``urllib`` a local name there, and the call raised before it was sent."""
+    import io
+    import urllib.request
+
+    sent = []
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=None):
+        sent.append((req.full_url, json.loads(req.data)))
+        return Reply(b'{"choices": []}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert harness._chat("http://x", {"model": "m", "max_tokens": 1}) == {"choices": []}
+    assert sent == [("http://x/v1/chat/completions", {"model": "m", "max_tokens": 1})]
+
+
+def test_what_a_stages_agents_read_alike_is_a_message_read_once(tmp_path, monkeypatch):
+    """The code the test writers are shown is the same for each of them: a message of its own after the run's shared
+    exchange, read by a request of one token before they start. A short one stays the start of each agent's message."""
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+    seen, lock = [], threading.Lock()
+    code = "A = 1\n" + "".join(f"# line {i}: the ledger keeps integers and nothing else\n" for i in range(40))
+
+    def chat(base_url, body, timeout=900, stop=None):
+        with lock:
+            seen.append(body)
+            k = sum(_own(b) == _own(body) and b.get("temperature") == body.get("temperature") for b in seen)
+        if body.get("max_tokens") == 1:
+            return {"choices": [{"message": {"role": "assistant", "content": "Yes"}}], "usage": {"completion_tokens": 1}}
+        if "Your files: test_a.py" in _own(body):
+            return [_reply("write_file", path="test_a.py", content="import a\n\n\ndef test_a():\n    assert a.A == 1"),
+                    _reply("finish", summary="tests")][min(k, 2) - 1]
+        return [_reply("write_file", path="a.py", content=code), _reply("finish", summary="code")][min(k, 2) - 1]
+
+    monkeypatch.setattr(harness, "_chat", chat)
+    import sys
+
+    run = harness.Run("Write a.py (A = 1) and test_a.py with a test of it.", root, "http://x", "m",
+                      f"{sys.executable} -m pytest -q -p no:cacheprovider", log=lambda m: None)
+    run.k, run.solos = 1, 0
+    report = run.go()
+    assert report["passed"]
+    warm = [b for b in seen if b.get("max_tokens") == 1]
+    testers = [b for b in seen if b.get("max_tokens") != 1 and "Your files: test_a.py" in _own(b)]
+    assert len(warm) == 2 and len({json.dumps(b["messages"][:7]) for b in testers}) == 1 and len(testers) >= 2
+    stage = testers[0]["messages"][5]
+    assert [m["role"] for m in testers[0]["messages"][:8]] == ["system", "user", "assistant", "user", "assistant", "user", "assistant", "user"]
+    assert stage["content"].startswith("Written already, by the parts you build on:") and "line 39" in stage["content"]
+    assert warm[1]["messages"][:7] == testers[0]["messages"][:7] and seen.index(warm[1]) < seen.index(testers[0])
+    assert all("line 39" not in _own(b) for b in testers)
+    coder = next(b for b in seen if b.get("max_tokens") != 1 and "Your files: a.py" in _own(b))
+    assert coder["messages"][5]["content"].startswith("Your part: part 0")  # (the code's agents have no stage text)
+    # a short text is not worth a message: it stays where it was
+    parts = [{"title": "a", "files": ["a.py"], "instructions": "", "needs": []},
+             {"title": "t", "files": ["test_a.py"], "instructions": "", "needs": [0]}]
+    assert len(harness.built_on(parts, 1, root)) > harness._STAGE_APART
+    assert harness.worker_prompt("t", parts, 1, "d", root=root, shared=False).startswith("Written already")
+    assert harness.worker_prompt("t", parts, 1, "d", root=root, shared=False, split=True).startswith("Your part: part 1")
+    assert harness.fixer_prompt("t", parts, 0, "d", "check", "out", root, shared=False, split=True).startswith("Your part: part 0")
+    assert harness.fixer_prompt("t", parts, 0, "d", "check", "out", root, shared=False).startswith(harness.failing(parts, "check", "out", root))
+
+
+
+def test_a_test_runs_output_comes_without_the_libraries_source(tmp_path):
+    """pytest prints the library function a failure was raised in whole (subprocess.run: 4,300 characters a failure);
+    the check's output as the agents are shown it keeps that frame's error and place, and the project's frames whole."""
+    import sys
+
+    from locals.solve import brief_output, run_check
+
+    (tmp_path / "test_p.py").write_text(
+        "import subprocess, sys\n\n\ndef test_runs():\n"
+        "    subprocess.run([sys.executable, '-c', 'import sys; sys.exit(2)'], check=True)\n\n\n"
+        "def test_counts():\n    total = 1 + 1\n    assert total == 3\n")
+    check = f"{sys.executable} -m pytest -q -p no:cacheprovider"
+    ok, whole, _ = run_check(check, tmp_path, keep=40000)
+    ok2, short, _ = run_check(check, tmp_path, keep=40000, brief=True)
+    assert not ok and not ok2 and "with Popen(" in whole and len(whole) > 4000
+    assert "with Popen(" not in short and len(short) < 2000
+    assert "CalledProcessError: Command" in short and "returned non-zero exit status 2" in short
+    assert "subprocess.py:" in short  # (where it was raised)
+    assert "def test_runs():" in short and "assert total == 3" in short and "2 failed" in short
+    # a frame in the project keeps its source, whatever follows it; text that is no traceback is as it was
+    mine = ("_____ test_x _____\n\n    def test_x():\n>       helper()\n\ntest_x.py:3: \n" + "_ " * 20 + "\n\n    def helper():\n"
+            ">       raise ValueError('no')\nE       ValueError: no\n\nhelper.py:2: ValueError")
+    assert brief_output(mine, tmp_path) == mine and brief_output("3 passed in 0.1s") == "3 passed in 0.1s"
+    there = mine.replace("helper.py:2:", f"{tmp_path}/helper.py:2:")
+    assert brief_output(there, tmp_path) == there  # (an absolute path inside the project is the project's)
+    assert "def helper" not in brief_output(mine.replace("helper.py:2:", "/usr/lib/python3.12/helper.py:2:"), tmp_path)
+
+
+def test_an_agent_that_repeats_itself_or_stops_writing_ends(tmp_path, monkeypatch):
+    """A command run again with another number in it is a loop the server's guard does not see; and an agent that
+    has written and then reads and runs eight times is not going to fix anything. Both end: their row is the others'."""
+    def loop(body, k):
+        return _reply("write_file", path="a.py", content="A = 1") if k == 1 else _reply("run", command=f"echo test{k}")
+
+    _script(monkeypatch, loop)
+    a = harness.Agent("w0", tmp_path, "http://x", "m", ["a.py"], "loop", max_steps=20).run()
+    assert a.steps == 6 and a.trace[-1] == "the same call five times: ended"
+
+    calls = [("list_files", {"path": "."}), ("read_file", {"path": "a.py"})] + [("run", {"command": f"echo {c}"}) for c in "abcdefghijkl"]
+
+    def stall(body, k):
+        return _reply("write_file", path="a.py", content="A = 2") if k == 1 else _reply(calls[k - 2][0], **calls[k - 2][1])
+
+    _script(monkeypatch, stall)
+    a = harness.Agent("w0", tmp_path, "http://x", "m", ["a.py"], "stall", max_steps=20).run()
+    assert a.steps == 9 and a.trace[-1] == "eight steps without a change: ended"
+
+    def reads(body, k):  # nothing written yet: looking around a project is not a stall
+        return _reply(calls[k - 1][0], **calls[k - 1][1])
+
+    _script(monkeypatch, reads)
+    a = harness.Agent("w0", tmp_path, "http://x", "m", ["b.py"], "reads", max_steps=12).run()
+    assert a.steps == 12 and not any("ended" in t for t in a.trace)
+
+
+def test_a_whole_task_agent_that_ended_is_started_again_for_a_repair_round(tmp_path, monkeypatch):
+    """The parts fail the check and the run's whole-task agents have ended: the repair round starts new ones in the
+    project as the parts left it, shown the failing check as the round's fixers are, with every file their own."""
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+
+    def agent(body, k):
+        prompt = _own(body)
+        if prompt.startswith("Your part: the whole project"):  # the repair round's whole-task agent: both sides
+            return [_reply("write_file", path="a.py", content="A = 1"), _reply("write_file", path="b.py", content="B = 2"),
+                    _reply("finish", summary="both")][min(k, 3) - 1]
+        if prompt.startswith("Your part: the whole task"):  # the run's own: gives up (finish is refused twice)
+            return _reply("finish", summary="cannot")
+        mine = "a.py" if "Your files: a.py" in prompt else "b.py"  # the parts' agents and fixers: never right
+        return [_reply("write_file", path=mine, content="X = 0"), _reply("finish", summary="ok")][min(k, 2) - 1]
+
+    _script(monkeypatch, agent)
+    run = harness.Run("Write a.py (A = 1) and b.py (B = 2).", root, "http://x", "m",
+                      "python3 -c 'import a, b; assert a.A == 1 and b.B == 2, \"a.py b.py: wrong values\"'", log=lambda m: None)
+    report = run.go()
+    assert report["passed"] and report["won_by"].startswith("j1.")
+    assert (root / "a.py").read_text() == "A = 1\n" and (root / "b.py").read_text() == "B = 2\n"
+    joint = next(a for a in run.agents if a.name == report["won_by"])
+    assert joint.messages[5]["content"].startswith("All parts are written, and the project's check fails")
+    assert "X = 0" in joint.messages[5]["content"]  # (the files as the parts left them)
+    assert sum(a.name.startswith("j") for a in run.agents) == 2 and all(a.state == "done" for a in run.solo)
+
+
+def test_a_change_an_agent_tried_on_anothers_file_is_tried_as_a_version_of_it(tmp_path, monkeypatch):
+    """An agent may not write another part's file; what it tried to write there is a version of that part the check
+    picks among (a test writer that found the bug in cli.py could only be refused, three times)."""
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+
+    def agent(body, k):
+        if "Your files: a.py" in _own(body):  # writes its own file, and the other part's as it should be
+            return [_reply("write_file", path="a.py", content="A = 1"), _reply("write_file", path="b.py", content="B = 2"),
+                    _reply("finish", summary="a")][min(k, 3) - 1]
+        return [_reply("write_file", path="b.py", content="B = 0"), _reply("finish", summary="b")][min(k, 2) - 1]
+
+    _script(monkeypatch, agent)
+    run = harness.Run("Write a.py (A = 1) and b.py (B = 2).", root, "http://x", "m",
+                      "python3 -c 'import a, b; assert a.A == 1 and b.B == 2, \"b.py: B is wrong\"'", log=lambda m: None, rounds=0)
+    run.k, run.solos = 1, 0
+    report = run.go()
+    assert report["passed"] and (root / "b.py").read_text() == "B = 2\n" and not report["repairs"]
+    a = next(x for x in run.agents if x.owns == ["a.py"])
+    assert a.proposed == [("b.py", None, "B = 2")] and a.wrote == ["a.py"]
+    assert any("passed on as a suggestion" in m.get("content", "") for m in a.messages if m["role"] == "tool")
+    # edits are made on the file as the project has it, one after another; one that does not apply is left out
+    from types import SimpleNamespace
+
+    (root / "a.py").write_text("A = 0\nB = 1\n")
+    run = harness.Run("t", root, "http://x", "m", "true", log=lambda m: None)
+    parts = [{"title": "a", "files": ["a.py"], "instructions": "", "needs": []},
+             {"title": "t", "files": ["test_a.py"], "instructions": "", "needs": [0]}]
+    tester = SimpleNamespace(owns=["test_a.py"], proposed=[("a.py", "A = 0", "A = 1"), ("a.py", "B = 1", "B = 2"),
+                                                             ("a.py", "not there", "x"), ("other.py", None, "x")])
+    assert run._proposals(parts, [tester]) == {0: [{"a.py": "A = 1\nB = 2\n"}]} and run._proposers == {0: ["test_a.py"]}
+    assert "tried to change your files" in harness.fixer_prompt("t", parts, 0, "d", "check", "out", root, tried=["test_a.py"])
+
+
+def test_a_whole_task_agent_behind_the_project_gives_way_at_a_repair_round(tmp_path, monkeypatch):
+    """The run's whole-task agents are still at work when the parts fail the check, their copies no further than
+    the project: they are stopped, and the round's new ones start from the project. One that is ahead goes on."""
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+
+    def agent(body, k):
+        prompt = _own(body)
+        if prompt.startswith("Your part: the whole project"):
+            return [_reply("write_file", path="a.py", content="A = 1"), _reply("write_file", path="b.py", content="B = 2"),
+                    _reply("finish", summary="both")][min(k, 3) - 1]
+        if prompt.startswith("Your part: the whole task"):  # reads on and on, writing nothing
+            time.sleep(0.05)
+            return _reply("read_file", path=f"notes{k}.txt")
+        mine = "a.py" if "Your files: a.py" in prompt else "b.py"
+        return [_reply("write_file", path=mine, content="X = 0"), _reply("finish", summary="ok")][min(k, 2) - 1]
+
+    _script(monkeypatch, agent)
+    run = harness.Run("Write a.py (A = 1) and b.py (B = 2).", root, "http://x", "m",
+                      "python3 -c 'import a, b; assert a.A == 1 and b.B == 2, \"a.py b.py: wrong values\"'", log=lambda m: None,
+                      max_steps=100)
+    report = run.go()
+    assert report["passed"] and report["won_by"].startswith("j1.")
+    first = [a for a in run.agents if a.name.startswith("s")]
+    assert len(first) == 2 and all(a.steps < 200 and any("stopped for repair round 1" in t for t in a.trace) for a in first)
+    # ahead: fewer tests fail in its copy than in the project
+    from types import SimpleNamespace
+
+    run = harness.Run("t", root, "http://x", "m", "true", log=lambda m: None)
+    ahead, behind, unknown = (SimpleNamespace(state="working", stop=threading.Event(), failing=f, trace=[]) for f in (1, 3, None))
+    run.solo, run._failing, run.solos = [ahead, behind, unknown], 3, 0
+    assert run._renew_solo([], 1, "") == []
+    assert not ahead.stop.is_set() and behind.stop.is_set() and unknown.stop.is_set()
+
+
+def test_whole_task_agents_start_while_the_model_plans(tmp_path, monkeypatch):
+    """A task that names no files is planned by the model, a call of 10 to 20 s: the whole-task agents start before
+    it returns, on the project and the task alone, with no list of files; the parts' agents come after the plan,
+    and their conversations start with the same exchange."""
+    from locals import plan as planning
+
+    (tmp_path / "p").mkdir()
+    root = tmp_path / "p"
+    (root / "test_m.py").write_text("import m\n\n\ndef test_m():\n    assert m.M == 1\n")
+    started, lock = {}, threading.Lock()
+    release = threading.Event()
+
+    def make_plan(base_url, model, task, digest, project=None, log=None):
+        release.wait(5)  # (the planning call: it returns once a whole-task agent has asked)
+        with lock:
+            started["plan returned"] = time.time()
+        return [{"title": "m", "files": ["m.py"], "instructions": "write it", "needs": []},
+                {"title": "n", "files": ["n.py"], "instructions": "write it", "needs": []}]
+
+    def agent(body, k):
+        prompt = _own(body)
+        with lock:
+            started.setdefault("whole" if prompt.startswith("Your part: the whole task") else "part",
+                               (time.time(), list(body["messages"])))  # (a copy: the agent's list grows)
+        if prompt.startswith("Your part: the whole task"):
+            release.set()
+            time.sleep(0.3)
+            return [_reply("list_files", path="."), _reply("list_files", path="x")][k % 2]
+        mine = "m.py" if "Your files: m.py" in prompt else "n.py"
+        return [_reply("write_file", path=mine, content="M = 1"), _reply("finish", summary="ok")][min(k, 2) - 1]
+
+    _script(monkeypatch, agent)
+    monkeypatch.setattr(harness, "make_plan", make_plan)
+    assert planning.named_parts("Make the module the test needs.", root) is None  # (so the model is asked)
+    assert planning.named_parts("Write m.py.", root) is not None
+    import sys
+
+    run = harness.Run("Make the module the test needs.", root, "http://x", "m", f"{sys.executable} -m pytest -q -p no:cacheprovider",
+                      log=lambda m: None)
+    run.k = 1
+    report = run.go()
+    assert report["passed"] and (root / "m.py").read_text() == "M = 1\n"
+    assert started["whole"][0] < started["plan returned"] < started["part"][0]
+    whole, part = started["whole"][1], started["part"][1]
+    assert [m["role"] for m in whole] == ["system", "user", "assistant", "user"] and "decide which files" in whole[3]["content"]
+    assert "The team's parts" not in json.dumps(whole) and whole[:3] == part[:3] and part[3]["content"].startswith("The team's parts:")
+    first = next(a for a in run.agents if a.name == "s0")
+    assert first.owns == [] and isinstance(first.owns, harness._AnyFile) and "test_m.py" in first.readonly
+    assert "warm_s" not in report  # (the whole-task agents read the shared start: no request to warm it)
+
+
+def test_a_name_no_file_can_have_is_no_file(tmp_path):
+    """A model once wrote 3,000 characters as a file's name: looking for it raised "File name too long" and ended the
+    run. To an agent's tools it is no such file, and the plan leaves it out."""
+    from locals import plan
+
+    a = harness.Agent("w0", tmp_path, "http://x", "m", harness._AnyFile(), "x")
+    long = "lops maur " * 300 + ".py"
+    for tool, args in (("read_file", {"path": long}), ("list_files", {"path": long}), ("write_file", {"path": long, "content": "x"}),
+                       ("edit_file", {"path": long, "old": "a", "new": "b"}), ("read_file", {"path": "a\nb.py"}),
+                       ("write_file", {"path": "d/" + "é" * 200 + ".py", "content": "x"})):
+        assert isinstance(a._tool(tool, args), str)
+    assert not list(tmp_path.iterdir())
+    assert a._tool("write_file", {"path": "d/" + "é" * 120 + ".py", "content": "x"}).startswith("wrote")
+    parts = plan.normalize({"parts": [{"title": "a", "files": [long, "a.py"], "instructions": "", "needs": []},
+                                       {"title": "b", "files": [long], "instructions": "", "needs": []}]})
+    assert [p["files"] for p in parts] == [["a.py"]]
+    assert plan.writable(parts, "write " + long, tmp_path) and plan.cover(parts, "write " + long, tmp_path)
