@@ -2,6 +2,14 @@
 
 ## 0.2.3 (unreleased)
 
+- `--model qwen3.8` is the Qwen 3.8 the Mac holds: Qwen3.8-Flash-Next's build on a Mac with 128 GB of memory or more
+  (at the release's 8 bits from 256 GB, at 4 below), made from Alibaba's release by the first command that names it,
+  and Qwen3.8-27B at 4 bits (`mlx-community/Qwen3.8-27B-4bit`, 15 GB of weights, for 32 GB of memory and up) on a
+  smaller one. `qwen3.8-flash` and `qwen3.8-27b` name one of the two on any Mac; Flash-Next is refused with the reason
+  where the memory is under 128 GB. `tests/test_qwen38_real.py` (`LOCALS_QWEN38_REAL=1`; nothing downloaded) asks the
+  model a Mac gets, then Qwen4-35B-A3B's build if it is there (Flash-Next's code at a size a 24 GB Mac holds), ten
+  questions with one right answer each through the server, and stops the server if the Mac runs short of memory.
+  Flash-Next itself has not run yet.
 - Alibaba's Qwen3.8-Flash-Next (the open weights behind Qwen3.8-Flash: Qwen4-35B-A3B's architecture at 125B
   parameters, 6B a token, released as 8-bit floats) has a converter, `python -m locals.convert_qwen38`: the 185.5 GB
   release a file at a time into a build with its large layers at the release's 8 bits (136 GB of weights; the default

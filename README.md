@@ -599,6 +599,51 @@ Close what you can, serve four requests at once at most (`--slots 4`), and
 raise the GPU's memory limit as for Inkling 2 Mini. [How Locals runs it](docs/runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy),
 [all its numbers](docs/benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+### Qwen 3.8, by the Mac's memory
+
+`--model qwen3.8` is the Qwen 3.8 the Mac holds:
+
+| The Mac's memory | `qwen3.8` is | Weights |
+|---|---|---|
+| 256 GB or more | Qwen3.8-Flash-Next, every large layer at the release's 8 bits | 136 GB |
+| 128 GB to 255 GB | Qwen3.8-Flash-Next at 4 bits | 73 GB |
+| under 128 GB | [Qwen3.8-27B](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) at 4 bits | 15 GB |
+
+```bash
+locals code ~/my-project --model qwen3.8
+```
+
+On a Mac that holds Flash-Next, the first command that names it makes its
+build from Alibaba's release (the 185.5 GB download and conversion described
+below; it can be stopped and run again), and later commands use the build.
+A build of other bits made by hand is used if it is the one there.
+`qwen3.8-27b` and `qwen3.8-flash` name one of the two on any Mac.
+
+The 27B is the family's dense model (64 layers, Qwen3.5's architecture), not
+a smaller Flash-Next: no quantization brings Flash-Next's 125B parameters and
+51 GB table to a small Mac. It is made for 32 GB and up. On a 24 GB M4 Pro
+with the GPU limit raised it loads in 13 s and answers correctly at 13 to 15
+tokens/s at best, but with other apps open it has under 5 GB left: four
+requests at once or a 5,250-token prompt took that Mac to 3 to 5% of its
+memory free.
+
+To test the model a Mac gets on its real weights (ten questions with one
+right answer each, through the server; nothing is downloaded, and the server
+is stopped if the Mac runs short of memory):
+
+```bash
+LOCALS_QWEN38_REAL=1 python -m pytest tests/test_qwen38_real.py -v -rs
+```
+
+The same file then asks Qwen4-35B-A3B's build if it is on the Mac, which is
+Flash-Next's code at a size a 24 GB Mac holds. On the 24 GB M4 Pro, with
+other apps open: Qwen4-35B-A3B's build passed the eight questions that Mac
+has room for (four at once and the long prompt are skipped where under 6 GB
+is left beside the model), at 23 to 66 tokens/s; the 27B answered every
+question but the long prompt, during which the Mac ran short of memory and
+the server was stopped. On a Mac that holds Flash-Next the file tests
+Flash-Next: that run has not been made.
+
 ### Qwen3.8-Flash-Next
 
 Alibaba's [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
@@ -643,7 +688,7 @@ anything, run the check a second time with `--expert-bits 4 --bits 4` and
 compare the two steps.
 
 Check the build (the same report, on the real weights, with a fact and a
-little code the model writes), then use it by its folder:
+little code the model writes), then use it by its folder, or as `qwen3.8`:
 
 ```bash
 uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.qwen38_check ~/models/Qwen3.8-Flash-Next-MLX-8bit
