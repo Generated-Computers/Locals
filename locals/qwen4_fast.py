@@ -47,9 +47,9 @@ template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
 template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
 template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
-    const uint2 u = *((const device packed_uint2*)p);
-    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 template <typename T> inline float4 load_f4_(const constant T* p) {
     return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
@@ -64,6 +64,31 @@ template <typename T> inline float4 round_f4_(float4 v) {
     return float4(float(T(v.x)), float(T(v.y)), float(T(v.z)), float(T(v.w)));
 }
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+#define TOP1_PUSH(v_expr, idx_expr) do { \
+    const float v_ = (v_expr); \
+    const int ix_ = (idx_expr); \
+    if (v_ > my_m || (v_ == my_m && ix_ < my_i)) { \
+        my_s = (my_m > -INFINITY ? my_s * metal::precise::exp(my_m - v_) : 0.0f) + (v_ > -INFINITY ? 1.0f : 0.0f); \
+        my_m = v_; my_i = ix_; \
+    } else if (v_ > -INFINITY) { \
+        my_s += metal::precise::exp(v_ - my_m); \
+    } \
+} while (0)
+#define TOP1_TG_REDUCE(gm_out, gi_out, gs_out) \
+    const float w_m = simd_max(my_m); \
+    const int w_i = simd_min(my_m == w_m ? my_i : 2147483647); \
+    const float w_s = simd_sum(w_m > -INFINITY && my_m > -INFINITY ? my_s * metal::precise::exp(my_m - w_m) : 0.0f); \
+    if (lane == 0) { smx[sg] = w_m; sid[sg] = w_i; ssm[sg] = w_s; } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    float gm_out = -INFINITY, gs_out = 0.0f; int gi_out = 2147483647; \
+    if (sg == 0) { \
+        const float vm = lane < 8 ? smx[lane] : -INFINITY; \
+        const int vi = lane < 8 ? sid[lane] : 2147483647; \
+        const float vs = lane < 8 ? ssm[lane] : 0.0f; \
+        gm_out = simd_max(vm); \
+        gi_out = simd_min(vm == gm_out ? vi : 2147483647); \
+        gs_out = simd_sum(gm_out > -INFINITY && vm > -INFINITY ? vs * metal::precise::exp(vm - gm_out) : 0.0f); \
+    }
 """
 
 # Each stream of a row normed on its own: a threadgroup a row, a thread the dimensions TG apart of every stream. With
@@ -742,7 +767,8 @@ class FusedAttention:
             queries, keys, values = (a.reshape(1, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
         keys, values = cache.update_and_fetch(keys, values)
         gvals = self._store(raw.reshape(B, L, -1), state, first)
-        mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
+        if not getattr(state, '_scratch', False):
+            mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
         if picked:
             r = self.ratio
             meta = [[(f + 1) // r, p, p + f, b] for b, (f, p) in enumerate(zip(first, pads))]
@@ -1130,8 +1156,14 @@ def drafts_ok(lm, cache) -> bool:
     n-gram layer's two tokens and the drafting head's streams."""
     from .fuse import USE_GDN_KERNEL
 
-    lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
-    if not USE_GDN_KERNEL or not all(getattr(m, "_gdn_ok", False) for m in lin):
+    if not USE_GDN_KERNEL:
+        return False
+    gdn_ok = getattr(lm, "_qwen4_gdn_ok", None)
+    if gdn_ok is None:
+        lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
+        gdn_ok = all(getattr(m, "_gdn_ok", False) for m in lin)
+        object.__setattr__(lm, "_qwen4_gdn_ok", gdn_ok)
+    if not gdn_ok:
         return False
     for c in cache:
         if isinstance(c, ArraysCache):
@@ -1145,7 +1177,7 @@ def drafts_ok(lm, cache) -> bool:
 
 # What the engine weighs a draft by, in steps of one token (an M4 Pro, 4-bit and 3-bit build): a token more in a
 # pass, and a round of the head's drafting.
-DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P = 0.3, 0.4, 0.6
+DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P, DRAFT_MIN_CUM = 0.18, 0.35, 0.6, 0.36
 
 
 def bind_draft(model, folder=None, head=None) -> bool:
@@ -1163,7 +1195,7 @@ def bind_draft(model, folder=None, head=None) -> bool:
     fuse_layer(head.layers[0]), fuse_hyper(head.hyper_connection_mixer)
     mx.eval(head.parameters())
     head.bind(model)
-    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P)):
+    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P), ("draft_min_cum", DRAFT_MIN_CUM)):
         object.__setattr__(model, name, float(os.environ.get("LOCALS_QWEN4_" + name.upper(), default)))
     head.min_p = model.draft_min_p
     head.depth = int(os.environ.get("LOCALS_QWEN4_DRAFT_DEPTH", head.depth))
@@ -1272,3 +1304,78 @@ def fuse(model) -> int:
     if getattr(model, "_folder", None) is not None:  # (a build that was loaded, not a model made in a test)
         calibrate(model)
     return n
+
+
+_LOGITS_TOP1_PART = """
+    const uint bid = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    const device T* row_p = logits + size_t(row) * V;
+    const int base = int(bid) * CHUNK, end = min(base + CHUNK, V);
+    const int end4 = base + ((end - base) & ~3);
+    for (int i = base + int(tid) * 4; i < end4; i += 1024) {
+        const float4 v4 = load_f4_<T>(row_p + i);
+        TOP1_PUSH(v4.x, i + 0); TOP1_PUSH(v4.y, i + 1);
+        TOP1_PUSH(v4.z, i + 2); TOP1_PUSH(v4.w, i + 3);
+    }
+    for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(row_p[i]), i);
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) {
+        const size_t out_i = size_t(row) * NB + bid;
+        b_max[out_i] = gm; b_idx[out_i] = gi; b_sum[out_i] = gs;
+    }
+"""
+
+_LOGITS_TOP1_RED = """
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    const size_t ro = size_t(row) * NB;
+    for (int b = int(tid); b < NB; b += 256) {
+        const float v = b_max[ro + b], s = b_sum[ro + b];
+        const int ix = b_idx[ro + b];
+        if (s <= 0.0f || v == -INFINITY) continue;
+        if (v > my_m || (v == my_m && ix < my_i)) {
+            my_s = (my_m > -INFINITY ? my_s * metal::precise::exp(my_m - v) : 0.0f) + s;
+            my_m = v; my_i = ix;
+        } else {
+            my_s += s * metal::precise::exp(v - my_m);
+        }
+    }
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) { tok_out[row] = gi; prob_out[row] = gs > 0.0f ? (1.0f / gs) : 0.0f; }
+"""
+
+
+def logits_top1_prob(logits_2d: mx.array):
+    """Single-pass online (argmax (M, 1), softmax max prob (M,)) over ``logits_2d`` (M, V) in native dtype."""
+    V = logits_2d.shape[-1]
+    M = logits_2d.size // V
+    if not mx.metal.is_available() or V < 512:
+        f = logits_2d.reshape(M, V).astype(mx.float32)
+        tok = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
+        p = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
+        return tok, p
+    chunk = 2048
+    nb = (V + chunk - 1) // chunk
+    b_max, b_sum, b_idx = _kernel(
+        "logits_top1_part", ["logits"], ["b_max", "b_sum", "b_idx"], _LOGITS_TOP1_PART)(
+        inputs=[logits_2d.reshape(M, V)],
+        template=[("T", logits_2d.dtype), ("V", V), ("CHUNK", chunk), ("NB", nb)],
+        grid=(nb * 256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, nb), (M, nb), (M, nb)], output_dtypes=[mx.float32, mx.float32, mx.int32])
+    tok_out, prob_out = _kernel(
+        "logits_top1_red", ["b_max", "b_sum", "b_idx"], ["tok_out", "prob_out"], _LOGITS_TOP1_RED)(
+        inputs=[b_max, b_sum, b_idx],
+        template=[("NB", nb)], grid=(256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, 1), (M,)], output_dtypes=[mx.int32, mx.float32])
+    return tok_out, prob_out

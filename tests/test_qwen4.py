@@ -553,3 +553,33 @@ def test_fuse_moe_mixed_unquantized_router_matches_plain():
     fused_out = fused.layers[0].mlp.into(f_x, x[None], f_w, fused.layers[0].mlp_hyper_connection.n)
     assert fused_out is not None
     assert float(mx.abs(ref_out - fused_out).max()) < 1e-2
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_logits_top1_prob_batched_and_unrolled_zero_cow_mtp_draft():
+    from locals import qwen4_fast
+
+    for M in (1, 4):
+        for dt in (mx.bfloat16, mx.float32):
+            logits = mx.random.normal((M, 4103), key=mx.random.key(340 + M)).astype(dt)
+            tok, p = qwen4_fast.logits_top1_prob(logits)
+            f = logits.astype(mx.float32)
+            want_tok = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
+            want_p = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
+            mx.eval(tok, p, want_tok, want_p)
+            assert tok.tolist() == want_tok.tolist()
+            assert float(mx.max(mx.abs(p - want_p)).item()) < 1e-4
+
+    m = _built(mx.bfloat16, fused=False, seed=34)
+    d = q.Draft(m.args)
+    d.set_dtype(mx.bfloat16)
+    mx.eval(d.parameters())
+    qwen4_fast.fuse(m)
+    qwen4_fast.bind_draft(m, head=d)
+    cache = m.make_cache()
+    mx.eval(m(mx.array([[4, 9, 15, 22, 31]], dtype=mx.int32), cache))
+    tail = cache[-d.cache_entries:]
+    t_loop, p_loop = d.draft(12, tail, count=2, min_p1=0.0, min_cum=0.0, unroll=False)
+    t_unrl, p_unrl = d.draft(12, tail, count=2, min_p1=0.0, min_cum=0.0, unroll=True)
+    mx.eval(t_loop, p_loop, t_unrl, p_unrl)
+    assert t_loop.tolist() == t_unrl.tolist()
+    assert float(mx.max(mx.abs(p_loop - p_unrl)).item()) < 1e-4

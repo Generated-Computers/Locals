@@ -869,7 +869,17 @@ class Draft(nn.Module):
         # (nothing else reads these before the next pass or a draft: unevaluated, a text's passes would be one graph)
         mx.async_eval([a for a in (own.keys, own.values, extra.keys, extra.values, last) if a is not None])
 
-    def draft(self, anchor: int, cache: List[Any], count: Optional[int] = None):
+    def draft(
+        self,
+        anchor: int,
+        cache: List[Any],
+        count: Optional[int] = None,
+        *,
+        min_p1: Optional[float] = None,
+        min_cum: Optional[float] = None,
+        return_lists: bool = False,
+        unroll: bool = False,
+    ):
         """Up to ``count`` tokens after ``anchor`` (the token the model reads next), greedy, and the head's
         probability of each; None where the caches hold no pass to draft from. One text. A draft further ahead is
         the head's layer again on its own streams and the token it just drafted; the keys those steps write are
@@ -882,28 +892,60 @@ class Draft(nn.Module):
             return None
         target = self._target
         body, count = target.model, self.depth if count is None else count
+        if count <= 0:
+            return ([], []) if return_lists else (mx.zeros((0,), dtype=mx.int32), mx.zeros((0,), dtype=mx.float32))
+        from ..qwen4_fast import logits_top1_prob
+
+        thr0 = self.min_p if min_p1 is None else min_p1
+        thr_cum = thr0 if min_cum is None else min_cum
         marks = [(c.offset, getattr(c, "_idx", None)) for c in (own, extra)]
         tok, toks, probs, sure = mx.array([[anchor]], dtype=mx.int32), [], [], 1.0
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
+        own_phys = int(own._idx) if hasattr(own, "_idx") else int(own.offset)
+        budget = self.layers[0].self_attn.budget
+        extra._scratch = True
         try:
-            for i in range(count):
-                h = self(h, embed, [own, extra])
-                logits = target.lm_head(self.mixed(h))[:, -1].astype(mx.float32)
-                tok = mx.argmax(logits, axis=-1, keepdims=True).astype(mx.int32)
-                p = mx.exp(mx.max(logits, axis=-1) - mx.logsumexp(logits, axis=-1))
-                mx.eval(tok, p)
-                sure *= p.item()
-                toks.append(tok.item())
-                probs.append(sure)
-                if sure <= self.min_p:
-                    break
-                embed = body.embed_tokens(tok)
+            if (unroll or (thr0 <= 0.0 and thr_cum <= 0.0)) and count == 2 and own_phys + 2 <= budget:
+                h0 = self(h, embed, [own, extra])
+                tok0, p0 = logits_top1_prob(target.lm_head(self.mixed(h0)[:, -1:])[:, -1])
+                mx.async_eval(tok0, p0)
+                emb1 = body.embed_tokens(tok0)
+                h1 = self(h0, emb1, [own, extra])
+                tok1, p1 = logits_top1_prob(target.lm_head(self.mixed(h1)[:, -1:])[:, -1])
+                mx.eval(tok0, p0, tok1, p1)
+                t0v, p0v = tok0.item(), p0.item()
+                if thr0 > 0.0 and p0v <= thr0:
+                    toks, probs = [t0v], [p0v]
+                else:
+                    toks, probs = [t0v, tok1.item()], [p0v, p0v * p1.item()]
+            else:
+                for step_i in range(count):
+                    h = self(h, embed, [own, extra])
+                    raw_logits = target.lm_head(self.mixed(h)[:, -1:])[:, -1]
+                    tok, p = logits_top1_prob(raw_logits)
+                    has_more = step_i + 1 < count
+                    next_embed = body.embed_tokens(tok) if has_more else None
+                    ev = [tok, p]
+                    if next_embed is not None:
+                        ev.append(next_embed)
+                    if extra.keys is not None:
+                        ev.extend((extra.keys, extra.values))
+                    mx.eval(*ev)
+                    sure *= p.item()
+                    toks.append(tok.item())
+                    probs.append(sure)
+                    if sure <= (thr0 if step_i == 0 else thr_cum):
+                        break
+                    embed = next_embed
         finally:
+            extra._scratch = False
             for c, (offset, idx) in zip((own, extra), marks):
                 c.offset = offset
                 if idx is not None:
                     c._idx = idx
+        if return_lists:
+            return toks, probs
         return mx.array(toks, dtype=mx.int32), mx.array(probs, dtype=mx.float32)
 
 
