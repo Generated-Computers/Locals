@@ -879,10 +879,10 @@ class FusedText(ink.TextModel):
 
         def run(first, layers, x, blocks, bank=None):
             msgs = (mix(bank[1], bank[0], self.message_input.query.reshape(-1, bank[1].shape[1]),
-                        shape=(len(layers), 1, 4, bank[1].shape[1]))[0]
-                    if bank is not None and bank[1].shape[0] == 1 else None)
+                        shape=(bank[1].shape[0], len(layers), 4, bank[1].shape[1]))[0]
+                    if bank is not None else None)
             for i, layer in enumerate(layers):
-                messages = None if bank is None else (msgs[i] if msgs is not None else mix(bank[1], bank[0], self.message_input.query[i])[0])
+                messages = None if msgs is None else msgs[:, i]
                 if taps is not None and visit[0] in taps.visits:
                     got[visit[0]] = x
                 visit[0] += 1
