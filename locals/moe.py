@@ -253,18 +253,18 @@ _UP_SRC = """
     uint q_end = p + 1;
     while (q_end < S && inds[order[q_end]] == e) q_end++;
     const uint g = lane;
-    const size_t row0 = size_t(e) * 2 * I + j0;  // the units' gate rows; their up rows are I further
+    const size_t row0 = size_t(EB) * 2 * I + j0;  // the units' gate rows; their up rows are I further
     typename chunk_type<(BITS * 8 > 32)>::type wg[R][8], wu[R][8];
     float sg[R], bg[R], su[R], bu[R];
     for (int r = 0; r < R; r++) {
         for (int c = 0; c < 8; c++) {
-            wg[r][c] = chunk8<BITS>(w + (row0 + r) * ROWW + g * WPG, c);
-            wu[r][c] = chunk8<BITS>(w + (row0 + r + I) * ROWW + g * WPG, c);
+            wg[r][c] = chunk8<BITS>(WB + (row0 + r) * ROWW + g * WPG, c);
+            wu[r][c] = chunk8<BITS>(WB + (row0 + r + I) * ROWW + g * WPG, c);
         }
-        sg[r] = float(scales[(row0 + r) * NG + g]);
-        bg[r] = float(biases[(row0 + r) * NG + g]);
-        su[r] = float(scales[(row0 + r + I) * NG + g]);
-        bu[r] = float(biases[(row0 + r + I) * NG + g]);
+        sg[r] = float(SB[(row0 + r) * NG + g]);
+        bg[r] = float(BB[(row0 + r) * NG + g]);
+        su[r] = float(SB[(row0 + r + I) * NG + g]);
+        bu[r] = float(BB[(row0 + r + I) * NG + g]);
     }
     for (uint q = p; q < q_end; q++) {
         const uint slot = order[q], t = slot / K;
@@ -311,11 +311,11 @@ _DOWN_SRC = """
     typename chunk_type<(BITS * 8 > 32)>::type wd[R][8];
     float sc[R], bi[R];
     for (int r = 0; r < R; r++) {
-        const size_t wrow = size_t(e) * D + row0 + r * RPS;
-        const device uint32_t* wp = w + wrow * ROWW + g * WPG;
+        const size_t wrow = size_t(EB) * D + row0 + r * RPS;
+        const device uint32_t* wp = WB + wrow * ROWW + g * WPG;
         for (int c = 0; c < 8; c++) wd[r][c] = chunk8<BITS>(wp, c);
-        sc[r] = float(scales[wrow * NG + g]);
-        bi[r] = float(biases[wrow * NG + g]);
+        sc[r] = float(SB[wrow * NG + g]);
+        bi[r] = float(BB[wrow * NG + g]);
     }
     for (uint q = p; q < q_end; q++) {
         const uint slot = order[q];
@@ -332,6 +332,107 @@ _DOWN_SRC = """
             float pv = sc[r] * qv[r] + bi[r] * xs;
             for (uint off = NG / 2; off > 0; off /= 2) pv += simd_shuffle_xor(pv, off);
             if (g == 0) ys[size_t(slot) * D + row0 + r * RPS] = T(pv);
+        }
+    }
+"""
+
+# The two kernels above for sizes they do not split evenly (Qwen4 only: Qwen3.8-Flash-Next's experts read 2,560
+# inputs, 40 groups of 64 where a simdgroup has 32 lanes, and their down projection 640, 10 groups, not a power of
+# two). A lane takes CPL chunks of 8 inputs in a row, whichever groups they are in (each chunk's sum by its group's
+# scale and bias), so the lanes are all at work: experts_up 32 lanes of D / 256 chunks, experts_down LPR lanes a row
+# (a power of two) of I / 8 / LPR chunks.
+_UP_WIDE_SRC = """
+    constexpr int NG = D / 64, WPG = 2 * BITS, CPL = D / 256;
+    constexpr uint ROWW = NG * WPG, NB = I / R;
+    const uint sgid = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint S = nslots[0];
+    const uint j0 = (sgid % NB) * R, p = sgid / NB;
+    if (p >= S) return;
+    const uint e = inds[order[p]];
+    if (p > 0 && inds[order[p - 1]] == e) return;  // not its run's first slot: that one's simdgroup serves it
+    uint q_end = p + 1;
+    while (q_end < S && inds[order[q_end]] == e) q_end++;
+    const uint c0 = lane * CPL;
+    const size_t row0 = size_t(EB) * 2 * I + j0;  // the units' gate rows; their up rows are I further
+    typename chunk_type<(BITS * 8 > 32)>::type wg[R][CPL], wu[R][CPL];
+    float sg[R][CPL], bg[R][CPL], su[R][CPL], bu[R][CPL];
+    for (int r = 0; r < R; r++) {
+        for (int c = 0; c < CPL; c++) {
+            const uint g = (c0 + c) / 8, cg = (c0 + c) % 8;
+            wg[r][c] = chunk8<BITS>(WB + (row0 + r) * ROWW + g * WPG, cg);
+            wu[r][c] = chunk8<BITS>(WB + (row0 + r + I) * ROWW + g * WPG, cg);
+            sg[r][c] = float(SB[(row0 + r) * NG + g]);
+            bg[r][c] = float(BB[(row0 + r) * NG + g]);
+            su[r][c] = float(SB[(row0 + r + I) * NG + g]);
+            bu[r][c] = float(BB[(row0 + r + I) * NG + g]);
+        }
+    }
+    for (uint q = p; q < q_end; q++) {
+        const uint slot = order[q], t = slot / K;
+        const device T* xr = x + size_t(t) * D + c0 * 8;
+        float qg[R], qu[R];
+        for (int r = 0; r < R; r++) { qg[r] = 0.0f; qu[r] = 0.0f; }
+        for (int c = 0; c < CPL; c++) {
+            float xv[8], xs = 0.0f;
+            for (int i = 0; i < 8; i++) { xv[i] = float(xr[c * 8 + i]); xs += xv[i]; }
+            prescale8<BITS>(xv);
+            for (int r = 0; r < R; r++) {
+                qg[r] += sg[r][c] * qdot8<BITS>(wg[r][c], xv) + bg[r][c] * xs;
+                qu[r] += su[r][c] * qdot8<BITS>(wu[r][c], xv) + bu[r][c] * xs;
+            }
+        }
+        for (int r = 0; r < R; r++) {
+            const T gt = T(simd_sum(qg[r])), ut = T(simd_sum(qu[r]));
+            if (lane == 0) {
+                const T sig = T(1.0f / (1.0f + metal::exp(-float(gt))));
+                const T act = T(float(gt) * float(sig));
+                h[size_t(slot) * I + j0 + r] = T(float(act) * float(ut));
+            }
+        }
+    }
+"""
+
+_DOWN_WIDE_SRC = """
+    constexpr int NG = I / 64, WPG = 2 * BITS, RPS = 32 / LPR, CPL = I / 8 / LPR;
+    constexpr uint ROWW = NG * WPG, ROWS = RPS * R;
+    const uint sgid = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint S = nslots[0];
+    const uint rb = sgid % (D / ROWS), p = sgid / (D / ROWS);
+    const uint part = lane % LPR, row0 = rb * ROWS + lane / LPR;  // this lane's rows: row0 + r * RPS
+    if (p >= S) return;
+    const uint e = inds[order[p]];
+    if (p > 0 && inds[order[p - 1]] == e) return;
+    uint q_end = p + 1;
+    while (q_end < S && inds[order[q_end]] == e) q_end++;
+    const uint c0 = part * CPL;
+    typename chunk_type<(BITS * 8 > 32)>::type wd[R][CPL];
+    float sc[R][CPL], bi[R][CPL];
+    for (int r = 0; r < R; r++) {
+        const size_t wrow = size_t(EB) * D + row0 + r * RPS;
+        for (int c = 0; c < CPL; c++) {
+            const uint g = (c0 + c) / 8;
+            wd[r][c] = chunk8<BITS>(WB + wrow * ROWW + g * WPG, (c0 + c) % 8);
+            sc[r][c] = float(SB[wrow * NG + g]);
+            bi[r][c] = float(BB[wrow * NG + g]);
+        }
+    }
+    for (uint q = p; q < q_end; q++) {
+        const uint slot = order[q];
+        const device T* hr = h + size_t(slot) * I + c0 * 8;
+        float qv[R];
+        for (int r = 0; r < R; r++) qv[r] = 0.0f;
+        for (int c = 0; c < CPL; c++) {
+            float xv[8], xs = 0.0f;
+            for (int i = 0; i < 8; i++) { xv[i] = float(hr[c * 8 + i]); xs += xv[i]; }
+            prescale8<BITS>(xv);
+            for (int r = 0; r < R; r++) qv[r] += sc[r][c] * qdot8<BITS>(wd[r][c], xv) + bi[r][c] * xs;
+        }
+        for (int r = 0; r < R; r++) {
+            float pv = qv[r];
+            for (uint off = LPR / 2; off > 0; off /= 2) pv += simd_shuffle_xor(pv, off);
+            if (part == 0) ys[size_t(slot) * D + row0 + r * RPS] = T(pv);
         }
     }
 """
@@ -388,7 +489,33 @@ _COMBINE_NORM_SRC = """
     }
 """
 
-_up_kernel = _down_kernel = _combine_kernel = None
+# Where the expert kernels read an expert's weights: the stacked experts', or (Qwen4 only: ``extra``) a block's shared
+# expert's own arrays for the slots whose index is the number of experts, so the shared expert is one more slot of
+# the same two launches where it was two products and an activation of its own (seven operations of a layer's 34).
+_ONE_STACK = "#define WB w\n#define SB scales\n#define BB biases\n#define EB e\n"
+_AND_SHARED = ("#define WB (e >= NE ? sw : w)\n#define SB (e >= NE ? ss : scales)\n#define BB (e >= NE ? sb : biases)\n"
+               "#define EB (e >= NE ? 0u : e)\n")
+_up_kernel = _down_kernel = _combine_kernel = _up_wide_kernel = _down_wide_kernel = None
+_shared_kernels: dict = {}
+
+
+def _with_shared(name: str, source: str, x: str, out: str):
+    """The kernel ``source`` with a shared expert's arrays as inputs (made once)."""
+    if name not in _shared_kernels:
+        _shared_kernels[name] = mx.fast.metal_kernel(
+            name="locals_experts_" + name + "_shared", input_names=[x, "inds", "order", "w", "scales", "biases", "nslots", "sw", "ss", "sb"],
+            output_names=[out], source=source, header=_QDOT_HEADER + _AND_SHARED)
+    return _shared_kernels[name]
+
+
+def shared_fits(x: mx.array, gate_up, down, shared_gate_up, shared_down) -> bool:
+    """(Qwen4 only) whether a block's shared expert can be a slot of its routed experts' kernels: the same sizes and
+    quantization as an expert's (its gate and up one projection, as theirs)."""
+    def same(a, b):
+        return (a.bits == b.bits and a.group_size == b.group_size == 64 and getattr(a, "mode", "affine") == "affine"
+                and a.get("biases") is not None and "bias" not in a and tuple(a["weight"].shape) == tuple(b["weight"].shape[1:])
+                and a["scales"].dtype == x.dtype)
+    return same(shared_gate_up, gate_up) and same(shared_down, down)
 _combine_norm_kernels: dict = {}
 USE_EXPERT_KERNELS = os.environ.get("LOCALS_EXPERT_KERNELS", "1") != "0"
 EXPERT_MAX_ROWS = 16  # more tokens (a prompt): gather_qmm, sorted, reads each expert once for all its tokens
@@ -397,17 +524,33 @@ EXPERT_MAX_ROWS = 16  # more tokens (a prompt): gather_qmm, sorted, reads each e
 EXPERT_ROWS_FROM = 4
 
 
-def experts_fit(x: mx.array, gate_up, down) -> bool:
+def _up_wide(D: int) -> bool:
+    """(Qwen4 only) whether experts_up takes an input of ``D`` in its wide kernel: more than 32 groups of 64."""
+    return D // 64 > 32 and D % 256 == 0 and D // 256 <= 16
+
+
+def _down_lanes(I: int, D: int) -> int:
+    """(Qwen4 only) the lanes a row of experts_down's wide kernel takes for an input of ``I`` that is not a power of
+    two of groups (or more than 32): the largest power of two that splits its chunks of 8 evenly; 0 where the
+    plain kernel takes it, or neither does."""
+    ng = I // 64
+    if I % 64 or (0 < ng <= 32 and ng & (ng - 1) == 0):
+        return 0
+    lanes = next((n for n in (32, 16, 8, 4) if (I // 8) % n == 0), 0)
+    return lanes if lanes and I // 8 // lanes <= 16 and D % (32 // lanes) == 0 else 0
+
+
+def experts_fit(x: mx.array, gate_up, down, wide: bool = False) -> bool:
     """Whether experts_up/experts_down take these: few rows of a 16-bit dtype, affine groups of 64, input sizes the
     kernels split evenly (the input in at most 32 groups, one a lane; the down projection's in at most 32, a power
-    of 2)."""
+    of 2). ``wide`` (Qwen4 only): also the sizes their wide kernels take."""
     D, I = x.shape[-1], down.input_dims
     ng = I // 64
     return (x.size // D <= EXPERT_MAX_ROWS and x.dtype in (mx.bfloat16, mx.float16)
             and all(m.group_size == 64 and m.mode == "affine" and m.get("biases") is not None and m.bits in (2, 3, 4, 5, 6, 8)
                     for m in (gate_up, down))
-            and D % 64 == 0 and D // 64 <= 32 and I % 64 == 0 and 0 < ng <= 32 and ng & (ng - 1) == 0
-            and D % (32 // ng) == 0 and I % 2 == 0
+            and D % 64 == 0 and (D // 64 <= 32 or (wide and _up_wide(D))) and I % 64 == 0
+            and ((0 < ng <= 32 and ng & (ng - 1) == 0 and D % (32 // ng) == 0) or (wide and _down_lanes(I, D) > 0)) and I % 2 == 0
             and gate_up["scales"].dtype == x.dtype and down["scales"].dtype == x.dtype)
 
 
@@ -439,31 +582,45 @@ def expert_order(inds: mx.array) -> mx.array:
     return mx.argsort(flat).astype(mx.uint32)
 
 
-def experts_up(x: mx.array, inds: mx.array, gate_up, order: Optional[mx.array] = None, r: Optional[int] = None) -> mx.array:
+def experts_up(x: mx.array, inds: mx.array, gate_up, order: Optional[mx.array] = None, r: Optional[int] = None,
+               extra=None) -> mx.array:
     """swiglu(gate, up) of each token for each of its experts: ``x`` (T, D), ``inds`` (T, K) -> (T * K, I). Rows that
     share an expert read it once (``order``: expert_order(inds)): at 8 and 16 rows of Flint's routing 10 to 12% faster
     than a simdgroup a slot, at one row 2%. ``r`` hidden units a simdgroup (default: 2 from EXPERT_ROWS_FROM tokens)
     give the same bits."""
-    global _up_kernel
+    global _up_kernel, _up_wide_kernel
     if _up_kernel is None:
         _up_kernel = mx.fast.metal_kernel(name="locals_experts_up_units",
                                           input_names=["x", "inds", "order", "w", "scales", "biases", "nslots"],
-                                          output_names=["h"], source=_UP_SRC, header=_QDOT_HEADER)
+                                          output_names=["h"], source=_UP_SRC, header=_QDOT_HEADER + _ONE_STACK)
     T_, D = x.shape
     K = inds.shape[-1]
     I = gate_up["weight"].shape[1] // 2
     S = T_ * K
-    r = r or (2 if T_ >= EXPERT_ROWS_FROM else 1)
+    # (the wide kernel's lanes each take D / 256 chunks already: 2 units a simdgroup measured 4% slower at 4 rows)
+    r = r or (2 if T_ >= EXPERT_ROWS_FROM and D // 64 <= 32 else 1)
     order = expert_order(inds) if order is None else order
     w, sc, bi = _experts_buffers(gate_up)
-    (h,) = _up_kernel(inputs=[x, inds.reshape(-1), order, w, sc, bi, mx.array([S], dtype=mx.uint32)],
-                      template=[("T", x.dtype), ("BITS", gate_up.bits), ("D", D), ("I", I), ("K", K), ("R", r)],
-                      grid=(S * (I // r) * 32, 1, 1), threadgroup=(64, 1, 1), output_shapes=[(S, I)], output_dtypes=[x.dtype])
+    kernel = _up_kernel
+    if D // 64 > 32:  # (Qwen4 only: experts_fit(wide=True) let these in)
+        if _up_wide_kernel is None:
+            _up_wide_kernel = mx.fast.metal_kernel(name="locals_experts_up_wide",
+                                                   input_names=["x", "inds", "order", "w", "scales", "biases", "nslots"],
+                                                   output_names=["h"], source=_UP_WIDE_SRC, header=_QDOT_HEADER + _ONE_STACK)
+        kernel = _up_wide_kernel
+    inputs, template = [x, inds.reshape(-1), order, w, sc, bi, mx.array([S], dtype=mx.uint32)], [
+        ("T", x.dtype), ("BITS", gate_up.bits), ("D", D), ("I", I), ("K", K), ("R", r)]
+    if extra is not None:  # (Qwen4 only: the slots whose index is the number of experts read ``extra``, the shared expert's)
+        wide = D // 64 > 32
+        kernel = _with_shared("up_wide" if wide else "up_units", _UP_WIDE_SRC if wide else _UP_SRC, "x", "h")
+        inputs, template = inputs + [extra["weight"], extra["scales"], extra["biases"]], template + [("NE", gate_up["weight"].shape[0])]
+    (h,) = kernel(inputs=inputs, template=template, grid=(S * (I // r) * 32, 1, 1), threadgroup=(64, 1, 1), output_shapes=[(S, I)],
+                  output_dtypes=[x.dtype])
     return h
 
 
 def experts_down(h: mx.array, inds: mx.array, weights: mx.array, down, shared=None, order: Optional[mx.array] = None,
-                 r: Optional[int] = None, residual=None, norm=None, raw: bool = False):
+                 r: Optional[int] = None, residual=None, norm=None, raw: bool = False, extra=None):
     """sum_k weights[t, k] * down_{inds[t, k]}(h[t, k]) (+ ``shared``) (+ ``residual``, added last as the decoder layer
     adds it): ``h`` (T * K, I) -> (T, D). Each slot's projection (rows sharing an expert read it once), then a combine
     that sums a token's slots in their order. ``r`` output rows a lane (default: 4 from EXPERT_ROWS_FROM tokens) give
@@ -473,21 +630,32 @@ def experts_down(h: mx.array, inds: mx.array, weights: mx.array, down, shared=No
     if _down_kernel is None:
         _down_kernel = mx.fast.metal_kernel(name="locals_experts_down_rows",
                                             input_names=["h", "inds", "order", "w", "scales", "biases", "nslots"],
-                                            output_names=["ys"], source=_DOWN_SRC, header=_QDOT_HEADER)
+                                            output_names=["ys"], source=_DOWN_SRC, header=_QDOT_HEADER + _ONE_STACK)
         _combine_kernel = mx.fast.metal_kernel(name="locals_experts_combine",
                                                input_names=["ys", "weights", "shared", "res", "ntok"],
                                                output_names=["y"], source=_COMBINE_SRC)
     NT, K = inds.shape
     D, I = down["weight"].shape[1], h.shape[-1]
     S = NT * K
-    rps = 32 // (I // 64)
+    lanes = _down_lanes(I, D)  # (Qwen4 only, nonzero: experts_fit(wide=True) let these in)
+    rps = 32 // (lanes or I // 64)
     r = r or (4 if NT >= EXPERT_ROWS_FROM and D % (4 * rps) == 0 else 1)
     order = expert_order(inds) if order is None else order
     w, sc, bi = _experts_buffers(down)
-    (ys,) = _down_kernel(inputs=[h, inds.reshape(-1), order, w, sc, bi, mx.array([S], dtype=mx.uint32)],
-                         template=[("T", h.dtype), ("BITS", down.bits), ("D", D), ("I", I), ("K", K), ("R", r)],
-                         grid=(S * (D // (rps * r)) * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, D)],
-                         output_dtypes=[h.dtype])
+    kernel, template = _down_kernel, [("T", h.dtype), ("BITS", down.bits), ("D", D), ("I", I), ("K", K), ("R", r)]
+    if lanes:
+        global _down_wide_kernel
+        if _down_wide_kernel is None:
+            _down_wide_kernel = mx.fast.metal_kernel(name="locals_experts_down_wide",
+                                                     input_names=["h", "inds", "order", "w", "scales", "biases", "nslots"],
+                                                     output_names=["ys"], source=_DOWN_WIDE_SRC, header=_QDOT_HEADER + _ONE_STACK)
+        kernel, template = _down_wide_kernel, template + [("LPR", lanes)]
+    inputs = [h, inds.reshape(-1), order, w, sc, bi, mx.array([S], dtype=mx.uint32)]
+    if extra is not None:  # (Qwen4 only: as experts_up's)
+        kernel = _with_shared("down_wide" if lanes else "down_rows", _DOWN_WIDE_SRC if lanes else _DOWN_SRC, "h", "ys")
+        inputs, template = inputs + [extra["weight"], extra["scales"], extra["biases"]], template + [("NE", down["weight"].shape[0])]
+    (ys,) = kernel(inputs=inputs, template=template, grid=(S * (D // (rps * r)) * 32, 1, 1), threadgroup=(128, 1, 1),
+                   output_shapes=[(S, D)], output_dtypes=[h.dtype])
     if raw:
         return ys
     has, res = shared is not None, residual is not None

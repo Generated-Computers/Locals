@@ -775,6 +775,75 @@ and 4 GB of other apps open.
 **Memory**: 17.5 GB of the Mac's 24 for the weights. With 4 GB of other apps open, 13% of memory was free after
 loading, 9% after 200 tokens of code and 7% after a request with tools; nothing more was written to swap.
 
+## 15. Alibaba's Qwen3.8-Flash-Next (a stand-in, on an M4 Pro)
+
+**Nothing here is the whole model or a Mac that holds it.** The model needs 73 GB of memory; these are a stand-in
+with its real shapes, random weights and 32 experts a layer where it has 512 (`locals/qwen38_standin.py`), on the M4
+Pro with 24 GB, made and measured with `python -m locals.qwen38_check`. A token's step does the model's work and
+reads its bytes (the 10 experts a layer a token picks); a prompt reads fewer experts than the model's would, so a
+stand-in of 4 layers with all 512 experts of the real size gave the prompt's speed below (2,880 tokens/s for its 4
+layers in passes of 1,024; 3,000 in passes of 2,048 or 4,096, so the pass's length is not what bounds it).
+
+| | Stand-in, M4 Pro |
+|---|---|
+| A token's step, one request, no drafts | 26.6 ms (37.5 tokens/s) |
+| A pass of 2 / 3 / 4 / 8 tokens (the drafting head reading along) | 38.0 / 50.4 / 61.1 / 107.5 ms |
+| A pass of 2 / 3 / 4 / 5 tokens without the head | 37.0 / 47.1 / 57.3 / 68.5 ms |
+| A draft of the head's | 3.8 ms |
+| A prompt of 1,024 tokens, 32 experts a layer (best case) | 315 tokens/s |
+| The same with all 512 experts a layer (4 layers measured, for 48) | about 240 tokens/s |
+| Of a step, the CPU making its operations / handing them over | 3.4 / 8.0 ms |
+
+With the experts at 8 bits the step is 30.8 ms and a pass of 2 / 3 / 4 / 8 tokens 43.9 / 57.8 / 67.9 / 116.4; with
+every large layer at 8 bits (the default build on a Mac of 256 GB or more), 36.5 ms and 49.4 / 61.4 / 70.9 / 118.0,
+so the widths are a third apart for one token and a tenth for eight. At 6,000 tokens of context a
+step is 27.8 ms (4-bit). Through the server, four requests at once wrote 128 tokens in 2.6 s, and a 4,170-token
+system prompt took 13.4 s to read and 0.7 s the next time, from the prompt cache. A 32,263-token prompt was read in
+129 s (250 tokens/s, where a short one reads at 315), its next question took 2.0 s with 32,250 tokens from the cache,
+and the Mac's free memory did not go under 32%.
+
+Leaving a part out of a step of 25.6 ms (no drafting head): the experts 10.5 ms, the gated delta layers 6.4, the
+hyper-connections' gates 3.5, the output layer 2.8, attention 2.0. Before the kernels for this model's sizes three
+parts of a layer fell back to MLX's own operations: 28.3 ms a step, and 60.5 for a pass of four tokens (58.6 now).
+
+**A faster GPU, measured the only way this Mac can.** The same layers with less work in each (so the same 2,100
+operations a step): a third of the work, 11.9 to 12.9 ms a step (16.3 to 17.7 before the kernels and the replayed
+step); almost none, 9.4 to 10.2 ms. So about 10 ms of a step here is fixed (Python 2 to 3 ms after `mx.compile`, 5
+before; MLX launching the operations 6 to 7), and a GPU three times as fast as the M4 Pro's would bring a step of the
+real model to roughly 12 to 14 ms on this Mac's CPU, not to 9. An M3 Ultra's cores are slower than an M4 Pro's, so
+the fixed part is larger there. A token more in a pass is not free there either: with a third of the work a pass of
+2 / 3 / 4 tokens is 17.5 / 21.5 / 24.2 ms beside a step of 12.6 (each row's experts are its own arithmetic), so the
+head's drafts should be worth about what they are on the M4 Pro (code and JSON 15 to 30% for Qwen4-35B-A3B), not
+more. A pass's own fixed cost was cut on the way: the indexer's key of a group that ends in a pass, 50 operations a
+layer, is one kernel (a pass of 4 made 3,505 operations and makes 2,593; with almost no work it took 1.5 steps and
+takes 1.15; on the full-size stand-in 61.6 ms became 57.3 without the head).
+
+**On three of the release's own files** (7 December 2026, the M4 Pro; files 2, 3 and 5 of 131, which hold one whole
+decoder layer between them: layer 0's experts half and layer 1's gated delta half). Downloaded at 40 s a file with
+each sha256 checked; converted in 10 s for the three (4.4 GB), so the release's 131 files are about ten minutes of
+converting and the rest is the download. The layer's modules with the build's weights beside the same modules with
+the release's (experts decoded from their 8-bit floats, the rest bfloat16), in float32 on the same random inputs:
+
+| Bits | Gated delta layer's output differs by | Experts' output | Experts' weights |
+|---|---|---|---|
+| 8 | 1.6% | 6.1% (the router picks another expert for 2.8% of a token's ten) | 0.8% |
+| 4 | 20.4% | 15.4% | 9.7% |
+| 3 (experts) | | 30.0% | |
+
+Locals' kernels on that layer in bfloat16 are within 3% of the build's own modules in what the layer adds to the
+streams, where the modules in bfloat16 are 4% from themselves in float32. Random inputs are a quantized weight's
+hardest case and say nothing of the text: Qwen4-35B-A3B's build is 3 and 4 bits and writes right answers.
+
+**A guess for a 512 GB M3 Ultra, not a measurement**: for the 4-bit build 60 to 85 tokens/s for one request without
+drafts, somewhat more on code with them, and several requests at once well above that in total; prompts read at
+perhaps 600 to 700 tokens/s (the GPU's own work, three times the 240 here). The 8-bit build, the default there,
+does a third more GPU work a token and the same fixed work, so perhaps a tenth to a sixth fewer tokens a second:
+`python -m locals.qwen38_check` at both widths measures it in minutes, before any download. What others have published for this model on an M3 Ultra
+(not measured here, other builds and prompts): llama.cpp about 26 tokens/s, oMLX 58 with its drafter.
+
+Qwen4-35B-A3B on its real weights, with and without the replayed step, alternated: the same greedy text, 14.4 to
+14.8 ms a step either way (another process had a core busy).
+
 ## How the measurements were made
 
 - **Decode speed**: n requests at once, 256 tokens each with the end-of-text token

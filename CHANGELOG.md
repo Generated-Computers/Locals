@@ -2,6 +2,23 @@
 
 ## 0.2.3 (unreleased)
 
+- Alibaba's Qwen3.8-Flash-Next (the open weights behind Qwen3.8-Flash: Qwen4-35B-A3B's architecture at 125B
+  parameters, 6B a token, released as 8-bit floats) has a converter, `python -m locals.convert_qwen38`: the 185.5 GB
+  release a file at a time into a build with its large layers at the release's 8 bits (136 GB of weights; the default
+  on a Mac with 256 GB or more) or at 4 (73 GB, the faster one), its 51 GB n-gram table kept byte for byte. It runs as
+  `qwen4_moe`, for Macs of 128 GB and up. Its sizes got kernels of their own (the experts' 2,560 inputs and 640 hidden
+  units, the hyper-connections' rank of 320), a few rows' step is replayed by MLX in place of being built by Python
+  each token (`mx.compile`: the same numbers), the indexer's key of a finished group is one kernel (a draft's check of
+  4 tokens: 900 fewer operations), and on a GPU other than an M4 Pro's the model measures how often to hand its layers
+  over and what a draft costs when it loads. **The whole model has not run in Locals yet**: it was written against a
+  stand-in of the model's real shapes with random weights (`locals/qwen38_standin.py`), whose step on an M4 Pro is
+  26.8 ms (37 tokens/s; 28.3 ms before these kernels, and with a third of the work a layer, which stands for a faster
+  GPU, 12.8 ms against 16.3 to 17.7). Of the release itself, its tokenizer, its chat template and three of its 131
+  weight files have been through Locals: the converter end to end (4.4 GB in 10 s), and a whole layer of the real
+  weights through the step's kernels, whose outputs differ from the release's own weights' by 2 to 6% at 8 bits and 15
+  to 20% at 4. `python -m locals.qwen38_check` makes that stand-in on any Mac, or takes a build, and reports the step,
+  where its time goes and whether every layer took its fast path. Qwen4-35B-A3B writes the same text at the same speed
+  as before.
 - Alibaba's Qwen4-35B-A3B runs in Locals, text only (`models/qwen4_moe.py`, `qwen4_fast.py`,
   `python -m locals.convert_qwen4`; no mlx-lm release has the model). 40 layers over four residual streams joined by
   hyper-connections: 30 gated delta layers and 10 of sparse attention whose indexer picks the 512 groups of four

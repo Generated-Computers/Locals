@@ -599,6 +599,64 @@ Close what you can, serve four requests at once at most (`--slots 4`), and
 raise the GPU's memory limit as for Inkling 2 Mini. [How Locals runs it](docs/runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy),
 [all its numbers](docs/benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+### Qwen3.8-Flash-Next
+
+Alibaba's [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
+(the open weights behind the hosted Qwen3.8-Flash; text only here) is the
+architecture of Qwen4-35B-A3B at a larger size: 125B parameters of which a
+token uses 6B, a 51B table of n-gram embeddings and a drafting head. It needs
+a Mac with 128 GB of memory or more (the 4-bit build is 73 GB of weights and a
+51 GB table that can stay on the SSD) and is made for the ones with much more,
+a 512 GB Mac Studio among them. For now it needs Locals from GitHub.
+
+Nobody has run the whole model in Locals yet: it was written and timed on a
+24 GB Mac with a stand-in of the model's real shapes and random weights. Of
+the release itself, its tokenizer and chat template and three of its 131
+weight files have been through Locals: the converter end to end, and one
+whole layer of real weights through the kernels a token's step uses. So check
+the Mac first. This makes the stand-in (8 to 14 GB, a few minutes, no
+download), times a token's step and says whether every layer took its fast
+path:
+
+```bash
+uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.qwen38_check
+```
+
+Then make the build. This downloads the 185.5 GB release one file at a time,
+deleting each once it is converted (a file converts in seconds, so the
+download is the time). It can be stopped and run again, and it says before it
+starts what it will write and whether the disk has room. On a Mac with 256 GB
+of memory or more every large layer keeps 8 bits, the release's own width
+(`~/models/Qwen3.8-Flash-Next-MLX-8bit`: 136 GB of weights, about 190 GB with
+the table); on others they are 4-bit (`...-MLX-4bit`: 73 GB, about 125 GB):
+
+```bash
+uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.convert_qwen38
+```
+
+The 4-bit build is the faster one, on a large Mac too (`--expert-bits 4
+--bits 4`): the stand-in's step on an M4 Pro's GPU is 26.8 ms at 4 bits and
+36.5 at 8. The 8-bit one is closer to the release: on a layer of the real
+weights its outputs differ from the release's by 2 to 6%, the 4-bit build's
+by 15 to 20%. To see what the difference costs on your Mac before downloading
+anything, run the check a second time with `--expert-bits 4 --bits 4` and
+compare the two steps.
+
+Check the build (the same report, on the real weights, with a fact and a
+little code the model writes), then use it by its folder:
+
+```bash
+uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.qwen38_check ~/models/Qwen3.8-Flash-Next-MLX-8bit
+```
+
+```bash
+locals code ~/my-project --model ~/models/Qwen3.8-Flash-Next-MLX-8bit
+```
+
+On a GPU other than an M4 Pro's the model measures a few of its own settings
+for a second or two when it loads. [How Locals runs it](docs/runtime/README.md#qwen38-flash-next-convert_qwen38py-qwen38_checkpy),
+[what was measured, and on what](docs/benchmarks/README.md#15-alibabas-qwen38-flash-next-a-stand-in-on-an-m4-pro).
+
 ## Using it from your own code
 
 Locals understands the same requests as the OpenAI and Ollama services, so
