@@ -503,3 +503,8 @@ def test_fused_body_feed_norm_matches_layerwise_execution():
         s1, s2 = m_body(toks[:, step : step + 1], bc1), m_plain(toks[:, step : step + 1], bc2)
         mx.eval(s1, s2)
         assert float(mx.abs(s1.astype(mx.float32) - s2.astype(mx.float32)).max()) == 0.0
+
+
+def test_fused_body_preserves_qwen4_module_for_hybrid_solo_drafts():
+    m = _built(fused=True)
+    assert type(m.model).__module__.rsplit(".", 1)[-1] == "qwen4_moe"
