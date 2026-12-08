@@ -48,9 +48,9 @@ template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
 template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
 template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
-    const uint2 u = *((const device packed_uint2*)p);
-    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 """
 
@@ -308,10 +308,11 @@ ROUTE_ROWS = 32  # one threadgroup, a simdgroup a row
 # rounds (the normed head, then the rotated one). The first IK threads of a row copy the indexer's raw key out of its
 # projection.
 _HEADS = """
-    constexpr int HALF = ROT / 2, W = (2 * H + 2 * HK) * DH;
+    constexpr int HALF = ROT / 2, W = QKVW, W0 = (2 * H + 2 * HK) * DH;
     const uint lane = thread_index_in_simdgroup, tx = thread_position_in_grid.x;
     const uint g = tx / 32, row = thread_position_in_grid.y;
-    if (tx < IK) tail[row * IK + tx] = ik[row * IW + (IW - IK) + tx];
+    const device T* ik_row = IK_IN_QKV ? (qkv + size_t(row) * W + W0) : (ik + size_t(row) * IW);
+    if (tx < IK) tail[row * IK + tx] = ik_row[(IW - IK) + tx];
     const int kind = g < H ? 0 : (g < H + HK ? 1 : 2);
     int dims;
     const device T* x;
@@ -330,7 +331,7 @@ _HEADS = """
             break;
         default:
             dims = IK; w = iw;
-            x = ik + size_t(row) * IW + (g - H - HK) * IK;
+            x = ik_row + (g - H - HK) * IK;
             dst = iq + (size_t(row) * IH + (g - H - HK)) * IK;
             break;
     }
@@ -390,7 +391,7 @@ _SPARSE_PASS1 = """
     constexpr int G_ALL = H / HK;
     constexpr int G_SUB = G_ALL / GH;
     constexpr int N_SEL = TAKE * R + R;
-    constexpr int W = (2 * H + 2 * HK) * DH;
+    constexpr int W = QKVW;
     const uint split_id = threadgroup_position_in_grid.x;
     const uint yg = threadgroup_position_in_grid.y;
     const uint row = threadgroup_position_in_grid.z;
@@ -481,7 +482,7 @@ _SPARSE_PASS1 = """
 
 _SPARSE_PASS2 = """
     constexpr int DPT = DH / 32;
-    constexpr int W = (2 * H + 2 * HK) * DH;
+    constexpr int W = QKVW;
     const uint qh = thread_position_in_grid.x / 32;
     const uint row = thread_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
@@ -585,7 +586,7 @@ _GROUPKEY = """
 """
 
 _GATE = """
-    constexpr int W = (2 * H + 2 * HK) * DH;
+    constexpr int W = QKVW;
     const uint i = thread_position_in_grid.x, row = thread_position_in_grid.y;
     const float g = float(qkv[size_t(row) * W + (i / DH) * 2 * DH + DH + i % DH]);
     out[size_t(row) * H * DH + i] = T(float(att[size_t(row) * H * DH + i]) / (1.0f + metal::precise::exp(-g)));
@@ -758,6 +759,17 @@ def fuse_gdn(lin) -> bool:
     return True
 
 
+def _slice_quantized(src: nn.QuantizedLinear, lo: int, hi: int) -> nn.QuantizedLinear:
+    """Zero-copy row slice [lo:hi] of an affine nn.QuantizedLinear without duplicating buffers."""
+    q = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+    nn.Module.__init__(q)
+    q.group_size, q.bits, q.mode = src.group_size, src.bits, getattr(src, "mode", "affine")
+    q.weight, q.scales = src["weight"][lo:hi], src["scales"][lo:hi]
+    if src.get("biases") is not None:
+        q.biases = src["biases"][lo:hi]
+    return q
+
+
 class FusedAttention:
     """qwen4_moe.Attention with one product for its projections and, for a few tokens of one text, kernels around
     the attention itself."""
@@ -772,36 +784,51 @@ class FusedAttention:
 
         B, L, _ = x.shape
         rows = B * L
-        if (B != 1 and L != 1) or rows > STEP_ROWS or cache is None or state is None:
+        if rows > STEP_ROWS or cache is None or state is None:
             return super().__call__(x, cache, state)
         ix, H, HK, DH, T = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, x.dtype
         first, pads = rows_at(cache, B), pads_of(cache, B)
-        pos = mx.array(first)[:, None] + mx.arange(L)
         r, take = self.ratio, self.budget // self.ratio
-        # (steps of 1..16 rows with any query past the budget: indirect sparse Flash-Decode, no _PICK gather or full-T mask)
+        # (steps of 1..16 rows with any query past the budget: indirect sparse Flash-Decode, including B > 1, L > 1)
         picked = any((f + i + 1) // r > take for f in first for i in range(L))
-        p, qk = product(self.qkv_proj, x).reshape(rows, -1), ix.index_qk_proj(x)
-        dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH)]
+        if B != 1 and L != 1 and not picked:
+            return super().__call__(x, cache, state)
+        pos = mx.array(first)[:, None] + mx.arange(L)
+        w0 = (2 * H + 2 * HK) * DH
+        qkv_ik = getattr(self, "_qkv_ik", None)
+        use_fused_ik = qkv_ik is not None and rows <= 8
+        if use_fused_ik:
+            p = qkv_ik(x).reshape(rows, -1)
+            qk = p
+            iw = p.shape[-1] - w0
+        else:
+            p = product(self.qkv_proj, x).reshape(rows, -1)
+            qk = ix.index_qk_proj(x)
+            iw = qk.shape[-1]
+        qkvw = p.shape[-1]
+        dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw)]
         queries, keys, raw, iq = _kernel("heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], _HEADS)(
-            inputs=[p, qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
-            template=dims + [("ROT", self.rope_dims), ("IK", ix.dims), ("IW", qk.shape[-1]), ("IH", ix.heads)],
+            inputs=[p, qk.reshape(rows, -1) if not use_fused_ik else p, self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
+            template=dims + [("ROT", self.rope_dims), ("IK", ix.dims), ("IW", iw), ("IH", ix.heads), ("IK_IN_QKV", use_fused_ik)],
             grid=((H + HK + (ix.heads if picked else 0)) * 32, rows, 1), threadgroup=(32, 1, 1),
             output_shapes=[(rows, H, DH), (rows, HK, DH), (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
             output_dtypes=[T, T, T, T])
-        values = p[:, (2 * H + HK) * DH:]
+        values = p[:, (2 * H + HK) * DH : w0]
         q_flat = queries
         if L == 1:
             queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
         else:
-            queries, keys, values = (a.reshape(1, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
+            queries, keys, values = (a.reshape(B, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
         keys, values = cache.update_and_fetch(keys, values)
         gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
-        mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
+        if not getattr(state, "_scratch", False):
+            mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
         if picked:
             meta = [[(f + i + 1) // r, pd, pd + f + i, b] for b, (f, pd) in enumerate(zip(first, pads)) for i in range(L)]
             out = self._picked(q_flat, p, cache, state, iq, meta)
             return product(self.o_proj, out.reshape(B, L, -1))
-        att = self._attend(queries, keys, values, qk, pos, gvals, first, pads, (cache, state))
+        qk_att = p[:, w0:].reshape(B, L, -1) if use_fused_ik else qk
+        att = self._attend(queries, keys, values, qk_att, pos, gvals, first, pads, (cache, state))
         out = _kernel("gate", ["att", "qkv"], ["out"], _GATE)(
             inputs=[att.reshape(rows, H * DH), p], template=dims, grid=(H * DH, rows, 1), threadgroup=(256, 1, 1),
             output_shapes=[(rows, H * DH)], output_dtypes=[T])[0]
@@ -839,6 +866,7 @@ class FusedAttention:
         the budget: scores groups in ``_SCORE``, partitions top ``take`` group IDs, and reads ``cache.keys``/``values``
         in-place across split-K threadgroups without materializing gathered KV copies."""
         ix, H, HK, DH, T, R = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, queries.dtype, len(meta)
+        qkvw = qkv.shape[-1]
         r, take = self.ratio, self.budget // self.ratio
         G, N = max(max(m[0] for m in meta), take), take * r + r
         meta_a = mx.array(meta, dtype=mx.int32)
@@ -860,7 +888,7 @@ class FusedAttention:
                                   ["queries", "keys", "values", "gid", "scores", "meta", "sizes", "prm", "qkv"],
                                   ["pm", "pl", "po", "out"], _SPARSE_PASS1)(
             inputs=[queries, cache.keys, cache.values, gid, scores, meta_a, sizes, scale_a, qkv],
-            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg)],
+            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg)],
             grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
             output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
         if split == 1:
@@ -868,7 +896,7 @@ class FusedAttention:
         tg2 = min(H, 8) * 32
         (out,) = _kernel("sparse_p2", ["pm", "pl", "po", "qkv"], ["out"], _SPARSE_PASS2)(
             inputs=[pm, pl, po, qkv],
-            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("SPLIT", split)],
+            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("SPLIT", split)],
             grid=(((H * 32 + tg2 - 1) // tg2) * tg2, R, 1), threadgroup=(tg2, 1, 1),
             output_shapes=[(R, H * DH)], output_dtypes=[T])
         return out
@@ -881,17 +909,27 @@ class FusedAttention:
         if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
             vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
             return state.update_and_fetch(raw[:, None], vals)[1]
-        has_hist = state.keys is not None
-        idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_hist else 0
-        has_hist = has_hist and idx > 0
+        has_buf = state.keys is not None
+        idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_buf else 0
+        in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "right_padding", None) is None
+        if in_place:
+            # Mutate state.keys before _GVALS binds hist so use_count stays 1 (zero Copy-on-Write every 4th token).
+            state.keys[..., idx : idx + seq_len, :] = raw[:, None]
+        has_hist = has_buf and idx > 0
         hist = state.keys if has_hist else self._eps
-        cap = state.keys.shape[2] if has_hist else 1
+        cap = state.keys.shape[2] if (in_place or has_hist) else 1
         vals = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
             inputs=[raw, hist, self._ikw, self._inv, self._ik_eps, mx.array(first, dtype=mx.int32),
                     mx.array([idx, cap], dtype=mx.int32)],
             template=[("T", raw.dtype), ("IK", D), ("ROT", self.rope_dims), ("R", r), ("L", seq_len), ("HAS_HIST", has_hist)],
             grid=(32, B, seq_len), threadgroup=(32, 1, 1),
             output_shapes=[(B, 1, seq_len, D)], output_dtypes=[raw.dtype])[0]
+        if in_place:
+            state.values[..., idx : idx + seq_len, :] = vals
+            state.offset = state.offset + seq_len
+            if getattr(state, "_idx", None) is not None:
+                state._idx = idx + seq_len
+            return state.keys_and_values()[1]
         return state.update_and_fetch(raw[:, None], vals)[1]
 
 
@@ -899,7 +937,16 @@ def fuse_attention(attn) -> bool:
     parts = [attn.q_proj, attn.k_proj, attn.v_proj]
     if not (all(isinstance(m, nn.QuantizedLinear) and "bias" not in m for m in parts) and _fusable(parts)):
         return False
-    attn.qkv_proj = _concat_quantized(parts)
+    ik_mod = getattr(attn.indexer, "index_qk_proj", None)
+    if isinstance(ik_mod, nn.QuantizedLinear) and "bias" not in ik_mod and _fusable(parts + [ik_mod]):
+        w0 = sum(m["weight"].shape[0] for m in parts)
+        qall = _concat_quantized(parts + [ik_mod])
+        mx.eval(qall.parameters())
+        attn.qkv_proj = _slice_quantized(qall, 0, w0)
+        attn.indexer.index_qk_proj = _slice_quantized(qall, w0, qall["weight"].shape[0])
+        object.__setattr__(attn, "_qkv_ik", qall)
+    else:
+        attn.qkv_proj = _concat_quantized(parts)
     del attn.q_proj, attn.k_proj, attn.v_proj
     kernels = (mx.metal.is_available() and attn.head_dim % 32 == 0 and attn.rope_dims % 2 == 0
                and attn.rope_dims <= attn.head_dim and attn.q_norm.eps == attn.k_norm.eps

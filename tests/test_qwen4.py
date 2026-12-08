@@ -496,3 +496,48 @@ def test_sparse_flash_decode_matches_reference_split_and_multitoken():
         for b in range(3):
             assert _near(got[b : b + 1], want[b][s], 2e-2), (b, s)
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_sparse_flash_decode_multirow_multitoken_and_qkv_ik_zero_cow():
+    import mlx.nn as nn
+    from mlx_lm.models.cache import BatchKVCache
+    from locals import qwen4_fast
+
+    mx.random.seed(33)
+    ref = q.TextModel(q.TextArgs(**{**ARGS, **BUILD}))
+    nn.quantize(ref, group_size=64, bits=4)
+    ref.set_dtype(mx.bfloat16)
+    for layer in ref.layers:
+        if "ple" in layer:
+            layer.ple.table, layer.ple.consts = Table(), CONSTS
+    mx.eval(ref.parameters())
+
+    mx.random.seed(33)
+    fus = q.TextModel(q.TextArgs(**{**ARGS, **BUILD}))
+    nn.quantize(fus, group_size=64, bits=4)
+    fus.set_dtype(mx.bfloat16)
+    for layer in fus.layers:
+        if "ple" in layer:
+            layer.ple.table, layer.ple.consts = Table(), CONSTS
+    mx.eval(fus.parameters())
+    assert qwen4_fast.fuse(fus) == 4
+    attn = fus.layers[3].self_attn
+    assert getattr(attn, "_qkv_ik", None) is not None
+
+    B = 4
+    pads = [0, 3, 1, 5]
+    def make_bcache(m):
+        out = []
+        for c in m.make_cache():
+            if type(c).__name__ == "KVCache":
+                out.append(BatchKVCache(list(pads)))
+            else:
+                out.append(c)
+        return out
+    ca, cb = make_bcache(ref), make_bcache(fus)
+    prefill = mx.random.randint(0, 95, (B, 20), key=mx.random.key(34))
+    mx.eval(ref(prefill, ca), fus(prefill, cb))
+    for L in (2, 3):
+        step = mx.random.randint(0, 95, (B, L), key=mx.random.key(35 + L))
+        yr, yf = ref(step, ca), fus(step, cb)
+        mx.eval(yr, yf)
+        assert _near(yf, yr, 0.08)
