@@ -396,6 +396,10 @@ def fuse_model(model) -> int:
         from . import qwen4_fast
 
         return qwen4_fast.fuse(model)
+    if type(model).__module__.rsplit(".", 1)[-1] == "zaya":  # (its own layers and its own drafting: zaya_fast.py)
+        from . import zaya_fast
+
+        return zaya_fast.fuse(model)
     body = getattr(model, "model", None)
     if body is None or not hasattr(body, "layers"):
         return 0

@@ -4,6 +4,7 @@ Every model family writes a tool call its own way, as its chat template
 shows it (and the template renders earlier calls the same way):
 
   qwen_xml     Qwen3.5, Qwen3-Coder   <tool_call>\\n<function=NAME>\\n<parameter=P>\\nV\\n</parameter>\\n</function>\\n</tool_call>
+  zaya_xml     ZAYA1, ZAYA1.5         qwen_xml's call inside <zyphra_tool_call>...</zyphra_tool_call>
   hermes       Qwen2.5, Qwen3, Hermes <tool_call>\\n{"name": "NAME", "arguments": {...}}\\n</tool_call>
   llama3_json  Llama 3.1-3.3          {"name": "NAME", "parameters": {...}}   (the whole reply; one call)
   mistral      Mistral 7B v0.3        [TOOL_CALLS] [{"name": "NAME", "arguments": {...}}, ...]
@@ -218,6 +219,47 @@ class QwenXML(ToolFormat):
 
         free, part = self.split(text)
         calls = qwen_calls(part)
+        return text if len(calls) <= n else free + part[: calls[n - 1][2]]
+
+
+class ZayaXML(QwenXML):
+    """ZAYA1 and ZAYA1.5 (Zyphra): Qwen3.5's calls in outer tags of their own,
+    ``<zyphra_tool_call>\\n<function=NAME>\\n<parameter=P>\\nV\\n</parameter>\\n</function>\\n</zyphra_tool_call>``."""
+
+    name = "zaya_xml"
+    opener = "<zyphra_tool_call>"
+    closer = "</zyphra_tool_call>"
+
+    def free_text(self) -> str:
+        from .oai import not_containing
+
+        return not_containing(self.opener, "<function=")
+
+    def call(self, names: List[str]) -> str:
+        from .oai import call_regex
+
+        return call_regex(names, wrap=(self.opener, self.closer))
+
+    def calls(self, call: str, many: bool, at_least_one: bool) -> str:
+        # The template ends every call with a newline, the last one too, so the model writes one before it ends
+        # its turn: without it in the grammar that newline could only start another call (asked for two cities'
+        # weather, it called four times).
+        return call + ("(\\n" + call + ")*" if self.multi and many else "") + "\\n?"
+
+    def _calls(self, part: str):
+        from .oai import qwen_calls
+
+        return qwen_calls(part, wrap=(self.opener, self.closer))
+
+    def parse_calls(self, part: str) -> List[Tuple[str, dict]]:
+        return [(name, args) for name, args, _ in self._calls(part)]
+
+    def count_complete(self, text: str) -> int:
+        return len(self._calls(self.split(text)[1]))
+
+    def cut_after(self, text: str, n: int) -> str:
+        free, part = self.split(text)
+        calls = self._calls(part)
         return text if len(calls) <= n else free + part[: calls[n - 1][2]]
 
 
@@ -1244,7 +1286,7 @@ class MistralLegacy(MistralV3):
     replay_raw = True  # prepare turns a replayed call into the template's own tool_calls turn
 
 
-FORMATS = {f.name: f for f in (QwenXML(), Hermes(), Llama3JSON(), MistralV3(), MistralLegacy(), MistralV11(), Gemma4(), MiniCPMXML(),
+FORMATS = {f.name: f for f in (QwenXML(), ZayaXML(), Hermes(), Llama3JSON(), MistralV3(), MistralLegacy(), MistralV11(), Gemma4(), MiniCPMXML(),
                                 LFM2Python(), FlintXML(), Inkling(), Fallback())}
 
 
@@ -1252,6 +1294,8 @@ def detect_from_template(template: Optional[str]) -> ToolFormat:
     t = template or ""
     if "<|content_invoke_tool_json|>" in t:
         return FORMATS["inkling"]
+    if "<zyphra_tool_call>" in t and "<function=" in t:  # (ZAYA's: Qwen's calls in outer tags of its own)
+        return FORMATS["zaya_xml"]
     if "<function=" in t and "<parameter=" in t:
         return FORMATS["qwen_xml"]
     if '<function name="' in t and '<param name="' in t:

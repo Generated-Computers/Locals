@@ -479,7 +479,8 @@ class BatchService:
         from . import kernels
 
         # (Qwen4 only: never tuned, while idle either: locals.lm.patch says why)
-        if kernels._DEFER and type(rt.model).__module__.rsplit(".", 1)[-1] != "qwen4_moe":  # tuned while idle, smallest batches first
+        # (nor ZAYA, whose passes are zaya_fast.py's kernels)
+        if kernels._DEFER and type(rt.model).__module__.rsplit(".", 1)[-1] not in ("qwen4_moe", "zaya"):  # tuned while idle, smallest batches first
             self._tune_work = kernels.pending_work(rt.model)
 
         class Free(Controller):

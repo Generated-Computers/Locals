@@ -642,6 +642,13 @@ def check_model(model: str) -> None:
         if why:
             sys.exit(f"locals: {why}")
         return
+    from .defaults import is_zaya_build, zaya_ready
+
+    if is_zaya_build(model) and not zaya_ready(model):  # ZAYA1.5-8B-Diffusion's build, not made yet: fetch_model makes it
+        why = zaya_refused()
+        if why:
+            sys.exit(f"locals: {why}")
+        return
     remembered = _load_saved().get("model") == model
     hint = (f" ({model} is the model locals remembered from an earlier command; choose one with --model, e.g. "
             f"--model qwen)") if remembered else ""
@@ -679,6 +686,10 @@ def fetch_model(model: str) -> None:
 
     if is_flash_build(model) and not flash_ready(model):
         return make_flash(model)
+    from .defaults import is_zaya_build, zaya_ready
+
+    if is_zaya_build(model) and not zaya_ready(model):
+        return make_zaya(model)
     if Path(model).expanduser().exists():
         return
     from huggingface_hub import snapshot_download
@@ -697,6 +708,35 @@ def fetch_model(model: str) -> None:
         from .server import _load_error
 
         sys.exit(f"locals: {_load_error(model, e) or f'could not download {model}: {e}'}")
+
+
+def zaya_refused() -> "str | None":
+    """Why ZAYA1.5-8B-Diffusion's build is not made on this Mac (its GPU cannot hold it), or None."""
+    from .defaults import HEADROOM_GB, ZAYA_GB, gpu_limit_gb, short_name, DEFAULT_MODEL
+
+    limit = gpu_limit_gb()
+    if limit and ZAYA_GB + HEADROOM_GB > limit and not os.environ.get("LOCALS_IGNORE_MEMORY"):
+        return (f"ZAYA1.5-8B-Diffusion's build is {ZAYA_GB:.1f} GB of weights and this Mac's GPU can use {limit:.1f} GB: "
+                f"--model {short_name(DEFAULT_MODEL)} fits.")
+    return None
+
+
+def make_zaya(model: str) -> None:
+    """ZAYA1.5-8B-Diffusion's build in its folder, made from Zyphra's release by the converter in a process of its
+    own (first use; a stopped run goes on where it stopped)."""
+    from .defaults import ZAYA_RELEASE
+
+    out = Path(model).expanduser()
+    print(f"making ZAYA1.5-8B-Diffusion's build in {out} from {ZAYA_RELEASE} (first run only): a 19 GB download, a file "
+          f"at a time, each converted and removed; the build is 5.9 GB. Stopping it and running the command again goes "
+          f"on where it stopped.", flush=True)
+    try:
+        code = subprocess.run([sys.executable, "-m", "locals.convert_zaya", "--out", str(out)]).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: ZAYA1.5-8B-Diffusion's build was not made (python -m locals.convert_zaya --out {out} runs "
+                 f"the same and shows why)")
 
 
 def make_flash(model: str) -> None:

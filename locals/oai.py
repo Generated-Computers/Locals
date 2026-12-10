@@ -28,6 +28,7 @@ pays for.
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 import os
 import re
 import uuid
@@ -235,16 +236,18 @@ def typed_call_regex(tools: List[dict]) -> str:
     return "(" + "|".join(calls) + ")"
 
 
-def call_regex(names: Optional[Iterable[str]] = None, params: Iterable[str] = ()) -> str:
+def call_regex(names: Optional[Iterable[str]] = None, params: Iterable[str] = (), wrap: Optional[Tuple[str, str]] = None) -> str:
     """One tool call. ``names``: the tool names allowed (None: any name). ``params``: the tools' parameter names;
-    those outside PARAM_RE_ ($select, größe, "user id") are allowed too (the model could not write them)."""
+    those outside PARAM_RE_ ($select, größe, "user id") are allowed too (the model could not write them).
+    ``wrap``: the call's outer tags where they are not Qwen's (ZAYA's: formats.ZayaXML)."""
+    opener, closer = wrap or (TOOL_OPEN, TOOL_CLOSE)
     names = [n for n in (names or []) if n]
     name = "(" + "|".join(re.escape(n) for n in names) + ")" if names else NAME_RE
     value = not_containing("</parameter>")
     odd = sorted({q for q in params if q and not re.fullmatch(PARAM_RE_, q) and not set(q) & set("<>\n")})
     pname = "(" + "|".join([PARAM_RE_] + [re.escape(q) for q in odd]) + ")" if odd else PARAM_RE_
     param = "<parameter=" + pname + ">\\n" + value + "\\n</parameter>\\n"
-    return "<tool_call>\\n<function=" + name + ">\\n(" + param + ")*</function>\\n</tool_call>"
+    return opener + "\\n<function=" + name + ">\\n(" + param + ")*</function>\\n" + closer
 
 
 def reply_regex(tools: List[dict], tool_choice: Any = "auto", thinking: bool = False, typed: bool = False,
@@ -303,14 +306,22 @@ _P_OPEN = re.compile(r"\s*<parameter=([^>\n]+)>\n?")
 _FN_CLOSE = re.compile(r"\s*</function>\s*(?:</tool_call>|\Z)")
 
 
-def qwen_calls(text: str) -> List[Tuple[str, Dict[str, str], int]]:
+@lru_cache(maxsize=8)
+def _wrapped(wrap: Tuple[str, str]):
+    """_FN_OPEN and _FN_CLOSE for calls in other outer tags than Qwen's."""
+    return (re.compile(re.escape(wrap[0]) + r"\s*<function=([^>\n]+)>\n?"),
+            re.compile(r"\s*</function>\s*(?:" + re.escape(wrap[1]) + r"|\Z)"))
+
+
+def qwen_calls(text: str, wrap: Optional[Tuple[str, str]] = None) -> List[Tuple[str, Dict[str, str], int]]:
     """The complete calls in a reply's calls part: (name, raw parameter values, end), read the way the
     grammar writes them: each value runs to its "</parameter>" (the grammar keeps that out of values),
     so a value may hold "</function>" or a whole example call (a test fixture, documentation). A call
     cut before its "</function>" is not a call; one without its "</tool_call>" at the very end is."""
+    fn_open, fn_close = _wrapped(wrap) if wrap else (_FN_OPEN, _FN_CLOSE)  # (``wrap``: ZAYA's outer tags)
     out, pos = [], 0
     while True:
-        m = _FN_OPEN.search(text, pos)
+        m = fn_open.search(text, pos)
         if not m:
             return out
         name, j, args = m.group(1).strip(), m.end(), {}
@@ -326,7 +337,7 @@ def qwen_calls(text: str) -> List[Tuple[str, Dict[str, str], int]]:
             args.setdefault(pm.group(1).strip(), v[:-1] if v.endswith("\n") else v)  # a repeated parameter: the first
             # (what CallStream sent as it was written)
             j = k + len("</parameter>")
-        cm = _FN_CLOSE.match(text, j) if j >= 0 else None
+        cm = fn_close.match(text, j) if j >= 0 else None
         if cm is None:  # cut, or not a call the grammar writes: skip this opener
             if j < 0:
                 return out

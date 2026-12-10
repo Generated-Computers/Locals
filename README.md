@@ -609,6 +609,34 @@ Close what you can, serve four requests at once at most (`--slots 4`), and
 raise the GPU's memory limit as for Inkling 2 Mini. [How Locals runs it](docs/runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy),
 [all its numbers](docs/benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+### ZAYA1.5-8B-Diffusion
+
+Zyphra's [ZAYA1.5-8B-Diffusion](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion)
+is a model that drafts its own next tokens: each pass also fills in a block
+of mask tokens after the text, and the next pass checks those drafts with
+the model's ordinary output, so the reply is the one it would write a token
+at a time. For now it needs Locals from GitHub, as Inkling 2 Mini does. Name
+it and the first command makes its build (a 19 GB download, a file at a time,
+each converted and removed; 5.9 GB of weights stay in
+`~/models/ZAYA1.5-8B-Diffusion-MLX-mixed-4-8bit`):
+
+```bash
+locals code ~/my-project --model zaya
+```
+
+On an M4 Pro with 24 GB, through the server at temperature 0: 113 tokens/s
+for one request and 341 for eight at once, where mlx-lm's generator on the
+same build gives 29 and 168. Drafting helps where the text is predictable:
+alone, the model writes code at 148 tokens/s and JSON at 178, against 125
+and 131 a token at a time. On prose most drafts are refused and a pass with
+drafts costs that Mac five ordinary steps, so Locals stops drafting for a
+while when it does not pay (118 tokens/s against 122 there).
+`LOCALS_ZAYA_DRAFT=0` turns drafting off. Zyphra reports up to 2.1 times
+from drafting on a data-center GPU; on a Mac each of a pass's 24 rows reads
+its own expert from memory, which is what limits it.
+[How Locals runs it](docs/runtime/README.md#zaya15-8b-diffusion-modelszayapy-zaya_fastpy),
+[all its numbers](docs/benchmarks/README.md#16-zyphras-zaya15-8b-diffusion-m4-pro-24-gb).
+
 ### Qwen 3.8, by the Mac's memory
 
 `--model qwen3.8` is the Qwen 3.8 the Mac holds:

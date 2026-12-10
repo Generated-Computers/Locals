@@ -864,6 +864,69 @@ no head (prompt states saved on the SSD are kept apart, `@nodraft`); `LOCALS_QWE
 `LOCALS_QWEN4_DRAFT_DEPTH`, `LOCALS_QWEN4_DRAFT_TOKEN_COST` and `LOCALS_QWEN4_DRAFT_MODEL_COST` set what the engine
 weighs a draft by. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+## ZAYA1.5-8B-Diffusion (`models/zaya.py`, `zaya_fast.py`)
+
+Zyphra's ZAYA1.5-8B-Diffusion (`model_type: zaya`; ZAYA1's network, which transformers has as `ZayaForCausalLM`)
+is 40 layers of two halves. **Compressed convolutional attention**: 8 query heads and 2 key heads of 128, made by
+a causal convolution over the token's raw projections and the two tokens' before it (a depthwise pair of taps,
+then a pair of 128 x 128 matrices a head) plus a residual of the raw projections; both scaled to length sqrt(128),
+the keys by a learned temperature, and rotated in their first 64 numbers. Half of a value is the token's own
+projection and half the previous token's. **A mixture of 16 experts of which a token takes one**: a router reads
+256 numbers of the token plus the previous layer's 256 through a small MLP and picks one of 17 classes (the last
+skips the experts), and the expert's output is weighted by that class's probability. The residual stream is
+float32; each half's output goes back through a scale and a bias of its own. So besides keys and values (40 KiB a
+token) a text's state is two tokens' raw projections and one delayed value a layer: the cache is a `KVCache` and
+an `ArraysCache` a layer, which the engine batches, merges and takes back as any model's.
+
+**The model drafts for itself** (the release's "single-forward" decoding; transformers leaves it out, vLLM's
+`vllm/models/zaya` has it). A pass can run a *canvas* of 16 mask tokens at the positions after an anchor token: they
+attend to the text up to the anchor and to each other in both directions, and continue the anchor's convolution
+state without changing it. Canvas row r's last hidden state, through a draft head (an output layer of its own),
+predicts the token at its position; a rank-256 Markov head adds a bias from the token drafted just before, and the
+logits are divided by 0.6. `models/zaya.py` has the model, the canvas and `single_forward`, the decoding written
+plainly: a pass feeds the last committed token, the 7 drafts made from the last canvas, and a new canvas; the
+model's own logits at those rows keep the drafts it would have written and replace the first one it would not.
+At temperature 0 a draft is kept if it is the model's choice; at a temperature a draft drawn from q is kept with
+probability min(1, p / q) and a refused one is replaced by a draw from max(p - q, 0), so every token follows the
+model's distribution p.
+
+**The build** (`python -m locals.convert_zaya`; `--model zaya` makes it on first use: `defaults.zaya_build`,
+`app.make_zaya`): the 19 GB bfloat16 release a file at a time into 5.9 GB. The experts (8.05B of 8.84B parameters)
+4-bit; attention's projections and the embedding (tied with the output layer) 8-bit; the routers, the convolutions,
+the norms and the scales as released, so a token's expert is the release's choice but for the layers before it; the
+draft head's output layer 4-bit and the Markov head's factors 8-bit (they only draft).
+
+**A pass in kernels** (`zaya_fast.Fast`, for up to 32 rows of a cache without padding; a prompt and rows of
+different lengths go through the modules). The modules are many small MLX operations a layer, and a one-token
+pass spent 32 ms of an M4 Pro on them where its matrix products alone take 5.5. A layer is now about 14
+operations: `resnorm` (a half's output scaled into the float32 residual, and the norm of the sum), one 8-bit
+product for the four projections, `cca` (both convolutions, the residuals, the norm, the rotation, the values and
+the state after the pass: a threadgroup a token and head), MLX's attention with the query heads grouped as it
+takes them (8 rows at a time: its own kernel takes no more, and its fallback was twice as slow over 20,000 keys),
+`route` (the router's MLP, softmax and choice: a threadgroup a token, with MLX's own erf), and `moe.experts_up` /
+`experts_down`, in which rows that share an expert read it once. A canvas's keys are written after the text's in
+the cache's buffer and cut off again after the pass, so one attention call serves text and canvas rows under a
+mask. Layers are handed to the GPU as they are built. Past 3,072 cached tokens a pass waits for the one before it:
+a buffer the GPU still holds is copied whole when written (800 MB a step at 20,000 tokens). In float32 on the real
+weights the kernels and the modules agree to 3e-6; in bfloat16 each is 1.3 to 2% from float32 and they round
+differently, so greedy text leaves the modules' at the first token whose two best logits are a bfloat16 step apart.
+
+**Drafts in the engine** (`zaya_fast.SingleForward`, the model's `mtp`; `HybridBatchEngine._solo`): for the
+request running alone, a pass carries the canvas and verifies the drafts made from the last one; refused drafts are
+taken back as any model's. Two things differ from the release's servers, both because drafts need not be exact:
+a canvas serves until the text has passed its rows (a new one every second pass, where a server runs one every
+pass), and drafting is weighed in steps: on an M4 Pro a canvas costs 2.25 steps of one token, a row more 0.18 and
+making 7 drafts 0.95 (more with a long cache), so a pass with a canvas must keep 5 drafts to pay. A request's
+passes go on while they gain and pause for 64 tokens (twice as long each time in a row) once they have lost a step
+and a half; the first try is after 16 tokens. A prompt-lookup draft, which costs no canvas, is taken where one
+matches. `LOCALS_ZAYA_DRAFT=0` runs a token a step; `LOCALS_ZAYA_CANVAS_REUSE=0` a canvas every pass;
+`LOCALS_ZAYA_ROWS`, `_DRAFTS`, `_FIRST`, `_PAUSE`, `_SLACK`, `_DRAFT_TOKEN_COST`, `_CANVAS_COST` and `_DRAFT_COST` set
+the rest (the costs are an M4 Pro's: another GPU's differ and are not measured when the model loads).
+
+Tool calls are Qwen3.5's inside `<zyphra_tool_call>` tags (`formats.ZayaXML`; the template ends every call with a
+newline, which the grammar allows after the last one). ZAYA is neither routed to the small-batch kernels nor tuned.
+[Numbers](../benchmarks/README.md#16-zyphras-zaya15-8b-diffusion-m4-pro-24-gb).
+
 ## Qwen3.8-Flash-Next (`convert_qwen38.py`, `qwen38_check.py`)
 
 Alibaba's Qwen3.8-Flash-Next (`qwen4_exp` in its config) is the architecture above at other sizes, so it runs as
@@ -1249,6 +1312,9 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_QK_KERNEL` | `1` | `0`: Flint's q/k norms and RoPE as four MLX kernels (`qk_kernel.USE_QK_KERNEL`) |
 | `LOCALS_KV_BITS` | `16` | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing |
 | `LOCALS_GDN_FAST` | timed | `1`: unpadded prompts through MLX's `mx.fast.gated_delta_update` in Qwen3.5's recurrent layers; `0`: through mlx-lm's kernel (`kernels.gdn_fast`) |
+| `LOCALS_ZAYA_DRAFT` | `1` | `0`: ZAYA a token a step, without its own drafts (`zaya_fast.bind_draft`) |
+| `LOCALS_ZAYA_CANVAS_REUSE` | `1` | `0`: a new canvas every pass that drafts, as the release's servers run it |
+| `LOCALS_ZAYA_KERNELS` | `1` | `0`: ZAYA's passes through its plain modules |
 | `LOCALS_QWEN4_DRAFT` | `1` | `0`: Qwen4 without its drafting head (`qwen4_fast.bind_draft`) |
 | `LOCALS_QWEN4_DRAFT_MIN_P` | `0.6` | A round of Qwen4's drafts stops at the draft that takes the head's probability of them together to this or less |
 | `LOCALS_QWEN4_DRAFT_DEPTH` | `2` | Most tokens Qwen4's head drafts a round |

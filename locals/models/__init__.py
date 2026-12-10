@@ -28,7 +28,8 @@ from pathlib import Path
 _MODULES = ("flint",  # Recursive's Flint (mlx-lm has it from ml-explore/mlx-lm#1998, unreleased)
             "lfm3",  # Liquid's LFM3 (no mlx-lm release has it yet)
             "inkling2_loop",  # Thinking Machines' Inkling 2 Mini (ml-explore/mlx-lm#2086, a draft)
-            "qwen4_moe")  # Alibaba's Qwen4-35B-A3B (no mlx-lm release has it yet)
+            "qwen4_moe",  # Alibaba's Qwen4-35B-A3B (no mlx-lm release has it yet)
+            "zaya")  # Zyphra's ZAYA1 and ZAYA1.5-8B-Diffusion (no mlx-lm release has them yet)
 _CONFIGS = ("lfm3",  # model types whose config.json names remote code for AutoConfig
             "inkling2_loop",  # (transformers 5.19 does not know the type, and says so on every load)
             "qwen4_moe")

@@ -62,7 +62,8 @@ def patch(model, dtype: Optional[str] = "auto", fuse: bool = True, kernels: bool
     # (Qwen4 only: its steps are qwen4_fast.py's kernels, and it is neither routed to the small-batch kernels nor
     # tuned: tuning beside its 16 GB of weights left a 24 GB Mac 13% of its memory, wired or not (measured twice),
     # and the untuned routing made a token 20.0 ms where it was 17.8. Every other model is routed and tuned as before.)
-    if type(model).__module__.rsplit(".", 1)[-1] != "qwen4_moe":
+    # (ZAYA neither: its passes are zaya_fast.py's kernels, and its one 4-bit linear layer only drafts)
+    if type(model).__module__.rsplit(".", 1)[-1] not in ("qwen4_moe", "zaya"):
         enable_small_m(kernels, model)
         if kernels:
             tune_model(model, mode=tune or os.environ.get("LOCALS_TUNE", "auto"), log=log)
