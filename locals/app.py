@@ -2560,6 +2560,8 @@ def _main(argv=None):
     p.add_argument("--race", type=int, default=2, help="whole-task agents racing the parts, each in its own copy (default 2; 0: none)")
     p.add_argument("--head", type=float, default=0, help="seconds the whole-task agents run alone before the parts start (default 0: at once)")
     p.add_argument("--versions", type=int, default=3, help="agents per code part, each in its own copy (tests get two more, repairs one more; six agents at once at most); the check picks (default 3)")
+    p.add_argument("--at-once", dest="at_once", type=int, default=6,
+                   help="agents working at once at most, the whole-task ones included (default 6; fewer where each agent more slows the others much, a large model on one GPU)")
     p.add_argument("--engine", choices=list(PROVIDERS), default="locals", help="locals (ours) or mlx (stock mlx-lm, to compare)")
     p.add_argument("--report", default=None, help="write the run's report (JSON) here")
     add_server_opts(p)
