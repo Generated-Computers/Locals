@@ -26,6 +26,9 @@ After these steps, `mx.set_wired_limit` is set to the GPU's `max_recommended_wor
 | `qwen4_fast.py` | Qwen4's layers in kernels: hyper-connections, router and experts, gated delta projections, attention's heads and the indexer's pick; `bind_draft`, `drafts_ok` |
 | `qwen4_draft.py` | Qwen4's drafting head outside the engine: `write` (greedy text with drafts, for measuring) |
 | `convert_qwen4.py` | Qwen4-35B-A3B's build for a 24 GB Mac from the release, a file at a time |
+| `convert_qwen38.py` | Qwen3.8-Flash-Next's build from its 8-bit float release, a file at a time |
+| `qwen38_standin.py` | A stand-in for that release: its files, names, shapes and number formats, random weights |
+| `qwen38_check.py` | `python -m locals.qwen38_check`: a Mac's step on the stand-in or a build, and where its time goes |
 | `moe.py` | Flint's mixture-of-experts block: the router and expert kernels, fused expert gate/up |
 | `qk_kernel.py` | Per-head q/k RMS norms and RoPE in one kernel (Flint's attention) |
 | `qkv.py` | 8-bit keys and values for full-attention layers (`LOCALS_KV_BITS=8`): the attention kernels and the batch cache |
@@ -861,6 +864,196 @@ no head (prompt states saved on the SSD are kept apart, `@nodraft`); `LOCALS_QWE
 `LOCALS_QWEN4_DRAFT_DEPTH`, `LOCALS_QWEN4_DRAFT_TOKEN_COST` and `LOCALS_QWEN4_DRAFT_MODEL_COST` set what the engine
 weighs a draft by. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+## Qwen3.8-Flash-Next (`convert_qwen38.py`, `qwen38_check.py`)
+
+Alibaba's Qwen3.8-Flash-Next (`qwen4_exp` in its config) is the architecture above at other sizes, so it runs as
+`qwen4_moe` with the same code: 48 layers (36 gated delta, 12 attention), 2,560 wide in four streams (10,240), the
+hyper-connections' rank 320, 512 experts of 640 hidden units with 10 routed and one shared, 48 value and 16 key heads
+in a gated delta layer, 24 query heads in attention, a 20M-entry n-gram table (320,001,536 rows of 160) and the same
+drafting head. A token uses 6.4B of its 125B parameters. **The whole model has not run here, nor anything on a Mac
+that holds it**: it was written on a 24 GB Mac against a stand-in (below), with the release's small files and three
+of its 131 weight files for what a stand-in cannot say ("On the release's own files", below), and
+`python -m locals.qwen38_check` is how the first Mac that holds it says what is true there.
+
+**By the Mac's memory** (`defaults.qwen38`, `app.make_flash`). `--model qwen3.8` is this model's build on a Mac with
+128 GB of memory or more (the folder and the bits the converter chooses there: `~/models/Qwen3.8-Flash-Next-MLX-8bit`
+from 256 GB, `...-4bit` below; a whole build of other bits, made by hand, where that one is not there) and
+`mlx-community/Qwen3.8-27B-4bit` on a smaller one. A build is whole once it has its `config.json`, which the converter
+writes last; until then the first command that names the model runs the converter in a process of its own
+(`fetch_model`), and a stopped run goes on at the next command. `qwen3.8-flash` is the build on any Mac, refused with
+the reason where the memory is under 128 GB; `qwen3.8-27b` is the 27B on any Mac. The 27B is not this architecture
+but Qwen3.5's (64 layers, 48 gated delta and 16 attention, 5,120 wide, dense), so it runs on the Qwen3.5 path and
+says nothing of the code in this section: the model that does, on a Mac that cannot hold Flash-Next, is
+Qwen4-35B-A3B. `tests/test_qwen38_real.py` (`LOCALS_QWEN38_REAL=1`) asks whichever model `qwen3.8` is on the Mac,
+then Qwen4-35B-A3B's build, ten questions with one right answer each through the server. On a 24 GB M4 Pro (9 December
+2026, other apps holding 4.6 GB): Qwen4-35B-A3B's build passed the eight it has room for (a fact continued, a sum, a
+timetable thought through, a tool called and its result used, an answer in a JSON schema, a stream equal to the reply,
+code that ran, no traceback), at 23 to 66 tokens/s, and its four requests at once took the Mac to 4% of its memory
+free, where the test stops the server; the 27B (15.0 GB of weights, loaded in 13 s) answered the same seven questions and
+four at once in its best run, at 13 to 15 tokens/s for the longer replies, then went to 3% free reading 5,250 tokens
+(4% reading 1,390) and was stopped; in other runs it wrote 1 to 3 tokens/s and was stopped at four at once: with under
+5 GB left beside it, that Mac holds it and no more. The two tests that need room are skipped where under 6 GB is left. The server's memory
+guard counts the GPU's limit, not what the Mac's other apps hold, which is why the test watches the Mac itself.
+
+**The release and the build** (`convert_qwen38.py`). The release is 185.5 GB in 131 files. Its experts are a tensor
+each (73,728 of them; a projection's 512 in one file, a layer's across two) of 8-bit floats (FP8 E4M3: a sign, four bits of exponent, three of
+mantissa) with a scale for each block of 128 x 128 (`weight_scale_inv`: the weight is the byte's value times it,
+checked on bytes of the release: scales near 1.3e-4, values to 448); the n-gram table is 8-bit floats with one scale
+(`weight_scale`); everything else is bfloat16 under Qwen4-35B-A3B's names. The converter reads the files' headers
+itself (MLX does not load 8-bit floats), decodes and quantizes 32 experts at a time, stacks a layer's 512 once the
+last has come (what a later file needs of an earlier one is saved beside the outputs, so a stopped conversion
+resumes), refuses weights whose size says the scale was applied the wrong way round, and at the end a release that
+left a layer without one of its experts' three projections. The bits are two choices: the experts' and the shared
+experts' (`--expert-bits`), and the other large layers', which are the gated delta layers' and attention's
+projections (`--bits`); the rest is Qwen4-35B-A3B's recipe. On a Mac with 256 GB of memory or more both default to
+8, the release's own width (136 GB of weights); on others to 4 (73 GB). What each buys and costs is under "On the
+release's own files". It says what it will write and stops before the first download if the disk has no room for it.
+The hub's listing it downloads by was read as it reads it: 131 weight files, 185.52 GB, each with its sha256. The n-gram
+table is not converted at all: `ngram.f8` is the release's bytes, and `NgramTable` reads a row as its bytes' values
+times the scale in `config.json`, exactly. On a Mac whose memory is four times the table (51 GB) a thread reads the
+file through once when the model loads, so its rows come from the file cache.
+
+**The same computation.** In transformers this model's classes (`qwen4_exp`) are the ones Qwen4-35B-A3B's inherit
+unchanged (`class Qwen4MoeTextModel(Qwen4ExpTextModel): pass`; the two generated model files differ in docstrings
+and one pattern for ignored keys), so the code here that was checked on Qwen4-35B-A3B's real weights is this model's
+too, at other sizes. Its config has Qwen4-35B-A3B's keys, every one, with other sizes in 14 of them.
+
+**On the release's own files** (7 December 2026; the small files and files 2, 3 and 5 of 131, 4.4 GB, fetched by
+the converter's own download with each file's sha256 checked, 40 s a file):
+
+- *The tokenizer and the chat template.* The vocabulary, the merges and the 33 special tokens are Qwen4-35B-A3B's,
+  id for id; the tokenizer normalizes text to NFC first, which Qwen4-35B-A3B's does not (44 of 46 texts, 306,842
+  tokens, gave the same ids; the two written with combining accents gave the ids of their composed forms). The
+  build carries the release's files, so it tokenizes as the release does. The template is not Qwen4-35B-A3B's: it
+  takes the efforts xhigh (its default), medium and low and raises on any other, opens a think block in the prompt,
+  and writes calls as `<tool_call><function=...>`. Through the server's own code it is read as `qwen_xml` calls with
+  thinking open; a request's effort goes to the nearest the template takes (none, minimal and low to low, high and
+  max to xhigh; thinking off closes the block empty); prompts with a system message, tools, a call and its result
+  render and tokenize back to their text. The server itself, on a full-size stand-in carrying these files, answered
+  29 requests with no error: each effort from none to max (prompts of 28, 52, 26 and 64 tokens for off, low, medium
+  and xhigh with a short system message), thinking switched by the template's own flag, tools with and without
+  thinking, a call and its result in the history, an answer in JSON, text that is not NFC, streams whose thoughts
+  come as reasoning and whose answers as content, Anthropic's and Ollama's APIs, four requests at once.
+- *The names.* The model made from the release's own config has 1,211 parameters and its drafting head 32: the
+  release's index, its 151,756 language tensors under the build's names, has exactly those, none more or fewer.
+- *The converter.* Three files in 10 s on an M4 Pro (so the download is the conversion's time). The experts' bytes
+  decode as the format's rule says (checked on experts 0, 255 and 511 of each projection, with the rule written out
+  separately from the converter's table); their weights have an RMS of 0.012 to 0.014; no byte of an expert or of
+  the table is one of the two that are not numbers. The 11 tensors kept as stored are the release's values exactly,
+  the two parts of the n-gram table are its bytes (the scale 1.993e-4, a decoded RMS of 0.0075, no empty row) and
+  `NgramTable` reads their rows as bytes times scale. A conversion stopped after its first file and run again wrote
+  the same files, byte for byte.
+- *A whole layer of real weights.* Those files hold all of layer 0's experts half and all of layer 1's gated delta
+  half, 63 arrays that make one whole decoder layer. Loaded as the build, every part took its fast path
+  (`FusedQwen4Layer`, the experts', the gated delta layer's and both hyper-connections' kernels). On random streams,
+  a 6-token pass and 18 single steps: the kernels in bfloat16 are within 3% of the build's own modules in what the
+  layer adds to the streams (bfloat16 beside float32 in the modules alone is 4%: the streams' own rounding).
+- *What the bits cost.* The same modules with the release's weights (experts decoded from their bytes, the rest as
+  stored), in float32, on the same inputs:
+
+  | | Gated delta layer's output | Experts' output | Experts' weights |
+  |---|---|---|---|
+  | 8 bits | 1.6% | 6.1% | 0.8% |
+  | 4 bits | 20.4% | 15.4% | 9.7% |
+  | 3 bits (experts) | | 30.0% | |
+
+  The 6.1% is the router: its 8-bit weights pick another tenth expert for 2.8% of a token's ten on random inputs,
+  whose scores are nearly level. Random inputs are a quantized weight's hardest case, and 4 bits is what
+  Qwen4-35B-A3B's build has for these layers (3 for two of its experts' projections, a weight error of 21%) while
+  writing right answers, so this does not say the 4-bit build writes worse text; it says which build is the model as
+  released. The stand-in's step on the M4 Pro is 26.8 ms with both at 4 bits, 30.8 with the experts at 8, 36.5 with
+  both at 8: hence 8 for both where memory is plentiful, and `--expert-bits 4 --bits 4` for speed. The experts at 8
+  with the rest at 4 pays for the smaller of the two differences.
+
+**The stand-in** (`qwen38_standin.py`). The release's files, tensor names, shapes and number formats with random
+weights and as few experts a layer as asked. Made at the model's size it has the release's 151,756 language tensors
+exactly, by name, type and shape (`tests/data/qwen38_release_tensors.txt` is the release's, from its files' headers;
+a test compares them). A token's step reads the 10 experts a layer it picks, whichever they
+are, so a stand-in with 32 experts a layer does a step's work and reads a step's bytes in 8 GB. It is what the
+converter's test converts (a small one), and what times a Mac without the weights. Its prompts are a best case: a
+prompt of the real model reads up to 512 experts a layer where the stand-in has 32. What 32 experts cannot show was
+checked on a stand-in of 4 layers with all 512 of the real size: the converter stacks a layer's 512 from its two
+files, the routing kernel picks exactly the 10 largest of its 512 logits for 1 to 16 rows, the expert kernels read
+the first, middle and last experts of the 0.84 GB tensors as their dequantized weights (to 0.4%), and a prompt reads
+at three quarters of the 32-expert stand-in's speed. The n-gram table is read at its real size in a test (a sparse
+51.2 GB file, rows past 2^35 bytes, the release's own hashing numbers).
+
+**The 8-bit build at the model's own sizes.** The default build on a Mac with 256 GB or more has every large layer
+at 8 bits, where a layer's stacked experts are tensors of 0.84 GB and, joined for the first kernel, 1.68 GB: the
+largest arrays a step reads from. On a stand-in of 2 layers with all 512 experts of the real size at 8 bits: the
+expert kernels read experts 0 to 511 as their dequantized weights, to 0.4% in the first product and 0.25% in the
+second, for 1, 2, 8 and 16 rows; a layer's experts half through the kernels is within 4 to 5% of the modules in
+bfloat16 (the streams' rounding) for every row whose router has a clear tenth expert, over rows that picked all 512;
+loading takes 1.2 times the build's size at its peak for those 2 layers, which is one layer's experts being joined
+(1.6 GB), not a share of the whole, so the 136 GB build needs about 138 GB while it loads. On a stand-in of 24
+layers at 8 bits carrying the release's tokenizer the server answered the 29 requests above again, six forced tool
+calls at once all parsed, and `locals run`'s agents ran their tool loops three at a time with each agent's earlier
+conversation taken from the prompt cache (the weights are random, so they solved nothing).
+
+**Kernels for these sizes.** Three of Qwen4-35B-A3B's kernels split their work by sizes this model does not have,
+and each fell back to MLX's own operations without saying so (and with them the replayed step below, which needs
+the kernels). The stand-in's step on the M4 Pro is 28.3 ms that way and 26.5 with what follows; a pass of four
+tokens 60.5 and 58.6; the stand-in with a third of the work, which stands for a faster GPU, 16.3 to 17.7 ms and 12.8:
+
+- the experts' first kernel gave a lane a group of 64 inputs, 32 lanes for 2,048; 2,560 is 40 groups. `_UP_WIDE_SRC`
+  (moe.py) gives a lane `D / 256` chunks of 8 inputs in a row, whichever groups they are in.
+- their second took a number of groups that is a power of two; 640 hidden units are 10. `_DOWN_WIDE_SRC` gives a row
+  16 lanes of 5 chunks.
+- the hyper-connection's second product gave a stream's 8 lanes a whole number of groups each; a rank of 320 is 5.
+  `_UPMIX_ANY` (qwen4_fast.py) shares a row's 80 words among them.
+
+Other models' calls do not reach them (`experts_fit(wide=True)` is Qwen4's), and Qwen4-35B-A3B keeps the kernels it
+had. Each is checked against the same quantized weights in float32 (`tests/test_qwen38.py`).
+
+**A step's fixed cost.** A token's step is 2,100 operations (543 of this file's kernels, 291 quantized products, the
+rest small). On an M4 Pro making them took Python 5 ms and launching them takes MLX 6 to 7; the GPU's own work for
+this model is longer there (a step is 26 ms), so the fixed 10 ms mostly hides behind it. On a GPU three times as fast
+it does not: a stand-in with the same layers and a third of the work a layer (so the same operations, each a third
+as long) steps in 12 to 13 ms on the M4 Pro, and one with almost no work in 9 to 10. That fixed cost, on a Mac Studio's
+slower cores, is what bounds one request's speed there, whatever the GPU. Two things follow in the code:
+
+- `FusedLayer._replayed`: for up to 16 rows a gated delta layer's whole step is one function of (streams, its two
+  states) that MLX traces once and replays (`mx.compile`), as is the half of an attention layer after its attention.
+  The same kernels on the same weights, so the same numbers (a test compares the bits). Python's share fell from
+  4.8 to 2.3 ms a step. `LOCALS_QWEN4_COMPILE=0` turns it off.
+- `calibrate`: on a GPU other than the M4 Pro's the model takes a second or two when it loads to measure, on made-up
+  tokens, how often the layers should be handed to the GPU (every layer where the GPU is the limit, less often where
+  the calls themselves are), what a token more in a pass costs and what a draft of the head's costs, and sets the
+  head's depth and the probability its drafts stop at from them (a draft is worth making while the head gives it more
+  than it costs: the M4 Pro's 0.3 + 0.2 gave the 0.6 that was best there). `LOCALS_QWEN4_CALIBRATE=0` keeps the
+  constants.
+- `_GROUPKEY`: the indexer's key of each group of four tokens that ends in a pass (the mean of its raw keys, their
+  norm, rotary positions) is one kernel where the module made 50 operations a layer, every fourth step and in every
+  pass of four; a pass's mask for one text is four operations (`FusedAttention._plain`). A pass of 4 tokens made
+  3,505 operations and makes 2,593: with almost no work a layer it took 1.5 steps and takes 1.15. Qwen4-35B-A3B's
+  passes of 4 and 8 tokens went from 28.9 and 46.3 ms to 28.2 and 44.6, its text unchanged.
+
+The shared expert can also be a slot of the routed experts' kernels (`LOCALS_QWEN4_SHARED_SLOT=1`, where it is
+quantized as they are: 1,845 operations a step for 2,085). Off by default: on the M4 Pro it was 0.5 ms of a step with
+almost no work a layer, nothing with a third of the work, and 0.2 ms more with all of it.
+
+**Checked on the stand-in through the server** (4-bit, an M4 Pro): requests alone, streamed, sampled, with tools,
+four at once (128 tokens in 2.6 s), a 4,170-token system prompt read once (13.4 s) and then taken from the prompt
+cache (0.7 s for the next question, past the attention's budget of 2,048 tokens), the drafting head tried and its
+unsure drafts dropped; 13 requests, no errors, also with the settings measured at load; a 32,263-token prompt read
+at 250 tokens/s and reused from the cache. In float32 at the model's sizes, a text read by passes of four tokens of
+which three are taken back each time (a rejected draft) gives the logits of the text read a token at a time, to the
+last digit printed, for 40 steps. A token's step is 26.7 ms at
+1,000 tokens and 27.8 at 6,000. With the experts at 8 bits a step is 30.8 ms, with every large layer at 8 bits
+36.5; every layer on its fast path in each.
+
+**What to run on the Mac** (`qwen38_check.py`): the stand-in (at the bits the converter would give that Mac's build,
+or `--expert-bits` and `--bits`: run both widths to see what 8 bits cost there) or a build, loaded as the server
+loads it; the report
+says the chip, the step and passes of 2 to 8 tokens, the CPU's share of a step (making the operations, handing them
+over), what `calibrate` chose, each layer's path (and exits nonzero if one is off the fast path), and for a real
+build a fact and a little code in the model's words.
+
+Not done: a run of the whole model on its real weights (so the text it writes is not checked, nor either build's
+quality on a task; 128 of the 131 files have not been read, though their headers have, and the converter treats
+each as it did the three); anything on an M3 Ultra; the vision tower. The n-gram table's order of parts is
+Qwen4-35B-A3B's because the code that reads it is.
+
 ## Quantized matmul routing (`kernels.py`)
 
 **Why.** MLX's quantized matrix-vector kernel runs one input row per threadgroup, so M rows read the weights M times. From M >= 6 (measured on an M2 Pro, for large matrices), MLX switches to a 32-row tiled kernel instead (`kernels.py`). With BM = 32 and a 2 x 2 simdgroup layout, a pass over 6 to 32 tokens costs as much as 32 rows (`mma_kernel.py`). Both kernels waste work at small M. Small M is the common case in Locals: forced spans and small decode batches.
@@ -1059,6 +1252,10 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_QWEN4_DRAFT` | `1` | `0`: Qwen4 without its drafting head (`qwen4_fast.bind_draft`) |
 | `LOCALS_QWEN4_DRAFT_MIN_P` | `0.6` | A round of Qwen4's drafts stops at the draft that takes the head's probability of them together to this or less |
 | `LOCALS_QWEN4_DRAFT_DEPTH` | `2` | Most tokens Qwen4's head drafts a round |
+| `LOCALS_QWEN4_SHARED_SLOT` | `0` | `1`: a block's shared expert is a slot of its routed experts' kernels, where it is quantized as they are |
+| `LOCALS_QWEN4_COMPILE` | `1` | `0`: Qwen4's layers build a few rows' step in Python each time, not replayed by MLX |
+| `LOCALS_QWEN4_CALIBRATE` | (auto) | `0`: keep the M4 Pro's constants on any GPU; `1`: measure them when the model loads, on any GPU |
+| `LOCALS_QWEN4_NGRAM_WARM` | (auto) | `1`/`0`: read the n-gram table into the file cache when the model loads, or never (auto: where memory is four times the table) |
 
 ## Code switches
 

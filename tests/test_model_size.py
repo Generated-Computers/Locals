@@ -87,6 +87,107 @@ def test_ollamas_names_for_the_models():
     assert d.model_id("llama3.2:3b") == "llama3.2:3b"  # not one of these: as given (and refused with a reason)
 
 
+def test_qwen38_is_the_model_the_mac_holds(monkeypatch, tmp_path):
+    """"qwen3.8" is Qwen3.8-Flash-Next's build on a Mac with 128 GB or more (at the release's 8 bits from 256 GB,
+    as the converter chooses) and Qwen3.8-27B at 4 bits on a smaller one; each has a name of its own on any Mac."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    small = d.MODELS["qwen3.8-27b"]
+    for gb, want in ((16, small), (24, small), (64, small), (96, small), (128, "Qwen3.8-Flash-Next-MLX-4bit"),
+                     (192, "Qwen3.8-Flash-Next-MLX-4bit"), (256, "Qwen3.8-Flash-Next-MLX-8bit"), (512, "Qwen3.8-Flash-Next-MLX-8bit")):
+        monkeypatch.setattr(d, "memory_gb", lambda gb=gb: float(gb))
+        got = d.model_id("qwen3.8")
+        assert got == (want if want == small else str(tmp_path / "models" / want)), (gb, got)
+        assert d.model_id("Qwen3.8") == got and d.model_id("qwen3.8-27b") == d.model_id("qwen3.8:27b") == small
+        assert d.model_id("qwen3.8-flash") == d.flash_build() and d.is_flash_build(d.model_id("qwen3.8-flash"))
+        assert d.is_flash_build(got) == (gb >= 128) and not d.flash_ready(got)
+    # the converter's own choice of bits and folder name, which the table repeats without importing MLX
+    from locals import convert_qwen38 as c
+
+    for gb in (24, 128, 256, 512):
+        assert d.flash_build(gb) == str(tmp_path / "models" / c.folder_name(*c.defaults(gb * 2**30)))
+        assert d.flash_bits(d.flash_build(gb)) == c.defaults(gb * 2**30)
+    assert d.flash_bits("~/models/Qwen3.8-Flash-Next-MLX-mixed-8-4bit") == (8, 4) and d.flash_bits(small) is None
+    # a build of other bits made by hand, whole, is the one used until the Mac's own is made
+    fast = tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-4bit"
+    fast.mkdir(parents=True)
+    assert d.flash_build(512).endswith("-8bit")  # (no config yet: a conversion that was stopped)
+    (fast / "config.json").write_text("{}")
+    assert d.flash_build(512) == str(fast) and d.flash_ready(fast)
+    (tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-8bit").mkdir()
+    (tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-8bit" / "config.json").write_text("{}")
+    assert d.flash_build(512).endswith("-8bit")
+    assert d.short_name(small) == "qwen3.8-27b" and "qwen3.8" in d.MODEL_HELP
+
+
+def test_flash_next_is_made_on_first_use_where_it_fits(monkeypatch, tmp_path, capsys):
+    """On a Mac that holds it, the first command that names it runs the converter (a process of its own, the folder
+    and bits the name says); a whole build is left alone; a Mac too small is told what "qwen3.8" is there."""
+    import pytest
+
+    import locals.app as app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("LOCALS_IGNORE_MEMORY", raising=False)
+    monkeypatch.setattr(app, "_load_saved", lambda: {})
+    ran = []
+
+    def run(cmd, **kw):
+        ran.append(cmd)
+        out = tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-8bit"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "config.json").write_text("{}")
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(app.subprocess, "run", run)
+    monkeypatch.setattr(d, "memory_gb", lambda: 512.0)
+    model = d.model_id("qwen3.8")
+    app.fetch_model(model)
+    assert len(ran) == 1 and ran[0][1:4] == ["-m", "locals.convert_qwen38", "--out"] and ran[0][4] == model
+    assert ran[0][5:] == ["--expert-bits", "8", "--bits", "8"] and "185.5 GB" in capsys.readouterr().out
+    monkeypatch.setattr(d, "too_big", lambda m, remote=False: None)
+    monkeypatch.setattr(d, "gguf_hint", lambda m, remote=True: None)
+    app.fetch_model(model)  # made: nothing runs
+    assert len(ran) == 1
+    monkeypatch.setattr(app.subprocess, "run", lambda cmd, **kw: type("R", (), {"returncode": 1})())
+    with pytest.raises(SystemExit) as e:  # the converter refused (no disk): its own words are above this line
+        app.fetch_model(str(tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-4bit"))
+    assert "qwen3.8-27b" in str(e.value)
+    monkeypatch.setattr(d, "memory_gb", lambda: 24.0)
+    monkeypatch.setattr(d, "gpu_limit_gb", lambda: 20.0)
+    assert d.model_id("qwen3.8") == d.MODELS["qwen3.8-27b"]
+    with pytest.raises(SystemExit) as e:  # (a build not made: one that is there is measured like any folder)
+        app.check_model(str(tmp_path / "models" / "Qwen3.8-Flash-Next-MLX-mixed-8-4bit"))
+    assert "128 GB" in str(e.value) and "24 GB" in str(e.value) and "qwen3.8-27b" in str(e.value)
+
+
+def test_flash_next_refused_names_the_27b_only_where_it_fits(monkeypatch):
+    """A Mac under 128 GB that asks for Flash-Next is told what to use instead: Qwen3.8-27B where its 15 GB of weights
+    fit, with the GPU's limit to raise first where that is what it takes, and the Mac's own default where they do
+    not (a 16 GB Mac was sent to "--model qwen3.8", which refused it again)."""
+    monkeypatch.delenv("LOCALS_IGNORE_MEMORY", raising=False)
+    build = "~/models/Qwen3.8-Flash-Next-MLX-4bit"
+
+    def said(gb, limit):
+        monkeypatch.setattr(d, "memory_gb", lambda: gb)
+        monkeypatch.setattr(d, "gpu_limit_gb", lambda: limit)
+        return d.flash_refused(build)
+
+    fits = said(32.0, 21.3)
+    assert "this Mac has 32 GB" in fits and "--model qwen3.8 is Qwen3.8-27B at 4 bits (15 GB of weights)" in fits
+    assert fits.endswith("which is also --model qwen3.8-27b.")
+    raised = said(24.0, 16.0)  # macOS's default on 24 GB: 15 + 2 GB do not fit under 16, and do once it is raised
+    assert "qwen3.8-27b" in raised and "once the GPU may use more" in raised and d.wired_limit_hint(15.0) == 18 * 1024
+    assert said(24.0, 20.0).endswith("which is also --model qwen3.8-27b.")
+    for gb, limit in ((16.0, 10.7), (8.0, 5.3), (18.0, 12.0)):
+        small = said(gb, limit)
+        assert "does not fit this one either" in small and "--model qwen3.8" not in small and "qwen3.8-27b" not in small
+        assert small.endswith(f"--model {d.short_name(d.DEFAULT_MODEL)} does.")
+    assert "16 GB of weights" not in fits + raised + small
+    assert said(128.0, 96.0) is None and said(512.0, 384.0) is None
+    monkeypatch.setenv("LOCALS_IGNORE_MEMORY", "1")
+    assert said(16.0, 10.7) is None
+
+
 def test_an_ollama_name_is_pointed_at_its_mlx_version(monkeypatch):
     """An Ollama name locals does not know failed with "Repo id must use alphanumeric chars" (its download)."""
     import huggingface_hub

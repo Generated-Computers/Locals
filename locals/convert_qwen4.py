@@ -121,18 +121,20 @@ CHUNK = 16 << 20
 _SHA: dict = {}
 
 
-def _sizes() -> dict:
-    """(size, sha256) of the release's large files, from the hub."""
-    if not _SHA:
+def _sizes(repo=None, rev=None) -> dict:
+    """(size, sha256) of a release's large files, from the hub (this model's; convert_qwen38.py names its own)."""
+    repo, rev = repo or REPO, rev or REV
+    if (repo, rev) not in _SHA:
         from huggingface_hub import HfApi
 
-        for s in HfApi().model_info(REPO, revision=REV, files_metadata=True).siblings:
+        found = _SHA[(repo, rev)] = {}
+        for s in HfApi().model_info(repo, revision=rev, files_metadata=True).siblings:
             if s.lfs is not None:
-                _SHA[s.rfilename] = (s.size, s.lfs.sha256 if hasattr(s.lfs, "sha256") else s.lfs["sha256"])
-    return _SHA
+                found[s.rfilename] = (s.size, s.lfs.sha256 if hasattr(s.lfs, "sha256") else s.lfs["sha256"])
+    return _SHA[(repo, rev)]
 
 
-def fetch(fname, staging):
+def fetch(fname, staging, repo=None, rev=None):
     """A file of the release in ``staging``: a small one through the hub's client, a weight file in PARTS ranges at
     once, each resumed where it stopped, and checked against the hub's sha256."""
     import hashlib
@@ -140,18 +142,19 @@ def fetch(fname, staging):
 
     from huggingface_hub import hf_hub_url
 
+    repo, rev = repo or REPO, rev or REV
     if not fname.endswith(".safetensors"):
         for attempt in range(8):
             try:
-                return hf_hub_download(REPO, fname, revision=REV, local_dir=staging)
+                return hf_hub_download(repo, fname, revision=rev, local_dir=staging)
             except Exception as e:  # network hiccups
                 print(f"download {fname} failed ({e!r}); retry {attempt + 1}", flush=True)
                 time.sleep(15 * (attempt + 1))
         raise RuntimeError(f"could not download {fname}")
-    size, sha = _sizes()[fname]
+    size, sha = _sizes(repo, rev)[fname]
     path = Path(staging) / fname
     path.parent.mkdir(parents=True, exist_ok=True)
-    url = hf_hub_url(REPO, fname, revision=REV)
+    url = hf_hub_url(repo, fname, revision=rev)
     # Chunks of 16 MB taken from a queue by PARTS connections; one that falls under 0.4 MB/s is dropped and its
     # chunk goes back (connections to the hub's CDN ran from 0.1 to 17 MB/s at once, and with a fixed range each
     # the slowest set the file's time).

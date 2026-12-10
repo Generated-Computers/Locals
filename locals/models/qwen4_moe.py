@@ -358,6 +358,17 @@ class Attention(Qwen3NextAttention):
         return out.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
 
+def e4m3_values() -> np.ndarray:
+    """The float32 each byte of an 8-bit float stands for (FP8 E4M3: a sign, 4 bits of exponent biased by 7, 3 of
+    mantissa; no infinities, 0x7f and 0xff are not numbers), as Qwen3.8-Flash-Next's release stores its experts and
+    its n-gram table."""
+    b = np.arange(256)
+    e, m = (b >> 3) & 15, (b & 7).astype(np.float64)
+    v = np.where(e == 0, m * 2.0 ** -9, (1 + m / 8) * 2.0 ** (e - 7.0))
+    v[(e == 15) & (m == 7)] = np.nan
+    return np.where(b >> 7 == 1, -v, v).astype(np.float32)
+
+
 class NgramTable:
     """The build's n-gram rows on the disk: ``rows(ids)`` gives float32 rows for int ids of any shape.
 
@@ -371,13 +382,56 @@ class NgramTable:
     def __init__(self, folder, spec: dict):
         folder = Path(folder)
         self.dim = int(spec["dim"])
-        self.fd, self.scales_fd = os.open(folder / spec["file"], os.O_RDONLY), os.open(folder / spec["scales"], os.O_RDONLY)
+        self.fd = os.open(folder / spec["file"], os.O_RDONLY)
+        # (Qwen3.8-Flash-Next's build, convert_qwen38.py: the release's own 8-bit floats, one scale for the table)
+        self.codes = e4m3_values() * np.float32(spec["scale"]) if spec.get("format") == "e4m3" else None
+        self.scales_fd = None if self.codes is not None else os.open(folder / spec["scales"], os.O_RDONLY)
         self.seen: dict = {}
         self.pool = None
+        self._warm(folder / spec["file"])
+
+    def _warm(self, path) -> None:
+        """Where the Mac's memory is at least four times the table (a 51 GB table on a 512 GB Mac; never the 24 GB
+        Mac the first build was made for), a thread reads the file through once, so its rows are in the system's
+        file cache before a text asks for them. LOCALS_QWEN4_NGRAM_WARM=0 or 1 says so either way."""
+        size = os.path.getsize(path)
+        want = os.environ.get("LOCALS_QWEN4_NGRAM_WARM")
+        if want == "0" or (want != "1" and 4 * size > os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")):
+            return
+
+        def read() -> None:
+            fd, buf, at = os.open(path, os.O_RDONLY), bytearray(64 << 20), 0
+            try:
+                while (got := os.preadv(fd, [buf], at)) > 0:
+                    at += got
+            finally:
+                os.close(fd)
+
+        import threading
+
+        threading.Thread(target=read, daemon=True, name="ngram-warm").start()
 
     def _read(self, ids: np.ndarray) -> np.ndarray:
-        """Rows ``ids`` (n,) of the file, (n, dim) float32: each an int8 row times its float16 scale."""
+        """Rows ``ids`` (n,) of the file, (n, dim) float32: each an int8 row times its float16 scale (or, with
+        ``codes``, each byte the float it stands for)."""
         n, D, w = ids.size, self.dim, min(self.WORKERS, ids.size)
+        if self.codes is not None:
+            raw, where = np.empty((n, D), np.uint8), ids.tolist()
+
+            def take(lo: int) -> None:
+                for i in range(lo, n, w):
+                    if os.preadv(self.fd, [raw[i]], where[i] * D) != D:
+                        raise OSError("the n-gram table ends before row %d" % where[i])
+
+            if w <= 1:
+                take(0)
+            else:
+                if self.pool is None:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    self.pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="ngram")
+                list(self.pool.map(take, range(w)))
+            return self.codes[raw]
         rows, scales, where = np.empty((n, D), np.int8), np.empty((n,), np.float16), ids.tolist()
 
         def read(lo: int) -> None:
@@ -564,12 +618,13 @@ class Body(nn.Module):
         h = self.embed_tokens(inputs)
         streams = mx.concatenate([h] * self.args.hc_count, axis=-1)
         at = 0
-        for layer, two in zip(self.layers, self.extras()):
+        every = int(self.hand_over)  # (True: every layer; n: every n-th, qwen4_fast.calibrate's choice on another GPU)
+        for i, (layer, two) in enumerate(zip(self.layers, self.extras())):
             own = cache[at] if cache is not None else None
             extra = cache[at + 1] if cache is not None and two else None
             at += 2 if two else 1
             streams = layer(streams, inputs, own, extra)
-            if self.hand_over:
+            if every and (i + 1) % every == 0:
                 mx.async_eval(streams)
         draft = getattr(self, "draft", None)  # (the drafting head, once it is the model's: Draft.bind)
         if draft is not None and cache is not None and len(cache) >= at + draft.cache_entries:
