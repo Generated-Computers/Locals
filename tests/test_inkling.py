@@ -844,3 +844,72 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("case", [
+    (16, 3, 1024, 0, 16, 0),
+    (256, 4, 1024, 0, 256, 64),
+    (256, 8, 1024, 73, 210, 0),
+    (1030, 8, 1024, 17, 1030, 128),
+    (1200, 5, 0, 0, 1200, 0),
+])
+def test_attend_seq_mma_matches_reference(dtype, case):
+    """Multi-query split-K MMA FlashAttention matches reference across sliding/global, ring wrap, tail tiles, and gate offset."""
+    S, M, win, idx, count, gate_at = case
+    mx.random.seed(41 + S + M + win + idx)
+    H, HKV, HD, R = 12, 4, 128, 1024
+    q = (mx.random.normal((M, H, HD)) * 0.1).astype(dtype)
+    keys = (mx.random.normal((1, HKV, S, HD)) * 0.1).astype(dtype)
+    values = (mx.random.normal((1, HKV, S, HD)) * 0.1).astype(dtype)
+    bias = (mx.random.normal((M, H, R)) * 0.1).astype(dtype)
+    sinks = (mx.random.normal((M, H)) * 0.5).astype(dtype)
+    gate = (mx.random.normal((M, gate_at + H * HD + 32)) * 0.5).astype(dtype)
+    counts = mx.array([count], dtype=mx.int32)
+    scale = HD ** -0.5
+    got = inkling.attend_seq_mma(q, keys, values, bias, sinks, gate, idx, counts, scale, gate_at, win)
+    order = [(idx + i) % S for i in range(S)]
+    k_ord, v_ord = keys[:, :, order].astype(mx.float32), values[:, :, order].astype(mx.float32)
+    k_pos = mx.arange(S) - (S - count)
+    q_pos = mx.arange(count - M, count)
+    want = ink.attend(q.transpose(1, 0, 2)[None].astype(mx.float32), k_ord, v_ord,
+                      bias[None].astype(mx.float32), sinks[None].astype(mx.float32),
+                      scale=scale, window=win, q_pos=q_pos, k_pos=k_pos)
+    g = gate[:, gate_at : gate_at + H * HD].astype(mx.float32)
+    want = (want.reshape(M, -1) * mx.sigmoid(g)).astype(dtype)
+    mx.eval(got, want)
+    err = float(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max())
+    assert err <= (5e-3 if dtype == mx.bfloat16 else 2e-3), (case, dtype, err)
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("B", [1, 2, 4])
+def test_coalesced_splitk_attend_hd128_ring_and_zero_count(dtype, B):
+    """Coalesced load_f4_ split-K attend matches reference ink.attend at production HD=128 across wrapped rings,
+    ragged key counts (including count=0 sink-only singularity), and multi-row batches."""
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+    mx.random.seed(91 + B)
+    H, KV, hd, S, WIN, R = 24, 8, 128, 1600, 256, 256
+    q = mx.random.normal((B, H, hd)).astype(dtype)
+    keys = mx.random.normal((B, KV, S, hd)).astype(dtype)
+    values = mx.random.normal((B, KV, S, hd)).astype(dtype)
+    bias = mx.random.normal((B, H, R)).astype(dtype)
+    sinks = mx.random.normal((B, H)).astype(dtype)
+    gate = mx.random.normal((B, H * hd)).astype(dtype)
+    cnt_list = [1600, 0, 737, 19][:B]
+    counts = mx.array(cnt_list, dtype=mx.int32)
+    idx = 113
+    for win_cur, idx_cur in ((WIN, idx), (0, 0)):
+        got = inkling.attend(q, keys, values, bias, sinks, gate, idx_cur, counts, hd**-0.5, 0, win_cur, False)
+        mx.eval(got)
+        assert not bool(mx.isnan(got).any())
+        order = [(idx_cur + i) % S for i in range(S)]
+        f32 = lambda a: a.astype(mx.float32)
+        k_ord, v_ord = f32(keys[:, :, order]), f32(values[:, :, order])
+        k_pos = mx.stack([mx.arange(S) - (S - n) for n in cnt_list])
+        q_pos = mx.array([[n - 1] for n in cnt_list])
+        want = ink.attend(f32(q)[:, :, None], k_ord, v_ord, f32(bias)[:, None], f32(sinks)[:, None],
+                          scale=hd**-0.5, window=win_cur, q_pos=q_pos, k_pos=k_pos)
+        want = (want.reshape(B, -1).astype(dtype).astype(mx.float32) * mx.sigmoid(f32(gate))).astype(dtype)
+        tol = 1e-4 if dtype == mx.float32 else 2e-2
+        assert float(mx.abs(f32(got) - f32(want)).max()) <= tol * (1 + float(mx.abs(f32(want)).max()))
