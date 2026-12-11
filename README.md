@@ -618,6 +618,9 @@ the same long prompt many times, so Locals keeps a text prompt's state: a
 2,446-token prompt asked again starts after 0.08 s instead of 7.8 s, the
 same with another ending after 0.15 s, and a 7,561-token one after 5.3 s
 instead of 25.5 s. Contexts longer than that were not measured on this model.
+Against Inkling 2 Mini it predicts plain text a little better (2.5 to 6.7% lower
+loss on five kinds of text) and is no better at patterns shown by example;
+Inkling 2 Mini is the one with chat, tools and a draft model.
 [How Locals runs it](docs/runtime/README.md#inkling-2-mini-modelsinkling2_looppy-inklingpy),
 [its numbers](docs/benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb).
 

@@ -35,10 +35,19 @@
     256 tokens at temperature 0 after prompts of 300 to 590 tokens, tokens/s while all requests write: 34.8, 57.0,
     81.5 and 94.4 for 1, 2, 4 and 8 at once; mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4.
     Prompts: 300 to 315 tokens/s (mlx-lm 263 to 273). The build loads in 9 to 13 s once its files have been read.
+  - Against Inkling 2 Mini, both asked as a base model is (the same converter's builds, one sample of each kind):
+    the base model predicts plain text a little better, 2.305 against 2.383 nats a token on documentation, 1.123
+    against 1.152 on Python, 2.217 against 2.378 on a changelog, 0.431 against 0.442 on JSON and 1.209 against 1.245
+    on a manual page, and the post-trained one a conversation in its own chat format (2.331 against 2.365). Patterns
+    shown by example in raw text: 40 of 40 on both. Greedy continuations of a story, a function and a forum post:
+    plain text from both, the function token for token the same. So the base model is the better model of text and
+    0.64 GB smaller, and not better at the rest of what was tried; sampled text, long texts and other languages were
+    not tried.
   - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and contexts
-    past 7,561 tokens (a 24,000-token prompt took the Mac's free memory to 7% while it was read, and the run was
-    stopped; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at 226 tokens/s in November). The
-    build measured is a linked one; a whole build (without `--link`) has not been made from the real release.
+    past 7,561 tokens (a 24,000-token prompt and a 30,000-token one each took the Mac's free memory to 7% while
+    they were read, and the runs were stopped; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at
+    226 tokens/s in November). The build measured is a linked one; a whole build (without `--link`) has not been
+    made from the real release.
 
 - Zyphra's ZAYA1.5-8B-Diffusion runs in Locals: `--model zaya` (`models/zaya.py`, `zaya_fast.py`,
   `python -m locals.convert_zaya`; no mlx-lm release has the model). 8.8B parameters of which a token reads 1.3B: 40

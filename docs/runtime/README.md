@@ -832,8 +832,9 @@ model (lookup drafts still run). What is its own:
   had this property. `LOCALS_TEXT_CHECKPOINTS=0` reads text prompts whole.
 
 Through the server, 256 tokens at temperature 0, all requests writing: 34.8, 57.0, 81.5 and 94.4 tokens/s for 1, 2, 4
-and 8 at once, mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4
-([its numbers](../benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb)).
+and 8 at once, mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4. Against Inkling 2 Mini, the
+base model predicts plain text 2.5 to 6.7% better (five texts) and is no better at patterns shown by example or at
+continuing a text ([the numbers](../benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb)).
 
 Others' numbers for this model, none measured here: EXO Labs reported 210 tokens/s on a 96 GB M5 Ultra and 125 on a
 48 GB M5 Max for "an upcoming Apple Silicon inference engine, with DSpark" (posted on X; engine, quantization and

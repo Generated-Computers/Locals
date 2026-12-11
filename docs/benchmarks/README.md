@@ -757,8 +757,33 @@ and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's 
 | 7,561 tokens | | 25.5 s (296 tokens/s) | 5.3 s | 5.3 s |
 
 Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s). Not measured on this model:
-contexts past 7,561 tokens. A 24,000-token prompt took the Mac's free memory to 7% while it was read, and the run
-was stopped. Inkling 2 Mini's rows above (32k) are the same code on the other weights.
+contexts past 7,561 tokens. A 24,000-token prompt and a 30,000-token one each took the Mac's free memory to 7%
+while they were read, and the runs were stopped. Inkling 2 Mini's rows above (32k) are the same code on the other
+weights.
+
+**Against Inkling 2 Mini, asked as a base model is** (the two builds of the same converter, one loaded at a time,
+the same Mac; in short). How well each predicts a text: the mean loss of 668 tokens after 32 of context, in nats a
+token, one sample of each kind, from this repository's files and a manual page:
+
+| The text | Inkling 2 Mini Base | Inkling 2 Mini |
+|---|---|---|
+| Documentation (prose) | 2.305 | 2.383 |
+| Python code | 1.123 | 1.152 |
+| A changelog | 2.217 | 2.378 |
+| JSON (recorded requests) | 0.431 | 0.442 |
+| A manual page (rsync) | 1.209 | 1.245 |
+| A conversation written in Inkling 2 Mini's chat format | 2.365 | 2.331 |
+
+The base model predicts plain text a little better, by 2.5 to 6.7% of the loss on each of the five, and the post-trained
+one the text in its own chat format. That is where the base model is the better of the two: as a model of text
+(scoring a text, continuing a document), and it holds 0.64 GB less, having no draft model. It was not better at
+anything else tried. Patterns shown by example in raw text (capitals, antonyms, English to French, past tenses, and
+a made-up rule; six examples, eight questions each): 40 of 40 right on both, the right answer's probability 0.92 to
+0.99 on both. Greedy continuations of a story's opening, a function's signature and a forum post's subject line, 48
+tokens each: both wrote on in the text's own form with no chat marker, and the function's 48 tokens were the same on
+both. Inkling 2 Mini continues raw text too, and it alone has chat, tools and the draft model. Not tested: sampled
+text and its variety, long texts, other languages, and what the model card says of the base model's lack of
+post-training.
 
 ## 14. Alibaba's Qwen4-35B-A3B (M4 Pro, 24 GB)
 
