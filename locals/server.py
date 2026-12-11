@@ -199,6 +199,7 @@ class Server:
         self._sealed: Dict[str, bool] = {}  # engine -> whether replies with thinking off are kept from think tags
         self._seps: Dict[str, dict] = {}  # engine -> the newlines its template writes between calls, after </think>
         self._ckpt: Dict[str, bool] = {}  # engine -> whether the model's cache needs prompt snapshots
+        self._text_only: Dict[str, bool] = {}  # engine -> whether the model only continues text (Inkling 2 Mini Base)
         for e in preload or ():
             if e in self.engines:
                 self.service(e)
@@ -369,6 +370,14 @@ class Server:
             thinking = False
         svc = self.service(engine)
         tok = svc.tokenizer
+        if self._continues_text(engine):
+            # (Inkling 2 Mini Base only) no chat template in its release, and none made up here: a conversation in a
+            # format the model was never trained on would be answered as some text that happens to follow it
+            raise ValueError(
+                "this model continues text and takes no conversations: Inkling 2 Mini Base is the checkpoint before "
+                "post-training, and its release (thinkingmachines/Inkling-2-Mini-Base) has no chat template. Send the "
+                "text to continue to /v1/completions (Ollama's API: /api/generate with \"raw\": true); Inkling 2 Mini "
+                "(thinkingmachines/Inkling-2-Mini) is the model that answers messages.")
         self._cap_context()
         fmt, style = self.format_of(engine)
         if style in ("none", "switch"):
@@ -560,7 +569,8 @@ class Server:
         asked = _whole(req.get("max_tokens"), "max_tokens")
         max_tokens = asked if asked is not None and asked > 0 else 256
         max_tokens = max(1, min(max_tokens, self.max_tokens, limit - len(ids)))
-        return {"engine": engine, "thinking": False, "svc": svc, "prompt": ids, "checkpoints": [], "text": None, "tools": [],
+        return {"engine": engine, "thinking": False, "svc": svc, "prompt": ids, "checkpoints": self._text_checkpoints(engine, len(ids)),
+                "text": None, "tools": [],
                 "schema": None, "regex": None, "max_tokens": max_tokens, "model": model, "fmt": None, "stop": _stops(req),
                 "temp": _temperature(req), "sampling": _sampling(req), "ignore_eos": bool(req.get("ignore_eos")),
                 "include_usage": _include_usage(req)}
@@ -585,8 +595,9 @@ class Server:
         key = uuid.uuid4().hex[:8]
         self._active[key] = {"engine": p["engine"], "prompt_tokens": len(p["prompt"]), "tokens": 0, "started": time.time()}
         q: "queue.Queue[List[int]]" = queue.Queue()
+        more = {"checkpoints": p["checkpoints"]} if p.get("checkpoints") else {}  # (Inkling 2 only: _text_checkpoints)
         job = p["svc"].submit(p["prompt"], max_tokens=p["max_tokens"], on_token=q.put, temp=p.get("temp"),
-                              ignore_eos=p.get("ignore_eos", False), **p.get("sampling", {}))
+                              ignore_eos=p.get("ignore_eos", False), **p.get("sampling", {}), **more)
         toks: List[int] = []
         sent, stopped, last_emit = 0, None, time.perf_counter()
         last_probe = last_emit
@@ -697,6 +708,17 @@ class Server:
         fit = getattr(self, "_fit_limit", None)
         return min(self.context_for(engine), fit) if fit and engine == "locals" else self.context_for(engine)
 
+    def _continues_text(self, engine: str) -> bool:
+        """(Inkling 2 Mini Base only) Whether the model only continues text: an Inkling 2 whose tokenizer has no chat
+        template, as the release of the checkpoint before post-training. Its chat requests are refused with the
+        reason (``prepare``); every other model, with a template or without, is served as before."""
+        if engine not in self._text_only:
+            from . import formats
+
+            self._text_only[engine] = (_model_type(self.model_id) == "inkling2_loop"
+                                       and not formats.chat_template(self.service(engine).tokenizer))
+        return self._text_only[engine]
+
     def format_of(self, engine: str):
         """The tool-call format and thinking style of the model's chat template."""
         if engine not in self._fmt:
@@ -741,6 +763,31 @@ class Server:
             # a model that reads prompts slowly keeps shorter prefixes too (Inkling 2: locals/inkling.py)
             self._ckpt_least = {**getattr(self, "_ckpt_least", {}), engine: getattr(model, "checkpoint_tokens", None)}
         return self._ckpt[engine]
+
+    def _text_checkpoints(self, engine: str, n: int) -> List[tuple]:
+        """(Inkling 2 only) The prefixes of a raw prompt of ``n`` tokens kept for later requests, as a conversation's
+        are: a text has no messages to keep the state between, and the model's state cannot be cut back to a shorter
+        prefix (windows, convolutions), so a prompt asked again, or one that shares its start with the last, was read
+        whole each time, at 300 tokens/s (30,000 tokens: 100 s and more).
+
+        * the prompt's end: the same prompt asked again (another sample of a base model's continuation) or a longer
+          one that starts with it goes on from there;
+        * the last multiple of the model's ``text_checkpoint_tokens`` (2,048) before it: a prompt that shares only
+          its start (the same examples before another question, a document whose end was edited) is read from
+          there. It goes to the SSD as a conversation's prefix does, where a long text's state has to be: at 30,000
+          tokens it is larger than the prompt cache.
+
+        Nothing for a prompt under the model's ``checkpoint_tokens`` (cheaper read again), for another engine, or for
+        any other model: those have no ``text_checkpoint_tokens``, and their text requests keep no prefixes, as
+        before. LOCALS_TEXT_CHECKPOINTS=0 turns it off."""
+        if engine != "locals" or os.environ.get("LOCALS_TEXT_CHECKPOINTS", "1") == "0":
+            return []
+        model = getattr(getattr(self.service(engine), "_eng", None), "model", None)
+        every, end = getattr(model, "text_checkpoint_tokens", None), n - 1
+        if not every or end < (getattr(model, "checkpoint_tokens", None) or 1024):
+            return []
+        grid = (end - 1) // every * every
+        return ([(grid, "user")] if grid > 0 else []) + [(end, "shared")]
 
     _SESSION_MARKERS = ("<env>", "Working directory:", "Current Working Directory", "Current working directory",
                         "Workspace root folder:", "Today's date:", "Current date:", "<CURRENT_DATETIME>",
@@ -2120,6 +2167,14 @@ def _stop_which(text: str, stops: List[str]) -> Optional[str]:
     """The stop sequence that ends ``text`` first (None if none does)."""
     found = [(i, s) for s, i in ((s, text.find(s)) for s in stops) if i >= 0]
     return min(found)[1] if found else None
+
+
+def _model_type(model_id) -> str:
+    """``model_type`` of the config in a model's folder ("" for a model that is no folder, or has none)."""
+    try:
+        return str(json.loads((Path(str(model_id)).expanduser() / "config.json").read_text()).get("model_type") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 def native_context(model_id: str) -> Optional[int]:

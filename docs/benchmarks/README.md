@@ -733,6 +733,33 @@ A 96k-token prompt is refused at once: 64,512 tokens fit beside the weights on a
 second after the first token, the build without it in brackets): a file written through a tool 70.9 (73.7), a new
 file through a tool 60.6 (57.2), prose 34.7 (35.1). What the adapter does to the answers was not measured here.
 
+**Inkling 2 Mini Base** (`thinkingmachines/Inkling-2-Mini-Base`, the checkpoint before post-training; `--model
+inkling-base`, a build of 15.6 GB without a draft model, here one that links the release's file). The same Mac in
+December 2026: macOS 15.7, MLX 0.32.4, mlx-lm 0.32.2, the GPU's memory limit at 20,480 MB. Through the server's
+`/v1/completions`, each request a different prompt of 300 to 590 tokens of this repository's documentation and 256
+tokens at temperature 0; tokens per second while all the requests write (from the last one's first token to the
+first one's end):
+
+| Requests at once | mlx-lm's generator, the same build | Locals |
+|---|---|---|
+| 1 | 16.4 | 34.8 |
+| 2 | 30.9 | 57.0 |
+| 4 | 49.3 | 81.5 |
+| 8 | not run (with 4, the Mac had 9% of its memory free) | 94.4 |
+
+Counted from the first token of all, which takes in the time the later requests' prompts are read (on Locals the
+rows that write wait meanwhile): 50, 69 to 74 and 60 to 66 for Locals's 2, 4 and 8, and 28 and 42 for mlx-lm's 2
+and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's free memory: 9% at its lowest).
+
+| A text prompt | mlx-lm, nothing kept | Locals, nothing kept | Locals, the same prompt again | Locals, the same start and another ending |
+|---|---|---|---|---|
+| 2,446 tokens | 9.0 to 9.3 s (263 to 273 tokens/s), every time | 7.8 to 8.2 s (300 to 315 tokens/s) | 0.08 s | 0.15 s |
+| 7,561 tokens | | 25.5 s (296 tokens/s) | 5.3 s | 5.3 s |
+
+Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s). Not measured on this model:
+contexts past 7,561 tokens. A 24,000-token prompt took the Mac's free memory to 7% while it was read, and the run
+was stopped. Inkling 2 Mini's rows above (32k) are the same code on the other weights.
+
 ## 14. Alibaba's Qwen4-35B-A3B (M4 Pro, 24 GB)
 
 Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`: 35B, 3B read a token, text only here) in Locals's build

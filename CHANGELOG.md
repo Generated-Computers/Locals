@@ -2,6 +2,44 @@
 
 ## 0.2.3 (unreleased)
 
+- Thinking Machines' Inkling 2 Mini Base runs in Locals: `--model inkling-base` (`thinkingmachines/Inkling-2-Mini-Base`,
+  released 2026-12-11: Inkling 2 Mini before post-training). Its release has the same tensors as Inkling 2 Mini's,
+  name for name and shape for shape, with other values (the same bytes are only the vision tower's backbone, which
+  the build leaves out, the routers' biases and the experts' scale constants), the same tokenizer, no draft model and no chat template, and it ends a text with `<|endoftext|>`. So it runs on
+  Inkling 2 Mini's model code, kernels and engine as they are, and what is new is around them:
+  - The first command that names it makes its build with `python -m locals.convert_inkling --repo
+    thinkingmachines/Inkling-2-Mini-Base` (the 19.5 GB release into 15.6 GB, as Inkling 2 Mini's: experts as released
+    or 4-bit, attention, embedding and output layer 8-bit). The converter refuses to start on a disk without room for
+    both. `--link` (for either model) leaves the experts of layers 0 to 19, which a build holds as released anyway, in
+    the release's own file and links it: 4.1 GB beside a release that stays, instead of 15.6. The model takes those
+    tensors from the linked file under the release's names and reads nothing else of it; a linked build's weights
+    are a whole build's, tensor for tensor (a test on a small model), and its size on this Mac's GPU is counted from
+    what it uses of that file.
+  - It is asked for text: `/v1/completions`, and Ollama's `/api/generate` with `raw`. A chat request (OpenAI's,
+    Anthropic's, Ollama's) is refused with the reason, since the release has no chat template and Locals makes none
+    up. A prompt is encoded as it is: the model gives `<|begin_of_text|>` a probability under 0.0001 after
+    `<|endoftext|>`, and a text with it in front costs 2.07 nats a token where the text alone costs 2.02.
+  - A raw prompt keeps its prefixes, on Inkling 2 only (`server.Server._text_checkpoints`; Inkling 2 Mini's text
+    requests too). The model's state cannot be cut back to a shorter prefix, so a text prompt asked again, or one
+    that shares its start with the last, was read whole each time. Now its end is kept in the prompt cache and the
+    last multiple of 2,048 tokens before it also on the SSD, as a conversation's prefix is. On an M4 Pro with 24 GB:
+    a 2,446-token prompt asked again answers after 0.08 s (7.8 s before), the same prompt with another ending after
+    0.15 s (7.8 s), a 7,561-token prompt asked again after 5.3 s (25.5 s; from the multiple at 6,144, its end's copy
+    not fitting beside the weights there). A request that starts from a kept prefix computes what the request that
+    kept it computed, bit for bit, from the prompt cache or from the SSD. A prompt read to a kept prefix and on from
+    it is not bit for bit a prompt read whole: the first part goes through a single text's cache and the batch's
+    after it, the whole read through the batch's alone, and bfloat16 rounds the two arrangements differently (on the
+    real weights, the same 48 tokens fed to both: the same top token at 46 positions, 0.005 nats apart on average,
+    and the greedy texts part at the fifth token). `LOCALS_TEXT_CHECKPOINTS=0` reads every text prompt whole.
+  - Measured on that Mac (macOS 15.7, MLX 0.32.4, mlx-lm 0.32.2, the GPU's limit at 20,480 MB), through the server,
+    256 tokens at temperature 0 after prompts of 300 to 590 tokens, tokens/s while all requests write: 34.8, 57.0,
+    81.5 and 94.4 for 1, 2, 4 and 8 at once; mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4.
+    Prompts: 300 to 315 tokens/s (mlx-lm 263 to 273). The build loads in 9 to 13 s once its files have been read.
+  - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and contexts
+    past 7,561 tokens (a 24,000-token prompt took the Mac's free memory to 7% while it was read, and the run was
+    stopped; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at 226 tokens/s in November). The
+    build measured is a linked one; a whole build (without `--link`) has not been made from the real release.
+
 - Zyphra's ZAYA1.5-8B-Diffusion runs in Locals: `--model zaya` (`models/zaya.py`, `zaya_fast.py`,
   `python -m locals.convert_zaya`; no mlx-lm release has the model). 8.8B parameters of which a token reads 1.3B: 40
   layers of compressed convolutional attention (queries and keys from a convolution over the token and the two

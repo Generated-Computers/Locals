@@ -844,3 +844,247 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+# --- Inkling 2 Mini Base: the checkpoint before post-training (text to continue, no chat template, no draft model) ----
+
+def _release(m, path):
+    """The tensors of ``m`` (its experts quantized as the release's) in a file under the release's names: the experts'
+    bytes, their scales, and the two numbers their global scale is made of."""
+    out = {}
+    for k, v in tree_flatten(m.parameters()):
+        if k == "lm_head.weight":
+            out["model.llm.unembed.weight"] = v
+        elif ".mlp.experts." in k:
+            prefix, proj, kind = k.rsplit(".", 2)
+            name = f"model.llm.{prefix[len('model.language_model.'):]}.{'w13' if proj == 'gate_up_proj' else 'w2'}_weight"
+            if kind == "weight":
+                out[name] = v.view(mx.uint8)
+            elif kind == "scales":
+                out[name + "_scale"] = v
+            else:  # (the release's two numbers: amax times 2688 over the denominator)
+                out[name + "_amax"], out[name + "_outer_scale_denominator"] = v.reshape(-1), mx.array([ink.NVFP4_SCALE])
+        else:
+            if k.endswith("conv1d.weight"):
+                v = v.swapaxes(1, 2)
+            out["model.llm." + k[len("model.language_model."):]] = v
+    out["model.visual.backbone.weight"] = mx.zeros((4, 4))  # (the vision tower: left out)
+    mx.save_safetensors(str(path), out)
+
+
+def test_inkling_base_is_its_builds_folder(tmp_path, monkeypatch):
+    """``inkling-base`` is the folder its build is made in on first use; a build that links the release's file is
+    whole only while that file is where the link says."""
+    import json
+
+    from locals import defaults
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    build = defaults.inkling_base_build()
+    assert build == str(tmp_path / "models" / "Inkling-2-Mini-Base-MLX-nvfp4")
+    for name in ("inkling-base", "Inkling-2-Mini-Base", "inkling2-mini-base"):
+        assert defaults.model_id(name) == build
+    assert defaults.is_inkling_base_build(build) and not defaults.inkling_base_ready(build)
+    assert not defaults.is_inkling_base_build(str(tmp_path / "models" / "Inkling-2-Mini-MLX-nvfp4"))  # (Inkling 2 Mini's)
+    assert not defaults.is_inkling_base_build(defaults.MODELS["qwen3.5-4b"])
+    folder, release = tmp_path / "models" / "Inkling-2-Mini-Base-MLX-nvfp4", tmp_path / "release.safetensors"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps({"release_weights": {"file": defaults.INKLING_LINK, "bytes": 1000}}))
+    assert defaults.inkling_base_ready(build)
+    (folder / defaults.INKLING_LINK).symlink_to(release)
+    assert not defaults.inkling_base_ready(build)  # (the release deleted: the build is made again)
+    release.write_bytes(b"\0" * 5000)
+    (folder / "model-00001-of-00001.safetensors").write_bytes(b"\0" * 300)
+    assert defaults.inkling_base_ready(build)
+    assert abs(defaults.weights_gb(build) * 2**30 - 1300) < 1  # what it holds of the release's file, not the file
+
+
+def test_inkling_base_is_made_on_first_use(tmp_path, monkeypatch, capsys):
+    """The first command that names it makes the build with the converter, from the base model's release; a Mac
+    whose GPU cannot hold it is told so before the 19.5 GB download."""
+    import subprocess
+
+    from locals import app, defaults
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    build, ran = defaults.inkling_base_build(), []
+    monkeypatch.setattr(defaults, "gpu_limit_gb", lambda: 21.0)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    app.fetch_model(build)
+    assert ran[0][1:] == ["-m", "locals.convert_inkling", "--repo", "thinkingmachines/Inkling-2-Mini-Base", "--out", build]
+    assert "19.5 GB" in capsys.readouterr().out
+    monkeypatch.setattr(defaults, "gpu_limit_gb", lambda: 10.7)
+    monkeypatch.setattr(defaults, "memory_gb", lambda: 16.0)
+    with pytest.raises(SystemExit, match="14.5 GB of weights"):
+        app.fetch_model(build)
+    assert len(ran) == 1
+
+
+def test_a_build_that_links_the_release_holds_what_a_whole_one_does(tmp_path):
+    """``--link`` leaves the experts the build keeps as released in the release's file: the build's own files are the
+    rest, the model takes those experts from the linked file under the release's names and reads nothing else of it,
+    and its weights are the whole build's, tensor for tensor."""
+    import json
+
+    from mlx_lm.utils import load_model
+
+    from locals import convert_inkling as conv
+    from locals import defaults
+    from locals.models import register
+
+    register()
+    text = {**TEXT, "hidden_size": 64, "vocab_size": 128}
+    m = _model(experts="q")
+    src, whole, linked = tmp_path / "release", tmp_path / "whole", tmp_path / "linked"
+    src.mkdir()
+    _release(m, src / conv.WEIGHTS)
+    (src / "config.json").write_text(json.dumps({"model_type": "inkling2_loop", "text_config": {**text, "loop_config": LOOP},
+                                                 "vision_config": {}}))
+    log = []
+    conv.convert(src, whole, log=log.append, repo=conv.BASE_REPO)
+    conv.convert(src, linked, log=log.append, repo=conv.BASE_REPO, link=True)
+    assert (linked / conv.LINK).is_symlink() and not (whole / conv.LINK).exists()
+    used = json.loads((linked / "config.json").read_text())["release_weights"]
+    own = sum(f.stat().st_size for f in linked.glob("model-0*.safetensors"))
+    assert used["file"] == conv.LINK == defaults.INKLING_LINK and 0 < own < sum(f.stat().st_size for f in whole.glob("*.safetensors"))
+    assert abs(defaults.weights_gb(str(linked)) / defaults.weights_gb(str(whole)) - 1) < 0.02
+    assert "Inkling 2 Mini Base" in (linked / "README.md").read_text() and "has to stay" in (linked / "README.md").read_text()
+    a, _ = load_model(whole)
+    b, _ = load_model(linked)
+    pa, pb = dict(tree_flatten(a.parameters())), dict(tree_flatten(b.parameters()))
+    assert pa.keys() == pb.keys() and all(v.dtype == pb[k].dtype and bool(mx.array_equal(v, pb[k])) for k, v in pa.items())
+    assert type(b.layers[0].mlp.experts.down_proj).__name__ == type(a.layers[0].mlp.experts.down_proj).__name__ != "SwitchLinear"
+    toks = mx.random.randint(0, 120, (1, 12), key=mx.random.key(2))
+    assert bool(mx.array_equal(a(toks), b(toks)))
+    conv.convert(src, linked, log=log.append, repo=conv.BASE_REPO, link=True)  # (made again over itself)
+    c, _ = load_model(linked)
+    assert bool(mx.array_equal(a(toks), c(toks)))
+
+
+def test_the_base_models_build_asks_for_no_draft_model_and_for_the_disk(tmp_path, monkeypatch):
+    """The base model's release has no draft model, so none is downloaded for its build; and a disk that cannot take
+    the download and the build is told so before either, with what ``--link`` needs instead."""
+    import json
+    import shutil
+    from collections import namedtuple
+
+    import huggingface_hub
+
+    from locals import convert_inkling as conv
+
+    asked, made = [], []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda repo, local_dir, allow_patterns: asked.append((repo, allow_patterns)))
+    monkeypatch.setattr(conv, "convert", lambda *a, **k: made.append(k))
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(500e9, 400e9, 100e9))
+    src, out = tmp_path / "Inkling-2-Mini-Base", tmp_path / "build"
+    conv.main(["--repo", conv.BASE_REPO, "--src", str(src), "--out", str(out)])
+    assert asked == [(conv.BASE_REPO, conv.SMALL + [conv.WEIGHTS])] and made[-1]["repo"] == conv.BASE_REPO and not made[-1]["link"]
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(500e9, 480e9, 20e9))
+    with pytest.raises(SystemExit, match="needs 35 GB of disk.*--link"):
+        conv.main(["--repo", conv.BASE_REPO, "--src", str(src), "--out", str(out)])
+    with pytest.raises(SystemExit, match="needs 24 GB of disk"):
+        conv.main(["--repo", conv.BASE_REPO, "--src", str(src), "--out", str(out), "--link"])
+    src.mkdir()
+    (src / conv.WEIGHTS).write_bytes(b""), (src / "config.json").write_text(json.dumps({}))
+    conv.main(["--repo", conv.BASE_REPO, "--src", str(src), "--out", str(out), "--link"])  # (the release is there: 4 GB)
+    assert made[-1]["link"] and len(asked) == 1
+
+
+def test_a_base_model_is_asked_for_text_and_says_why_it_takes_no_messages(tmp_path):
+    """An Inkling 2 whose tokenizer has no chat template (the base model's release has none) continues text: a chat
+    request is refused with the reason, in words a client can show; a model with a template, and any other model
+    without one, is asked as before."""
+    import json
+    from types import SimpleNamespace
+
+    from locals.server import Server
+
+    def server(model_type, template):
+        folder = tmp_path / f"{model_type}-{bool(template)}"
+        folder.mkdir()
+        (folder / "config.json").write_text(json.dumps({"model_type": model_type}))
+        srv = Server.__new__(Server)
+        srv.model_id, srv.short, srv.thinking, srv._text_only, srv._sealed = str(folder), "m", False, {}, {}
+        tok = SimpleNamespace(chat_template=template)
+        srv.service = lambda engine: SimpleNamespace(tokenizer=tok)
+        return srv
+
+    base = server("inkling2_loop", None)
+    assert base._continues_text("locals")
+    with pytest.raises(ValueError, match="continues text.*no chat template.*/v1/completions"):
+        base.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert not server("inkling2_loop", "<|content_invoke_tool_json|>{{ messages }}")._continues_text("locals")
+    assert not server("qwen3_5", None)._continues_text("locals")
+
+
+def test_a_raw_prompt_keeps_prefixes_on_inkling_alone():
+    """A raw prompt's end and the last multiple of 2,048 tokens before it are kept on Inkling 2 (its state cannot be
+    cut back to a prefix, and it reads 300 tokens a second); a short prompt keeps none, and no other model does."""
+    from types import SimpleNamespace
+
+    from locals.server import Server
+
+    def server(model):
+        srv = Server.__new__(Server)
+        srv.service = lambda engine: SimpleNamespace(_eng=SimpleNamespace(model=model))
+        return srv
+
+    srv = server(_model(fused=True))
+    assert srv._text_checkpoints("locals", 100) == []  # (under the model's 192 tokens: cheaper read again)
+    assert srv._text_checkpoints("locals", 1000) == [(999, "shared")]
+    assert srv._text_checkpoints("locals", 2050) == [(2048, "user"), (2049, "shared")]
+    assert srv._text_checkpoints("locals", 2049) == [(2048, "shared")]  # (never the end twice)
+    assert srv._text_checkpoints("locals", 30001) == [(28672, "user"), (30000, "shared")]
+    assert srv._text_checkpoints("mlx", 30001) == []
+    assert server(_model())._text_checkpoints("locals", 30001) == []  # (a model without the hint: as before)
+    assert server(SimpleNamespace())._text_checkpoints("locals", 30001) == []
+
+
+def test_a_prompt_asked_again_or_with_another_end_starts_from_its_kept_prefix(tmp_path):
+    """With a raw prompt's prefixes kept, the same prompt again reads nothing and gives the reply it gave, a longer
+    one reads its own end, and one that shares only its start goes on from the kept multiple, which the SSD has."""
+    from locals import hybrid_batch
+    from locals.engine import Controller
+    from locals.hybrid_batch import DiskPromptCache, HybridBatchEngine
+    from locals.packed import Request
+
+    class Free(Controller):
+        eos_ids = [127]
+
+    class Tok:
+        eos_token_ids = [127]
+
+        def decode(self, ids):
+            return " ".join(map(str, ids))
+
+    m = _model(seed=12, experts="q", fused=True)
+    object.__setattr__(m, "disk_checkpoint_tokens", 16)
+    tokens = [int(t) for t in mx.random.randint(0, 120, (90,), key=mx.random.key(3)).tolist()]
+    p, longer, other = tokens[:60], tokens[:70], tokens[:48] + tokens[75:90]
+    eng = HybridBatchEngine(m, Tok(), n_slots=4, min_share=8)
+    eng.disk = DiskPromptCache(tmp_path / "snapshots")
+    lru = hybrid_batch.chain_cache(max_size=16, max_bytes=1 << 30)
+
+    def ask(prompt, cps):
+        r = Request(list(prompt), Free(), 6)
+        r.pend, r.fed, r.checkpoints = [], [], list(cps)
+        waiting = [r]
+        eng.serve(lambda block: [waiting.pop(0) for _ in list(waiting)], lru=lru, lru_key="tiny")
+        return r.out, eng.counters["prefill_tokens"]  # (the tokens this call read)
+
+    first, read = ask(p, [(32, "user"), (59, "shared")])
+    assert read == 59
+    plain = HybridBatchEngine(m, Tok(), n_slots=4, min_share=8)
+    r = Request(list(p), Free(), 6)
+    r.pend, r.fed = [], []
+    waiting = [r]
+    plain.serve(lambda block: [waiting.pop(0) for _ in list(waiting)], lru=hybrid_batch.chain_cache(16, 1 << 30), lru_key="tiny")
+    assert first == r.out  # (a float32 model with a decisive router: read in two parts or whole, the same reply)
+    again, read = ask(p, [(32, "user"), (59, "shared")])
+    assert (again, read) == (first, 0)
+    _, read = ask(longer, [(32, "user"), (69, "shared")])
+    assert read == 10
+    _, read = ask(other, [(32, "user"), (62, "shared")])
+    assert read == 62 - 32  # (from the multiple: the SSD's copy, the prompt cache's having given way to the end's)

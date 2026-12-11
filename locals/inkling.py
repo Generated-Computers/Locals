@@ -1044,6 +1044,10 @@ def fuse(model) -> int:
     # the models it was set for, at 750 tokens/s and more. At 270 a 1,000-token prompt is 4 s: `locals run`'s agents
     # read theirs (900 to 1,100 tokens) again on every step. From 192 tokens here.
     object.__setattr__(model, "checkpoint_tokens", 192)
+    # A raw prompt (/v1/completions: all a base model is asked) keeps prefixes too, at its end and at the last
+    # multiple of this many tokens before it (server.Server._text_checkpoints): the same text asked again starts at
+    # once, and one that shares its start is read from the multiple, not from its first token.
+    object.__setattr__(model, "text_checkpoint_tokens", 2048)
     # A grammar's token tables are 7 bytes a state a token: 1.3 GB on the host and 0.4 on the GPU for a set of tools
     # over these 201,024 tokens, 3 s to make, next to 15.6 GB of weights on a 24 GB Mac. The walk kernel takes the
     # mask from the automaton each step instead (locals/walk.py; forced spans still go in one pass).

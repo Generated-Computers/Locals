@@ -649,6 +649,13 @@ def check_model(model: str) -> None:
         if why:
             sys.exit(f"locals: {why}")
         return
+    from .defaults import INKLING_BASE_GB, inkling_base_ready, is_inkling_base_build
+
+    if is_inkling_base_build(model) and not inkling_base_ready(model):  # Inkling 2 Mini Base's build, not made yet
+        why = too_big(model, weights=INKLING_BASE_GB)  # (before a 19.5 GB download that could not run)
+        if why:
+            sys.exit(f"locals: {why}")
+        return
     remembered = _load_saved().get("model") == model
     hint = (f" ({model} is the model locals remembered from an earlier command; choose one with --model, e.g. "
             f"--model qwen)") if remembered else ""
@@ -690,6 +697,10 @@ def fetch_model(model: str) -> None:
 
     if is_zaya_build(model) and not zaya_ready(model):
         return make_zaya(model)
+    from .defaults import inkling_base_ready, is_inkling_base_build
+
+    if is_inkling_base_build(model) and not inkling_base_ready(model):
+        return make_inkling_base(model)
     if Path(model).expanduser().exists():
         return
     from huggingface_hub import snapshot_download
@@ -737,6 +748,25 @@ def make_zaya(model: str) -> None:
     if code:
         sys.exit(f"locals: ZAYA1.5-8B-Diffusion's build was not made (python -m locals.convert_zaya --out {out} runs "
                  f"the same and shows why)")
+
+
+def make_inkling_base(model: str) -> None:
+    """Inkling 2 Mini Base's build in its folder, made from Thinking Machines' release by the converter in a process
+    of its own (first use). The converter refuses to start without the disk for it, and says what ``--link`` saves."""
+    from .defaults import INKLING_BASE_RELEASE
+
+    out = Path(model).expanduser()
+    cmd = [sys.executable, "-m", "locals.convert_inkling", "--repo", INKLING_BASE_RELEASE, "--out", str(out)]
+    print(f"making Inkling 2 Mini Base's build in {out} from {INKLING_BASE_RELEASE} (first run only): a 19.5 GB "
+          f"download to {out.parent / 'Inkling-2-Mini-Base'}, which can be deleted afterwards; the build is 15.6 GB. A "
+          f"stopped download goes on where it stopped.", flush=True)
+    try:
+        code = subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: Inkling 2 Mini Base's build was not made ({' '.join(cmd[1:])} runs the same and shows why; "
+                 f"with --link it keeps the release and takes 4.1 GB beside it instead of 15.6)")
 
 
 def make_flash(model: str) -> None:

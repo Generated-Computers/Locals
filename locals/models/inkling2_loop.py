@@ -732,11 +732,19 @@ class Model(nn.Module):
         layers made the quantized kind their weights are: the release's config does not say which, as mlx-lm reads it."""
         expert = re.compile(r"^(.+\.mlp\.experts)\.(w13|w2)_weight(\w*)$")
         amax, denominator, queries, out = {}, {}, {}, {}
+        # A build that links the release's weight file (locals.convert_inkling --link) comes as its own tensors and
+        # the release's: of the release's, only the experts the build has none of are taken (layers 0 to 19, which a
+        # whole build holds as released too), and nothing else of that file is read.
+        linked = any(k.startswith("model.llm.") for k in weights) and any(k.startswith("model.language_model.") for k in weights)
         for k, v in weights.items():
             if k.startswith(("model.visual.", "model.vision_tower.")):
                 continue  # text only
             if k.startswith("model.llm."):
                 k = _rename(k)
+                if linked:
+                    m = expert.match(k)
+                    if not m or f"{m.group(1)}.{'gate_up_proj' if m.group(2) == 'w13' else 'down_proj'}.weight" in weights:
+                        continue
                 if k.endswith("conv1d.weight"):
                     v = v.swapaxes(1, 2)
             if k.endswith(("cross_pass_queries", "cross_pass_kv_queries")):
