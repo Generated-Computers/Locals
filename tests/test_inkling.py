@@ -844,3 +844,32 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_m1_step_skips_slots_with_exact_parity(monkeypatch):
+    ref, fused = _model(seed=13, experts="q"), _model(seed=13, experts="q", fused=True)
+    seen = []
+    real_slots = inkling.once.slots
+    a, b = _batch_of_one(ref, [1, 2, 3, 4]), _batch_of_one(fused, [1, 2, 3, 4])
+    monkeypatch.setattr(inkling.once, "slots", lambda *args: seen.append(args[0].shape) or real_slots(*args))
+    for tok in (10, 20, 30):
+        got, want = fused(mx.array([[tok]]), cache=b), ref(mx.array([[tok]]), cache=a)
+        assert float(mx.abs(got - want)[..., :120].max()) < 1e-5
+    assert seen == []
+    assert _close(fused(mx.array([[40, 50]]), cache=b), ref(mx.array([[40, 50]]), cache=a))
+    assert len(seen) > 0
+
+
+def test_batched_loop_message_mix_all_row_counts(monkeypatch):
+    ref, fused = _model(seed=21, experts="q"), _model(seed=21, experts="q", fused=True)
+    a, b = _batch_of_one(ref, [1, 2, 3, 4]), _batch_of_one(fused, [1, 2, 3, 4])
+    calls = []
+    real_mix = inkling.mix
+    def spy_mix(*args, **kwargs):
+        if kwargs.get("shape") is not None:
+            calls.append(kwargs["shape"])
+        return real_mix(*args, **kwargs)
+    monkeypatch.setattr(inkling, "mix", spy_mix)
+    assert _close(fused(mx.array([[10]]), cache=b), ref(mx.array([[10]]), cache=a))
+    assert _close(fused(mx.array([[20, 30, 40, 50]]), cache=b), ref(mx.array([[20, 30, 40, 50]]), cache=a))
+    assert any(s[0] == 1 for s in calls) and any(s[0] == 4 for s in calls)
