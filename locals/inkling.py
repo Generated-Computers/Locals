@@ -40,6 +40,7 @@ SEQ_MAX = 32  # tokens of one text a pass takes in kernels (a forced span, a dra
 
 # Sums over a threadgroup: each lane's value summed over its simdgroup, the simdgroups' sums added by every thread.
 _HEADER = """
+#define UNROLL _Pragma("clang loop unroll(full)")
 #define REDUCE(n, vals, tots) \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) { const float s_ = simd_sum((vals)[i_]); if (lane == 0) buf[i_][sg] = s_; } \\
@@ -54,6 +55,17 @@ _HEADER = """
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+}
+template <typename T> inline float4 load_f4_(const constant T* p) {
+    return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+}
 """
 
 # A GPU thread takes 25 to 45 ns an iteration of a loop, and a step is one chain of kernels, each waiting for the
@@ -294,86 +306,148 @@ _KV_SRC = """
 """
 
 _ATTEND_SRC = """
-    constexpr int NS = TG / 32;
-    constexpr int G = HQ / HKV;  // query heads of one key/value head: a threadgroup, the keys and values read once
-    constexpr int CH = TG / HD;  // the chunks of keys a value's sum is made in
-    constexpr int CK = (TG + CH - 1) / CH;
-    const uint kvh = threadgroup_position_in_grid.x;
+    constexpr int NS = 4;
+    constexpr int G = HQ / HKV;
+    constexpr int P4 = (HD + 127) / 128;
+    constexpr bool FULL = (HD == P4 * 128);
+    const uint block_id = threadgroup_position_in_grid.x;
+    const uint kvh = block_id / NSPLIT;
+    const uint sp = block_id % NSPLIT;
     const uint row = threadgroup_position_in_grid.y;
-    const uint t = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const int S = keys_shape[2], M = q_shape[0];
-    const int brow = SEQ ? 0 : int(row);  // (rows of one text share its keys)
-    const int idx = meta[0], count = counts[brow];
+    const int idx = meta[0];
+    const int brow = SEQ ? 0 : int(row);
+    const int count = counts[brow];
     const float scale = prm[0];
-    threadgroup float p[G][TG];
-    threadgroup float part[G][TG];
-    threadgroup float buf[G][NS];
-    threadgroup float red[G];
     const device T* kp = keys + size_t(brow) * keys_strides[0] + size_t(kvh) * keys_strides[1];
     const device T* vp = values + size_t(brow) * values_strides[0] + size_t(kvh) * values_strides[1];
-    const size_t qb = (size_t(row) * HQ + kvh * G) * HD;  // the first of the G query heads
+    const size_t ks2 = keys_strides[2], vs2 = values_strides[2];
+    const size_t qb = (size_t(row) * HQ + kvh * G) * HD;
 
-    // Keys by their place in time: the query's own is ``last`` (a text's tokens: the keys after it are later
-    // tokens of the pass), a thread takes the key ``first + t``, in slot (place + idx) % S of a window written
-    // round and round
     const int last = SEQ ? S - M + int(row) : S - 1;
-    const int first = max(0, last - (TG - 1));
-    const int place = first + int(t);
-    const bool seen = place <= last && place >= S - count && (WINDOW == 0 || last - place < WINDOW);
-    float sc[G], m[G], z[G];
-    for (int g = 0; g < G; g++) sc[g] = -INFINITY;
-    if (seen) {
-        const device T* ks = kp + size_t((place + idx) % S) * keys_strides[2];
-        for (int g = 0; g < G; g++) sc[g] = 0.0f;
-        for (int d = 0; d < HD; d++) {
-            const float kd = float(ks[d]);
-            for (int g = 0; g < G; g++) sc[g] += float(q[qb + g * HD + d]) * kd;
+    const int first = max(0, max(S - count, WINDOW > 0 ? last - WINDOW + 1 : 0));
+    const int total = max(0, last - first + 1);
+    const int chunk = (total + NSPLIT - 1) / NSPLIT;
+    const int k_beg = first + int(sp) * chunk;
+    const int k_end = min(last + 1, k_beg + chunk);
+
+    float4 qv[G][P4];
+    float4 oc[G][P4];
+    float mc[G], lc[G];
+    UNROLL for (int g = 0; g < G; g++) {
+        mc[g] = -INFINITY;
+        lc[g] = 0.0f;
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            qv[g][c] = (FULL || d < HD) ? (load_f4_(q + qb + size_t(g) * HD + d) * scale) : float4(0.0f);
+            oc[g][c] = float4(0.0f);
+        }
+    }
+
+    for (int place = k_beg + int(sg); place < k_end; place += NS) {
+        const size_t slot = size_t((place + idx) % S);
+        const device T* ks = kp + slot * ks2;
+        const device T* vs = vp + slot * vs2;
+        float4 kk[P4], vv[P4];
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            kk[c] = (FULL || d < HD) ? load_f4_(ks + d) : float4(0.0f);
+            vv[c] = (FULL || d < HD) ? load_f4_(vs + d) : float4(0.0f);
         }
         const int dist = last - place;
-        for (int g = 0; g < G; g++)
-            sc[g] = sc[g] * scale + (dist < R ? float(bias[(size_t(row) * HQ + kvh * G + g) * R + dist]) : 0.0f);
+        UNROLL for (int g = 0; g < G; g++) {
+            float dq = 0.0f;
+            UNROLL for (int c = 0; c < P4; c++) dq += dot(qv[g][c], kk[c]);
+            const float b_rel = dist < R ? float(bias[(size_t(row) * HQ + kvh * G + g) * R + dist]) : 0.0f;
+            const float s = simd_sum(dq) + b_rel;
+            if (s > mc[g]) {
+                const float alpha = (mc[g] == -INFINITY) ? 0.0f : metal::exp(mc[g] - s);
+                lc[g] = fma(lc[g], alpha, 1.0f);
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(oc[g][c], alpha, vv[c]);
+                mc[g] = s;
+            } else {
+                const float e = metal::exp(s - mc[g]);
+                lc[g] += e;
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(vv[c], e, oc[g][c]);
+            }
+        }
     }
-    for (int g = 0; g < G; g++) { const float v = simd_max(sc[g]); if (lane == 0) buf[g][sg] = v; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) for (int g = 0; g < G; g++) {
-        const float v = simd_max(lane < NS ? buf[g][lane] : -INFINITY);
-        if (lane == 0) red[g] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = 0; g < G; g++) {
-        m[g] = max(red[g], float(sinks[size_t(row) * HQ + kvh * G + g]));
-        const float e = seen ? metal::precise::exp(sc[g] - m[g]) : 0.0f;
-        p[g][t] = e;
-        z[g] = simd_sum(e);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = 0; g < G; g++) if (lane == 0) buf[g][sg] = z[g];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) for (int g = 0; g < G; g++) {
-        const float v = simd_sum(lane < NS ? buf[g][lane] : 0.0f);
-        if (lane == 0) red[g] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // (the sink takes weight and has no value)
-    for (int g = 0; g < G; g++) z[g] = red[g] + metal::precise::exp(float(sinks[size_t(row) * HQ + kvh * G + g]) - m[g]);
 
-    const int d = t % HD, ch = t / HD;
-    float o[G];
-    for (int g = 0; g < G; g++) o[g] = 0.0f;
-    for (int i = ch * CK; i < min(last - first + 1, (ch + 1) * CK); i++) {
-        const float vd = float(vp[size_t((first + i + idx) % S) * values_strides[2] + d]);
-        for (int g = 0; g < G; g++) o[g] += p[g][i] * vd;
+    threadgroup float sm[G][NS];
+    threadgroup float sl[G][NS];
+    threadgroup float4 so[G][NS][P4 * 32];
+    UNROLL for (int g = 0; g < G; g++) {
+        if (lane == 0) {
+            sm[g][sg] = mc[g];
+            sl[g][sg] = lc[g];
+        }
+        UNROLL for (int c = 0; c < P4; c++) {
+            so[g][sg][c * 32 + lane] = oc[g][c];
+        }
     }
-    for (int g = 0; g < G; g++) part[g][t] = o[g];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ch == 0) for (int g = 0; g < G; g++) {
-        float v = o[g];
-        for (int c = 1; c < CH; c++) v += part[g][c * HD + d];
-        v = float(T(v / z[g]));
-        const size_t at = (kvh * G + g) * HD + d;
-        out[size_t(row) * HQ * HD + at] = T(v * sigmoid_(float(gate[size_t(row) * GW + GOFF + at])));
+
+    for (int g = int(sg); g < G; g += NS) {
+        const size_t h = kvh * G + size_t(g);
+        if constexpr (NSPLIT == 1) {
+            const float sink = float(sinks[size_t(row) * HQ + h]);
+            float m = sink;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float z = metal::exp(sink - m);
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                const float l_i = sl[g][s_i];
+                if (l_i > 0.0f) {
+                    const float w = metal::exp(sm[g][s_i] - m);
+                    z += l_i * w;
+                    UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                }
+            }
+            const float inv_z = 1.0f / z;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    const size_t at = h * HD + size_t(d);
+                    const float4 gv = load_f4_(gate + size_t(row) * GW + GOFF + at);
+                    const size_t oo = size_t(row) * HQ * HD + at;
+                    out[oo + 0] = T(float(T(acc[c].x * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.x))));
+                    out[oo + 1] = T(float(T(acc[c].y * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.y))));
+                    out[oo + 2] = T(float(T(acc[c].z * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.z))));
+                    out[oo + 3] = T(float(T(acc[c].w * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.w))));
+                }
+            }
+        } else {
+            float m = -INFINITY;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float l = 0.0f;
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            if (m > -INFINITY) {
+                UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                    const float l_i = sl[g][s_i];
+                    if (l_i > 0.0f) {
+                        const float w = metal::exp(sm[g][s_i] - m);
+                        l += l_i * w;
+                        UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                    }
+                }
+            }
+            const size_t ml_idx = size_t(sp * M + row) * HQ + h;
+            if (lane == 0) {
+                part_m[ml_idx] = m;
+                part_l[ml_idx] = l;
+            }
+            const size_t po = ml_idx * HD;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    *((device packed_float4*)(part_o + po + d)) = acc[c];
+                }
+            }
+        }
     }
 """
 
@@ -498,13 +572,202 @@ _COMBINE_WITHOUT_SRC = """
     }
 """
 
+_MMA_HEADER = """
+#include <metal_simdgroup_matrix>
+using namespace metal;
+#define UNROLL _Pragma("clang loop unroll(full)")
+inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+template <typename T> inline half4 load_h4_(const device T* p);
+template <> inline half4 load_h4_<float>(const device float* p) { return half4(*((const device packed_float4*)p)); }
+template <> inline half4 load_h4_<half>(const device half* p) { return *((const device packed_half4*)p); }
+template <> inline half4 load_h4_<bfloat16_t>(const device bfloat16_t* p) {
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return half4(half(as_type<float>(uint(u.x) << 16)), half(as_type<float>(uint(u.y) << 16)),
+                 half(as_type<float>(uint(u.z) << 16)), half(as_type<float>(uint(u.w) << 16)));
+}
+"""
+
+_ATTEND_SEQ_S1_SRC = """
+    const uint block_id = threadgroup_position_in_grid.x;
+    const uint kvh = block_id / NSPLIT;
+    const uint sp = block_id % NSPLIT;
+    const uint g = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_position_in_threadgroup.x;
+    constexpr uint TG = G * 32;
+    const int S = keys_shape[2], M = q_shape[0];
+    const int idx = meta[0] % S, count = counts[0];
+    const float scale = prm[0];
+    const int min_valid = max(0, S - count);
+    const int first = max(min_valid, WINDOW > 0 ? max(0, (S - M) - (WINDOW - 1)) : 0);
+    const int total_keys = max(0, S - first);
+    const int chunk = (total_keys + NSPLIT - 1) / NSPLIT;
+    const int k_beg = first + int(sp) * chunk;
+    const int k_end = min(S, k_beg + chunk);
+
+    threadgroup half qtmp[G][8][HD];
+    const size_t h_abs = kvh * G + g;
+    for (int i = int(lane) * 4; i < M * HD; i += 32 * 4) {
+        const int r = i / HD, d = i % HD;
+        *((threadgroup packed_half4*)(&qtmp[g][r][d])) = load_h4_(q + (size_t(r) * HQ + h_abs) * HD + d);
+    }
+    for (int r = M; r < 8; r++) {
+        for (int d = int(lane) * 4; d < HD; d += 32 * 4) {
+            *((threadgroup packed_half4*)(&qtmp[g][r][d])) = half4(0.0h);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int NB = HD / 8;
+    simdgroup_matrix<half, 8, 8> qm[NB];
+    UNROLL for (int b = 0; b < NB; b++) {
+        simdgroup_load(qm[b], &qtmp[g][0][b * 8], HD);
+    }
+
+    simdgroup_matrix<float, 8, 8> om[NB];
+    UNROLL for (int b = 0; b < NB; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
+
+    threadgroup half kt[16][HD];
+    threadgroup half vt[16][HD];
+    float m_cur = -INFINITY, l_cur = 0.0f;
+
+    const device T* kp = keys + size_t(kvh) * keys_strides[1];
+    const device T* vp = values + size_t(kvh) * values_strides[1];
+
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+
+    for (int t0 = k_beg; t0 < k_end; t0 += 16) {
+        const int nt16 = min(16, k_end - t0);
+        for (int i = int(tid) * 4; i < nt16 * HD; i += TG * 4) {
+            const int r = i / HD, d = i % HD;
+            const int p = t0 + r + idx;
+            const size_t slot = size_t(p >= S ? p - S : p);
+            *((threadgroup packed_half4*)(&kt[r][d])) = load_h4_(kp + slot * keys_strides[2] + d);
+            *((threadgroup packed_half4*)(&vt[r][d])) = load_h4_(vp + slot * values_strides[2] + d);
+        }
+        if (nt16 < 16) {
+            for (int i = nt16 * HD + int(tid) * 4; i < 16 * HD; i += TG * 4) {
+                const int r = i / HD, d = i % HD;
+                *((threadgroup packed_half4*)(&kt[r][d])) = half4(0.0h);
+                *((threadgroup packed_half4*)(&vt[r][d])) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        UNROLL for (int sub = 0; sub < 2; sub++) {
+            const int sub_t0 = t0 + sub * 8;
+            const int nt = min(8, k_end - sub_t0);
+            if (nt > 0) {
+                simdgroup_matrix<float, 8, 8> sc_mat(0);
+                UNROLL for (int b = 0; b < NB; b++) {
+                    simdgroup_matrix<half, 8, 8> km;
+                    simdgroup_load(km, &kt[sub * 8][b * 8], HD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(sc_mat, qm[b], km, sc_mat);
+                }
+
+                float s0 = -INFINITY, s1 = -INFINITY;
+                if (int(fm) < M) {
+                    const int q_pos = S - M + int(fm);
+                    const int kp0 = sub_t0 + int(fn), d0 = q_pos - kp0;
+                    if (int(fn) < nt && kp0 >= min_valid && d0 >= 0 && (WINDOW == 0 || d0 < WINDOW)) {
+                        const float b0 = d0 < R ? float(bias[(size_t(fm) * HQ + h_abs) * R + d0]) : 0.0f;
+                        s0 = sc_mat.thread_elements()[0] * scale + b0;
+                    }
+                    const int kp1 = kp0 + 1, d1 = q_pos - kp1;
+                    if (int(fn) + 1 < nt && kp1 >= min_valid && d1 >= 0 && (WINDOW == 0 || d1 < WINDOW)) {
+                        const float b1 = d1 < R ? float(bias[(size_t(fm) * HQ + h_abs) * R + d1]) : 0.0f;
+                        s1 = sc_mat.thread_elements()[1] * scale + b1;
+                    }
+                }
+                float mx_tile = max(s0, s1);
+                mx_tile = max(mx_tile, simd_shuffle_xor(mx_tile, 1));
+                mx_tile = max(mx_tile, simd_shuffle_xor(mx_tile, 8));
+                const float m_new = max(m_cur, mx_tile);
+                const float alpha = (m_cur == -INFINITY) ? 0.0f : metal::precise::exp(m_cur - m_new);
+                const float e0 = (s0 > -INFINITY) ? metal::precise::exp(s0 - m_new) : 0.0f;
+                const float e1 = (s1 > -INFINITY) ? metal::precise::exp(s1 - m_new) : 0.0f;
+                float l_tile = e0 + e1;
+                l_tile += simd_shuffle_xor(l_tile, 1);
+                l_tile += simd_shuffle_xor(l_tile, 8);
+                l_cur = fma(l_cur, alpha, l_tile);
+                m_cur = m_new;
+
+                UNROLL for (int b = 0; b < NB; b++) {
+                    om[b].thread_elements()[0] *= alpha;
+                    om[b].thread_elements()[1] *= alpha;
+                }
+                simdgroup_matrix<half, 8, 8> pmat;
+                pmat.thread_elements()[0] = half(e0);
+                pmat.thread_elements()[1] = half(e1);
+                UNROLL for (int b = 0; b < NB; b++) {
+                    simdgroup_matrix<half, 8, 8> vm;
+                    simdgroup_load(vm, &vt[sub * 8][b * 8], HD);
+                    simdgroup_multiply_accumulate(om[b], pmat, vm, om[b]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (int(fm) < M) {
+        const size_t obase = (size_t(sp * M + fm) * HQ + h_abs) * HD;
+        UNROLL for (int b = 0; b < NB; b++) {
+            const auto ev = om[b].thread_elements();
+            part_o[obase + b * 8 + fn] = ev[0];
+            part_o[obase + b * 8 + fn + 1] = ev[1];
+        }
+        if ((lane & 9u) == 0u) {
+            const size_t ml_idx = size_t(sp * M + fm) * HQ + h_abs;
+            part_m[ml_idx] = m_cur;
+            part_l[ml_idx] = l_cur;
+        }
+    }
+"""
+
+_ATTEND_SEQ_S2_SRC = """
+    constexpr int P4 = (HD + 127) / 128;
+    constexpr bool FULL = (HD == P4 * 128);
+    const uint h = thread_position_in_grid.x / 32;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    if (h >= HQ) return;
+    const int M = gate_shape[0];
+    const float sink = float(sinks[size_t(r) * HQ + h]);
+    const float ms = lane < NSPLIT ? part_m[size_t(lane * M + r) * HQ + h] : -INFINITY;
+    const float ls = lane < NSPLIT ? part_l[size_t(lane * M + r) * HQ + h] : 0.0f;
+    const float m = max(sink, simd_max(ms));
+    const float ws = (lane < NSPLIT && ls > 0.0f) ? metal::exp(ms - m) : 0.0f;
+    const float z = simd_sum(ls * ws) + metal::exp(sink - m);
+    const float inv_z = 1.0f / z;
+    float w_sp[NSPLIT];
+    UNROLL for (ushort sp = 0; sp < NSPLIT; sp++) w_sp[sp] = simd_broadcast(ws, sp);
+    UNROLL for (int c = 0; c < P4; c++) {
+        const int d = c * 128 + int(lane) * 4;
+        if (FULL || d < HD) {
+            float4 acc = float4(0.0f);
+            UNROLL for (int sp = 0; sp < NSPLIT; sp++) {
+                acc = fma(*((const device packed_float4*)(part_o + (size_t(sp * M + r) * HQ + h) * HD + d)), w_sp[sp], acc);
+            }
+            const size_t at = size_t(h) * HD + size_t(d);
+            const float4 gv = load_f4_(gate + size_t(r) * GW + GOFF + at);
+            const size_t oo = size_t(r) * HQ * HD + at;
+            out[oo + 0] = T(float(T(acc.x * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.x))));
+            out[oo + 1] = T(float(T(acc.y * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.y))));
+            out[oo + 2] = T(float(T(acc.z * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.z))));
+            out[oo + 3] = T(float(T(acc.w * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.w))));
+        }
+    }
+"""
+
 _kernels: dict = {}
 
 
-def _kernel(name: str, inputs: List[str], outputs: List[str], source: str, contiguous: bool = True):
+def _kernel(name: str, inputs: List[str], outputs: List[str], source: str, contiguous: bool = True, header: str = _HEADER):
     if name not in _kernels:
         _kernels[name] = mx.fast.metal_kernel(name="locals_inkling_" + name, input_names=inputs, output_names=outputs,
-                                              source=source, header=_HEADER, ensure_row_contiguous=contiguous)
+                                              source=source, header=header, ensure_row_contiguous=contiguous)
     return _kernels[name]
 
 
@@ -623,20 +886,123 @@ def window(hd: int) -> int:
 
 def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, gate_at: int = 0, window_size: int = 0,
            seq: bool = False):
-    """Attention of each row's one query (M, heads, hd) over its window, ``keys`` and ``values`` (M, kv_heads, S,
-    hd) with S <= window(hd), as the cache holds them: ``idx`` is the slot after the newest key (0: the keys are in order) and
-    ``counts`` (M,) int32 each row's number of real keys, its newest (a batch's shorter rows are padded). With the bias by distance (M, heads, R), the sink logits (M, heads) and the sigmoid of
-    ``gate`` on the output (M, heads * hd, or wider with the gate at ``gate_at``): (M, heads * hd). ``seq``: the
-    M queries are one text's consecutive tokens over its keys (1, kv_heads, S, hd), which end with theirs, in
-    order (``idx`` 0): each sees the keys up to its own, the last ``window_size`` of them in a sliding layer."""
+    """Coalesced online-softmax Flash-Decode of each row's query (M, heads, hd) over ``keys`` and ``values``
+    (M or 1, kv_heads, S, hd), with distance ``bias`` (M, heads, R), ``sinks`` (M, heads) and output sigmoid ``gate``."""
     M, heads, hd = q.shape
+    kv_heads, S = keys.shape[1], keys.shape[2]
+    assert hd % 4 == 0 and heads % kv_heads == 0, (hd, heads, kv_heads)
     T = q.dtype
-    TG = window(hd)
-    return _kernel("attend", ["q", "keys", "values", "bias", "sinks", "gate", "meta", "counts", "prm"], ["out"], _ATTEND_SRC, False)(
+    eff = S if window_size == 0 else min(S, window_size)
+    nsplit = 1 if eff <= 64 else (32 if (not seq and eff >= 1536) else (8 if (seq and M == 2) else 16))
+    s1_shapes = (
+        [(M, heads * hd), (1,), (1,), (1,)]
+        if nsplit == 1
+        else [(1,), (nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)]
+    )
+    out, po, pm, pl = _kernel(
+        "attend", ["q", "keys", "values", "bias", "sinks", "gate", "meta", "counts", "prm"],
+        ["out", "part_o", "part_m", "part_l"], _ATTEND_SRC, False)(
         inputs=[q, keys, values, bias, sinks, gate, _small(mx.int32, (idx,)), counts, _f(scale)],
-        template=[("T", T), ("HQ", heads), ("HKV", keys.shape[1]), ("HD", hd), ("R", bias.shape[-1]), ("TG", TG), ("GW", gate.shape[-1]),
-                  ("GOFF", gate_at), ("WINDOW", window_size), ("SEQ", seq)],
-        grid=(keys.shape[1] * TG, M, 1), threadgroup=(TG, 1, 1), output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
+        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("HD", hd), ("R", bias.shape[-1]),
+                  ("GW", gate.shape[-1]), ("GOFF", gate_at), ("WINDOW", window_size), ("SEQ", seq), ("NSPLIT", nsplit)],
+        grid=(kv_heads * nsplit * 128, M, 1), threadgroup=(128, 1, 1),
+        output_shapes=s1_shapes, output_dtypes=[T, _F32, _F32, _F32])
+    if nsplit == 1:
+        return out
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
+
+
+def _attend_s2(po, pm, pl, sinks, gate, heads: int, hd: int, gate_at: int, nsplit: int) -> mx.array:
+    M, T = gate.shape[0], sinks.dtype
+    tg2 = min(256, heads * 32)
+    g2 = ((heads * 32 + tg2 - 1) // tg2) * tg2
+    return _kernel("attend_seq_s2", ["part_o", "part_m", "part_l", "sinks", "gate"], ["out"],
+                   _ATTEND_SEQ_S2_SRC, True)(
+        inputs=[po, pm, pl, sinks, gate],
+        template=[("T", T), ("HQ", heads), ("HD", hd), ("GW", gate.shape[-1]), ("GOFF", gate_at), ("NSPLIT", nsplit)],
+        grid=(g2, M, 1), threadgroup=(tg2, 1, 1),
+        output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
+
+
+_MMA_PROBE_SRC = """
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float buf[64];
+    threadgroup half hbuf[64];
+    if (lane < 32) {
+        buf[lane] = float(lane); buf[lane + 32] = float(lane + 32);
+        hbuf[lane] = half(lane); hbuf[lane + 32] = half(lane + 32);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<float, 8, 8> m;
+    simdgroup_matrix<half, 8, 8> hm;
+    simdgroup_load(m, buf, 8);
+    simdgroup_load(hm, hbuf, 8);
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const auto ev = m.thread_elements();
+    const auto hev = hm.thread_elements();
+    out[fm * 8 + fn] = (ev[0] == float(hev[0])) ? ev[0] : -1.0f;
+    out[fm * 8 + fn + 1] = (ev[1] == float(hev[1])) ? ev[1] : -1.0f;
+"""
+
+_MMA_LAYOUT_OK: Optional[bool] = None
+_GPU_TIER_TGS: Optional[int] = None
+
+
+def _mma_layout_ok() -> bool:
+    """One-time runtime probe verifying this Metal GPU's simdgroup_matrix<float, 8, 8> thread_elements() lane map."""
+    global _MMA_LAYOUT_OK
+    if _MMA_LAYOUT_OK is None:
+        if not mx.metal.is_available():
+            _MMA_LAYOUT_OK = False
+        else:
+            try:
+                got = _kernel("mma_probe", ["dummy"], ["out"], _MMA_PROBE_SRC, True, _MMA_HEADER)(
+                    inputs=[_zero(_F32)], grid=(32, 1, 1), threadgroup=(32, 1, 1),
+                    output_shapes=[(64,)], output_dtypes=[_F32])[0]
+                mx.eval(got)
+                _MMA_LAYOUT_OK = got.tolist() == [float(i) for i in range(64)]
+            except Exception:
+                _MMA_LAYOUT_OK = False
+    return _MMA_LAYOUT_OK
+
+
+def _mma_nsplit(eff: int, kv_heads: int) -> int:
+    """Choose split-K count from effective key span and probed Apple Silicon GPU tier."""
+    global _GPU_TIER_TGS
+    if _GPU_TIER_TGS is None:
+        name = str(mx.device_info().get("device_name", "")) if hasattr(mx, "device_info") else ""
+        _GPU_TIER_TGS = 128 if ("Ultra" in name or "Max" in name) else 64 if "Pro" in name else 32
+    if eff <= 32:
+        return 1
+    if eff <= 512:
+        return max(1, min(8, _GPU_TIER_TGS // max(1, kv_heads)))
+    if eff <= 4096:
+        return max(1, min(16, _GPU_TIER_TGS // max(1, kv_heads)))
+    return max(1, min(32, (2 * _GPU_TIER_TGS) // max(1, kv_heads)))
+
+
+def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, gate_at: int = 0, window_size: int = 0):
+    """Multi-query split-K FlashAttention over one text's KV cache (2 <= M <= 8, hd == 128, half/bf16).
+    Reads each key/value tile once for all M queries and all G query heads per KV head via simdgroup_matrix MMA."""
+    M, heads, hd = q.shape
+    kv_heads, S = keys.shape[1], keys.shape[2]
+    assert hd == 128 and heads % kv_heads == 0, f'attend_seq_mma requires hd==128 and heads%kv_heads==0 (got hd={hd}, heads={heads}, kv_heads={kv_heads})'
+    G = heads // kv_heads
+    assert 1 <= G <= 4, f'attend_seq_mma requires 1 <= G <= 4 for 32 KB tgmem budget (got G={G})'
+    T = q.dtype
+    eff = S if window_size == 0 else min(S, window_size + M - 1)
+    nsplit = _mma_nsplit(eff, kv_heads)
+    po, pm, pl = _kernel("attend_seq_s1", ["q", "keys", "values", "bias", "meta", "counts", "prm"],
+                         ["part_o", "part_m", "part_l"], _ATTEND_SEQ_S1_SRC, False, _MMA_HEADER)(
+        inputs=[q, keys, values, bias, _small(mx.int32, (idx,)), counts, _f(scale)],
+        template=[("T", T), ("HQ", heads), ("G", G), ("HD", hd), ("R", bias.shape[-1]),
+                  ("WINDOW", window_size), ("NSPLIT", nsplit)],
+        grid=(kv_heads * nsplit * G * 32, 1, 1), threadgroup=(G * 32, 1, 1),
+        output_shapes=[(nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)],
+        output_dtypes=[_F32, _F32, _F32])
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
 
 
 _SOFT_SRC = """
@@ -671,6 +1037,7 @@ _SOFT_SRC = """
 
 
 PAST = os.environ.get("LOCALS_INKLING_PAST", "1") != "0"  # (0: the reference's pass, as before attend_past)
+ATTEND_MMA = os.environ.get("LOCALS_INKLING_ATTEND_MMA", "1") != "0"  # (0: disable attend_seq_mma)
 PAST_MAX = 16  # tokens of a pass attend_past takes: its time grows with the queries, the reference's pass's hardly
 PAST_QUERIES = 4  # queries a call of MLX's attention: what its one-query kernel takes, the one a step already uses
 
@@ -944,11 +1311,26 @@ class FusedText(ink.TextModel):
             ko, vo = ko.transpose(2, 1, 0, 3), vo.transpose(2, 1, 0, 3)
         keys, values = kv.update_and_fetch(ko, vo)
         S = keys.shape[2]
-        if S <= window(qo.shape[-1]) or (seq and layer.sliding):
+        mma_hd, mma_max_m, mma_max_g = 128, 8, 4
+        use_seq_mma = (ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
+                       and qo.dtype in (mx.bfloat16, mx.float16)
+                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= mma_max_g
+                       and _mma_layout_ok())
+        full_coalesced = qo.shape[-1] >= 128
+        if (not seq and M >= 2 and not layer.sliding) or S <= window(qo.shape[-1]) or (seq and layer.sliding):
             # (a pass over several tokens leaves a window in order, with the keys the pass pushes out still there)
-            idx = kv._idx if not seq and isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
+            idx = (kv._idx % S) if not seq and isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
-            a = attend(qo, keys, values, bias, sinks, gate, idx, counts, A.scale, gate_at, A.window, seq)
+            if use_seq_mma:
+                a = attend_seq_mma(qo, keys, values, bias, sinks, gate, idx, counts, A.scale, gate_at, A.window)
+            else:
+                a = attend(qo, keys, values, bias, sinks, gate, idx, counts, A.scale, gate_at, A.window, seq)
+        elif use_seq_mma and PAST:
+            counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,))
+            a = attend_seq_mma(qo, keys, values, bias, sinks, gate, 0, counts, A.scale, gate_at, 0)
+        elif seq and PAST and M <= PAST_MAX and full_coalesced:
+            counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,))
+            a = attend(qo, keys, values, bias, sinks, gate, 0, counts, A.scale, gate_at, 0, True)
         else:  # a global layer past the kernel's window: MLX's attention
             g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
             if seq and PAST and M <= PAST_MAX:
