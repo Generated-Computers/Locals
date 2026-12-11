@@ -73,7 +73,7 @@ _EXPERTS = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const int s = int(threadgroup_position_in_grid.x) / NB;
     const int blk = int(threadgroup_position_in_grid.x) % NB;
-    if (s >= nseg[0]) {
+    if (uint(s) >= nseg[0]) {
         return;
     }
     const int e = experts[s];
@@ -166,11 +166,13 @@ def _kernel(name, inputs, outputs, source):
 
 
 def _fmt(mode: str, bits: int, group: int) -> Optional[int]:
-    if bits == 4 and mode == "affine" and group == 64:
-        return 0
-    if bits == 4 and mode == "mxfp4" and group == 32:
-        return 1
-    return None
+    match (mode, bits, group):
+        case ("affine", 4, 64):
+            return 0
+        case ("mxfp4", 4, 32):
+            return 1
+        case _:
+            return None
 
 
 def supported(mode: str, bits: int, group: int, K: int) -> bool:

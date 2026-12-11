@@ -43,6 +43,7 @@ _HEADER = """
         const float s_ = simd_sum(lane < NS ? buf[i_][lane] : 0.0f); if (lane == 0) red[i_] = s_; } \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
+inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 """
 
 # Each stream of a row normed on its own: a threadgroup a row, a thread the dimensions TG apart of every stream. With
@@ -226,9 +227,10 @@ _ROUTE = """
     constexpr int PER = E / 32, KK = K + SH, S = NR * KK, W = E + 1;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint tid = thread_position_in_threadgroup.x;
-    threadgroup uint pick_e[S];
-    threadgroup float pick_p[S];
-    threadgroup uint cnt[E + 1], start[E + 1];
+    threadgroup uint pick_e[NR > 1 || KK > 32 ? S : 1];
+    threadgroup float pick_p[NR > 1 || KK > 32 ? S : 1];
+    uint my_e = 0;
+    float my_p = 0.0f, v0 = 0.0f;
     if (sg < NR) {
         float lg[PER];
         uint taken = 0;
@@ -243,38 +245,71 @@ _ROUTE = """
             const float mv = simd_max(bv);
             const uint mi = min(simd_min(bv == mv ? bi : uint(E)), uint(E - 1));
             if (mi % 32 == lane) taken |= 1u << (mi / 32);
-            if (lane == 0) { pick_e[sg * KK + k] = mi; pick_p[sg * KK + k] = mv; }
+            if constexpr (NR == 1 && KK <= 32) {
+                if (k == 0) v0 = mv;
+                if (int(lane) == k) { my_e = mi; my_p = metal::exp(mv - v0); }
+            } else if (lane == 0) {
+                pick_e[sg * KK + k] = mi; pick_p[sg * KK + k] = mv;
+            }
         }
-        if (SH && lane == 0) pick_e[sg * KK + K] = E;  // the shared expert: a slot more, after the routed ones
+        if constexpr (!(NR == 1 && KK <= 32)) {
+            if (SH && lane == 0) pick_e[sg * KK + K] = E;  // the shared expert: a slot more, after the routed ones
+        }
+    }
+    if constexpr (NR == 1 && KK <= 32) {
+        const float z = simd_sum(int(lane) < K ? my_p : 0.0f);
+        if (int(lane) < K) {
+            inds[lane] = my_e;
+            weights[lane] = my_p / z;
+            uint rnk = 0;
+            for (int j = 0; j < K; j++) {
+                const uint ej = simd_broadcast(my_e, ushort(j));
+                rnk += (ej < my_e || (ej == my_e && j < int(lane))) ? 1u : 0u;
+            }
+            order[rnk] = lane;
+        }
+        if (lane == 0) {
+            const float g0 = sigmoid_(float(logits[E]));
+            gate[0] = g0;
+            if (SH) { inds[K] = E; weights[K] = g0; order[K] = K; }
+        }
+        return;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < NR && lane == 0) {
-        const float v0 = pick_p[sg * KK];
+        const float p0 = pick_p[sg * KK];
         float z = 0.0f;
-        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * KK + k] - v0);
+        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * KK + k] - p0);
         for (int k = 0; k < K; k++) {
             inds[sg * KK + k] = pick_e[sg * KK + k];
-            weights[sg * KK + k] = metal::exp(pick_p[sg * KK + k] - v0) / z;
+            weights[sg * KK + k] = metal::exp(pick_p[sg * KK + k] - p0) / z;
         }
-        gate[sg] = 1.0f / (1.0f + metal::precise::exp(-float(logits[sg * W + E])));
+        gate[sg] = sigmoid_(float(logits[sg * W + E]));
         if (SH) { inds[sg * KK + K] = E; weights[sg * KK + K] = gate[sg]; }
     }
-    if (tid < E + SH) {
-        uint c = 0;
-        for (int j = 0; j < S; j++) c += pick_e[j] == tid;
-        cnt[tid] = c;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint c = 0;
-        for (int e = 0; e < E + SH; e++) { start[e] = c; c += cnt[e]; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < S) {
         const uint e = pick_e[tid];
-        uint before = 0;
-        for (uint j = 0; j < tid; j++) before += pick_e[j] == e;
-        order[start[e] + before] = tid;
+        uint rnk = 0;
+        for (uint j = 0; j < S; j++) rnk += (pick_e[j] < e || (pick_e[j] == e && j < tid)) ? 1u : 0u;
+        order[rnk] = tid;
+    }
+    if constexpr (WANT_RUNS && (NR > 1 || KK > 32)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup uint sorted_e[NR > 1 || KK > 32 ? S : 1];
+        if (tid < S) sorted_e[tid] = pick_e[order[tid]];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint u = 0;
+            for (uint j = 0; j < S; j++) {
+                if (j == 0 || sorted_e[j] != sorted_e[j - 1]) {
+                    run_p[u] = j;
+                    if (u > 0) run_end[u - 1] = j;
+                    u++;
+                }
+            }
+            if (u > 0) run_end[u - 1] = S;
+            n_uniq[0] = u;
+        }
     }
 """
 
@@ -560,10 +595,24 @@ def product(mod, x: mx.array) -> mx.array:
     return _run(choice, x.reshape(M, K), mod).reshape(*x.shape[:-1], -1)
 
 
+def _slice_quantized(src: nn.QuantizedLinear, lo: int, hi: int) -> nn.QuantizedLinear:
+    """Zero-copy row slice [lo:hi] of an affine nn.QuantizedLinear without duplicating buffers."""
+    q = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+    nn.Module.__init__(q)
+    q.group_size, q.bits, q.mode = src.group_size, src.bits, getattr(src, "mode", "affine")
+    q.weight, q.scales = src["weight"][lo:hi], src["scales"][lo:hi]
+    if src.get("biases") is not None:
+        q.biases = src["biases"][lo:hi]
+    return q
+
+
 class FusedQwen4GatedDeltaNet(FusedGatedDeltaNet):
     def __call__(self, inputs, mask=None, cache=None):
-        proj = mx.concatenate([product(self.in_proj_qz, inputs), self.in_proj_ba(inputs)], axis=-1)
-        return product(self.out_proj, self._mix(proj, mask, cache))
+        qall = getattr(self, "_in_proj_all", None)
+        if qall is not None and inputs.size // inputs.shape[-1] <= 3:
+            return product(self.out_proj, self._mix(qall(inputs), mask, cache))
+        qz, ba = product(self.in_proj_qz, inputs), self.in_proj_ba(inputs)
+        return product(self.out_proj, self._mix(qz, mask, cache, ba=ba))
 
 
 def fuse_gdn(lin) -> bool:
@@ -572,7 +621,15 @@ def fuse_gdn(lin) -> bool:
         return False
     from .gdn_kernel import supported
 
-    lin.in_proj_qz, lin.in_proj_ba = _concat_quantized(wide), _concat_quantized(small)
+    if _fusable(wide + small):
+        w0 = sum(m["weight"].shape[0] for m in wide)
+        qall = _concat_quantized(wide + small)
+        mx.eval(qall.parameters())
+        lin.in_proj_qz = _slice_quantized(qall, 0, w0)
+        lin.in_proj_ba = _slice_quantized(qall, w0, qall["weight"].shape[0])
+        object.__setattr__(lin, "_in_proj_all", qall)
+    else:
+        lin.in_proj_qz, lin.in_proj_ba = _concat_quantized(wide), _concat_quantized(small)
     del lin.in_proj_qkv, lin.in_proj_z, lin.in_proj_b, lin.in_proj_a
     w = lin.conv1d.weight
     lin._gdn_ok = (abs(float(lin.norm.eps) - 1e-6) < 1e-12 and w.ndim == 3 and w.shape[-1] == 1
@@ -710,18 +767,23 @@ class FusedProjections:
     _project = FusedAttention._project
 
 
-def route(logits: mx.array, k: int, shared: bool = False):
-    """A block's routing of rows of its fused router's ``logits`` (rows, E + 1): (experts (rows, k), their weights
-    (rows, k) float32, the slots in expert order, the shared expert's gate (rows,) float32). ``shared``: a row has a
-    slot more, the shared expert's (index E, its weight the gate), last in expert order."""
+def route(logits: mx.array, k: int, shared: bool = False, want_runs: bool = False) -> tuple:
+    """A block's routing of rows of its fused router logits (rows, E + 1): (experts, weights, order, gate[, run_p, run_end, n_uniq]).
+    ``shared``: a row has a slot more, the shared expert's (index E, its weight the gate), last in expert order."""
     R, E = logits.shape[0], logits.shape[1] - 1
     kk = k + int(shared)
     S = R * kk
-    inds, weights, order, gate = _kernel("route", ["logits"], ["inds", "weights", "order", "gate"], _ROUTE)(
-        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared))], grid=(1024, 1, 1), threadgroup=(1024, 1, 1),
-        output_shapes=[(S,), (S,), (S,), (R,)], output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32])
+    tg = 32 if (R == 1 and kk <= 32) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
+    runs = want_runs and (R > 1 or kk > 32)
+    inds, weights, order, gate, run_p, run_end, n_uniq = _kernel(
+        "route", ["logits"], ["inds", "weights", "order", "gate", "run_p", "run_end", "n_uniq"], _ROUTE)(
+        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared)), ("WANT_RUNS", runs)],
+        grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
+        output_shapes=[(S,), (S,), (S,), (R,), (S if runs else 1,), (S if runs else 1,), (1,)],
+        output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32])
+    if runs:
+        return inds.reshape(R, kk), weights.reshape(R, kk), order, gate, run_p, run_end, n_uniq
     return inds.reshape(R, kk), weights.reshape(R, kk), order, gate
-
 
 class FusedMoe:
     """The experts' block (mlx-lm's Qwen3NextSparseMoeBlock) with the router and the shared expert's gate as one
@@ -759,7 +821,7 @@ class FusedMoe:
     def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
         weights before their sigmoid; None where the kernels do not take these (a prompt, another dtype)."""
-        from .moe import experts_down, experts_up
+        from .moe import EXPERT_COMPACT_FROM, experts_compact_4bit, experts_down, experts_fit, experts_up
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
         rows = x.reshape(-1, D)
@@ -769,9 +831,15 @@ class FusedMoe:
         # (the shared expert as a slot of the routed experts' kernels where it is quantized as they are: fuse_moe)
         se, T = self.shared_expert, rows.dtype
         slot = bool(getattr(self, "_slot", False)) and se.gate_up_proj["scales"].dtype == T and R * (k + 1) <= 1024
-        inds, weights, order, gate = route(self.route_proj(rows), k, slot)
-        h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
-        ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
+        r_logits = self.route_proj(rows)
+        if (not slot and R >= EXPERT_COMPACT_FROM and sw.gate_up_proj.bits == 4 and sw.down_proj.bits == 4
+                and experts_fit(rows, sw.gate_up_proj, sw.down_proj)):
+            inds, weights, order, gate, run_p, run_end, n_uniq = route(r_logits, k, want_runs=True)
+            ys = experts_compact_4bit(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
+        else:
+            inds, weights, order, gate = route(r_logits, k, slot)
+            h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
+            ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
         out = _kernel("feed", ["ys", "weights", "gate", "shared", "streams", "inj"], ["out"], _FEED)(
             inputs=[ys, weights, gate, gate if slot else self._shared(rows), streams.reshape(R, n * D), inj],
             template=[("T", T), ("N", n), ("D", D), ("K", k), ("SH", int(slot))], grid=(n * D, R, 1), threadgroup=(256, 1, 1),
@@ -879,20 +947,27 @@ class FusedLayer:
                 and cache[1].dtype == mx.float32 and cache[0].dtype == T and (S <= _GDN_MAX_S or (wants and S <= 16))):
             return None
         want = wants and S > 1
-        fn = fns.get(("gdn", want))
+        qall = getattr(lin, "_in_proj_all", None)
+        use_all = qall is not None and rows <= 3
+        key = f"gdn_all_{int(want)}" if use_all else ("gdn", want)
+        fn = fns.get(key)
         if fn is None:
 
             def step(streams, conv, state):
                 x, weights = a(streams)
-                proj = mx.concatenate([product(lin.in_proj_qz, x), lin.in_proj_ba(x)], axis=-1)
-                outs = gdn_decode(proj, conv, lin._conv_w, lin.A_log, lin.dt_bias, state, lin.norm.weight, lin.num_k_heads,
-                                  lin.num_v_heads, lin.head_k_dim, lin.head_v_dim, states=want, sigmoid_gate=lin._sigmoid_gate)
+                if use_all:
+                    qz, ba = qall(x), None
+                else:
+                    qz, ba = product(lin.in_proj_qz, x), lin.in_proj_ba(x)
+                outs = gdn_decode(qz, conv, lin._conv_w, lin.A_log, lin.dt_bias, state, lin.norm.weight, lin.num_k_heads,
+                                  lin.num_v_heads, lin.head_k_dim, lin.head_v_dim, states=want,
+                                  sigmoid_gate=lin._sigmoid_gate, ba=ba)
                 normed, moved = m.norm(streams, (product(lin.out_proj, outs[0]), weights))
                 x, inj = m.read(normed, moved.shape[:-1])
                 out = mlp.into(x, moved, inj, m.n)
-                return (out, outs[1], outs[2]) + ((outs[3], proj[..., : lin.conv_dim]) if want else ())
+                return (out, outs[1], outs[2]) + ((outs[3], qz[..., : lin.conv_dim]) if want else ())
 
-            fn = fns[("gdn", want)] = mx.compile(step)
+            fn = fns[key] = mx.compile(step)
         outs = fn(streams, cache[0], cache[1])
         if want:  # (what takes a pass back: FusedGatedDeltaNet._mix's)
             cache.token_states = outs[3]
