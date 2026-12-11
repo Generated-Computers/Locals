@@ -267,7 +267,8 @@ class Runtime:
         moe_kernel.enable(model)  # (mixture-of-experts models: each expert read once a decode step, however many requests)
         # (Qwen4 only: its steps are qwen4_fast.py's kernels; neither routed to the small-batch kernels nor tuned, as
         # locals.lm.patch says and why. Every other model is routed and tuned as before.)
-        if type(model).__module__.rsplit(".", 1)[-1] != "qwen4_moe":
+        # (ZAYA neither: locals.lm.patch says why)
+        if type(model).__module__.rsplit(".", 1)[-1] not in ("qwen4_moe", "zaya"):
             enable_small_m(small_m_kernel, model)
             if small_m_kernel:
                 from .kernels import tune_model

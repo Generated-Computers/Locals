@@ -2,6 +2,31 @@
 
 ## 0.2.3 (unreleased)
 
+- Zyphra's ZAYA1.5-8B-Diffusion runs in Locals: `--model zaya` (`models/zaya.py`, `zaya_fast.py`,
+  `python -m locals.convert_zaya`; no mlx-lm release has the model). 8.8B parameters of which a token reads 1.3B: 40
+  layers of compressed convolutional attention (queries and keys from a convolution over the token and the two
+  before it, half of a value from the token before) and one expert of 16 a token. The model drafts for itself: a pass
+  runs 16 mask tokens after the text (the canvas), whose states through a draft head and a small Markov head give the
+  next 7 tokens, and the next pass verifies them with the model's own output layer, so the text is what one token a
+  step writes (at a temperature a drawn draft is kept by the ratio of the two probabilities, and every token keeps
+  the model's distribution). The first command that names it makes its build: the 19 GB release a file at a time into
+  5.9 GB (experts 4-bit, attention's projections and the embedding 8-bit, routers and convolutions as released). A
+  pass of up to 32 rows is kernels of this model's own (the scaled residual with its norm, the convolution with the
+  queries' and keys' norm and rotation, the router) and `moe.py`'s for the experts, in place of the plain modules'
+  many small operations: a one-token pass of the 40 layers takes 6.3 ms where it took 32. On an M4 Pro with 24 GB, through the server, 128 tokens each at temperature 0, for
+  1, 2, 4 and 8 requests at once: 113, 146, 249 and 341 tokens/s, where mlx-lm's generator on the same build and the
+  model's plain modules gives 29, 37, 83 and 168. A request alone, 200 tokens: 125 to 131 tokens/s a token a step
+  (the plain modules: 22), and with the model's own drafts 148 on code and 178 on JSON, 118 on prose and 121 on a
+  worked equation (a pass with a canvas costs that Mac five steps, so drafting pays only where most drafts are kept; a request
+  whose drafts lose goes on a token a step and tries again later; `LOCALS_ZAYA_DRAFT=0`: never). A canvas serves two
+  passes here where the release's servers run one a pass. Prompts are read at 980 tokens/s, and at 20,000 tokens of
+  context a reply is written at 79. Tool calls are Qwen3.5's in `<zyphra_tool_call>` tags (`zaya_xml`). Every engine
+  change is for ZAYA alone. Not done: a number-by-number comparison with transformers' or vLLM's code (no PyTorch on
+  the Mac it was written on: the model is checked against a NumPy transcription of transformers' code, the kernels
+  against the plain modules in float32 on the real weights, 3e-6 apart); in bfloat16 the kernels and the modules
+  round differently, and greedy text leaves the plain modules' at the first token whose two best logits are one
+  bfloat16 step apart (after 35 to 155 tokens in four of five checks, never in the fifth).
+  [Its numbers](docs/benchmarks/README.md#16-zyphras-zaya15-8b-diffusion-m4-pro-24-gb).
 - `--model qwen3.8` is the Qwen 3.8 the Mac holds: Qwen3.8-Flash-Next's build on a Mac with 128 GB of memory or more
   (at the release's 8 bits from 256 GB, at 4 below), made from Alibaba's release by the first command that names it,
   and Qwen3.8-27B at 4 bits (`mlx-community/Qwen3.8-27B-4bit`, 15 GB of weights, for 32 GB of memory and up) on a

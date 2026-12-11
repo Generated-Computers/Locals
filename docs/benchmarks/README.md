@@ -844,6 +844,60 @@ does a third more GPU work a token and the same fixed work, so perhaps a tenth t
 Qwen4-35B-A3B on its real weights, with and without the replayed step, alternated: the same greedy text, 14.4 to
 14.8 ms a step either way (another process had a core busy).
 
+## 16. Zyphra's ZAYA1.5-8B-Diffusion (M4 Pro, 24 GB)
+
+ZAYA1.5-8B-Diffusion (`Zyphra/ZAYA1.5-8B-Diffusion`: 8.8B, 1.3B read a token, and draft heads of 0.67B) in
+Locals's build (`python -m locals.convert_zaya`: 5.9 GB of weights) on a MacBook Pro with an M4 Pro and 24 GB,
+December 2026, thinking off. Stock MLX is the same build through mlx-lm's generator and the model's plain modules
+(`models/zaya.py` without `zaya_fast.py`; no mlx-lm release has the model). How each part works:
+[Runtime and kernels](../runtime/README.md#zaya15-8b-diffusion-modelszayapy-zaya_fastpy).
+
+**Requests at once** (through the server, each request writing up to 128 tokens at temperature 0; tokens per second
+all requests write together; the first question's reply is 51 tokens of prose, the others' 128):
+
+| Requests at once | Stock MLX | Locals |
+|---|---|---|
+| 1 | 28.8 | 112.9 (123.7 with `LOCALS_ZAYA_DRAFT=0`) |
+| 2 | 36.9 | 146.2 |
+| 4 | 82.9 | 248.7 |
+| 8 | 167.6 | 340.5 |
+
+The Mac had 48% of its memory free with eight at once (7.5 GB at the peak in the process).
+
+**A request alone, by what it writes** (in the process, 200 tokens, tokens per second after the prompt):
+
+| | Plain modules, a token a step | Kernels, a token a step | Kernels and the model's own drafts |
+|---|---|---|---|
+| Code, greedy | 22 | 124.9 | 147.9 |
+| JSON, greedy | | 131.6 | 178.4 |
+| Prose, greedy | | 122.2 | 117.9 |
+| A worked equation, greedy | | 130.9 | 121.2 |
+| A sentence copied five times, greedy (prompt-lookup drafts) | | 319.4 | 296.8 |
+| Code, temperature 0.6 | | 120.7 | 147.5 |
+| JSON, temperature 0.6 | | 129.6 | 127.1 |
+| Prose, temperature 0.6 | | 119.2 | 114.2 |
+
+The release's decoding written plainly (a canvas every pass, plain modules) wrote the code reply at 59 tokens/s,
+5.4 tokens a pass. Where drafting loses, it is the passes tried before the request pauses them: a failed try costs
+about four and a half steps. Zyphra reports 2.1 times from drafting for one request on an NVIDIA B200, where it
+says a pass of 24 rows costs one and a half steps (both published, not measured here); on this Mac such a pass
+costs five, because each row reads its own expert (7 MB a layer) and memory traffic is what a step waits for.
+
+**A pass** (the 40 layers, without the output layer): one token 6.3 ms in kernels (32 ms through the modules), 8
+tokens 14.7, one token and a canvas 27, 8 tokens and a canvas 34 (61 through the modules); the output layer 2.4 ms
+for one row and 4.9 for eight; the draft head 4.5 ms for 7 rows and the Markov head 0.44 a draft. Of a one-token pass the experts are 1.9 ms, the projections 0.9,
+the convolution 0.9, the router 1.2 and the two residual norms 1.3 when each is timed alone.
+
+**Prompts and long contexts**: prompts are read at 980 tokens/s (5,000 tokens) and 790 (20,000). A fact placed in
+860, 5,060 and 20,060 tokens was found. A one-token pass is 7.6 ms at 4,000 cached tokens and 9.8 at 20,000; a
+150-token reply after 20,068 tokens was written at 79 tokens/s (34 before a pass waited for the one before it and
+attended 8 rows at a time).
+
+**Greedy text against the plain modules** (200 tokens, drafting on): the same for 41 tokens of code, 42 of prose,
+155 of JSON, 35 of the equation and all 83 of the copied sentence; at each first difference the modules' logits for
+the two tokens were equal or one bfloat16 step apart (32.0 and 32.25; 19.625 and 19.75; 35.25 and 35.25; 48.5 and
+48.25). The release's own code rounds logits to bfloat16 too.
+
 ## How the measurements were made
 
 - **Decode speed**: n requests at once, 256 tokens each with the end-of-text token

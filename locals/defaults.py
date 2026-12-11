@@ -275,6 +275,30 @@ def flash_refused(model, gb: "float | None" = None) -> "str | None":
             f"({small:.0f} GB of weights; its GPU can use {limit:.1f} GB): --model {short_name(DEFAULT_MODEL)} does.")
 
 
+# Zyphra's ZAYA1.5-8B-Diffusion (8.8B parameters, 1.3B a token; it drafts for itself: models/zaya.py): no repository
+# to download as it is either. Its build (5.9 GB: experts at 4 bits, the rest at 8 or as released) is made on the Mac
+# from Zyphra's 19 GB release (convert_zaya; app.fetch_model runs it on first use).
+ZAYA_NAMES = ("zaya", "zaya1.5", "zaya-1.5", "zaya1.5-8b", "zaya1.5-8b-diffusion")
+ZAYA_RELEASE = "Zyphra/ZAYA1.5-8B-Diffusion"
+ZAYA_GB = 5.9
+
+
+def zaya_build() -> str:
+    """The folder of ZAYA1.5-8B-Diffusion's build."""
+    return str(Path("~/models").expanduser() / "ZAYA1.5-8B-Diffusion-MLX-mixed-4-8bit")
+
+
+def is_zaya_build(model) -> bool:
+    """Whether ``model`` is the folder of ZAYA1.5-8B-Diffusion's build as the converter names it (made or not)."""
+    path = Path(str(model)).expanduser()
+    return path.name.startswith("ZAYA1.5-8B-Diffusion-MLX-") and path.parent == Path("~/models").expanduser()
+
+
+def zaya_ready(model) -> bool:
+    """Whether the build in this folder is whole (the converter writes its config last)."""
+    return (Path(str(model)).expanduser() / "config.json").exists()
+
+
 def is_qwenputer(model) -> bool:
     """Whether ``model`` is Qwenputer, either version (models/qwenputer.py: served by code of its own; every other
     model is not)."""
@@ -469,7 +493,8 @@ MODEL_HELP = ("model: qwen (Qwen3.5-4B, the default from 16 GB of memory), qwen3
               "E4B), lfm (LFM2.5-2.6B), lfm3 (LFM3-1.7B), minicpm (MiniCPM5-2B), flint (Recursive's Flint, 24 GB Macs and up), qwenputer "
               "(Qwen3.5-4B with a computer in its weights that runs its calc tool), qwenputer-cpu (the same, its computer "
               "also doing CPU work: 60 tools, checks, a small Python; slower), qwen3.8 (Qwen3.8-Flash-Next on a Mac with 128 GB "
-              "or more, made from its release on first use; Qwen3.8-27B at 4 bits on smaller ones, 32 GB and up), or any "
+              "or more, made from its release on first use; Qwen3.8-27B at 4 bits on smaller ones, 32 GB and up), zaya (Zyphra's "
+              "ZAYA1.5-8B-Diffusion, which drafts its own tokens; 5.9 GB, made from its 19 GB release on first use), or any "
               "mlx-lm model id or local path")
 
 
@@ -497,6 +522,8 @@ def model_id(name: str) -> str:
         return qwen38()  # by this Mac's memory: Flash-Next's build, or the 27B
     if key in FLASH_NAMES and not Path(name).expanduser().exists():
         return flash_build()
+    if key in ZAYA_NAMES and not Path(name).expanduser().exists():
+        return zaya_build()
     if key in ALIASES or key in MODELS:
         return MODELS[ALIASES.get(key, key)]
     path = Path(name).expanduser()
