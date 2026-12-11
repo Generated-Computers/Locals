@@ -1264,9 +1264,11 @@ class HybridBatchEngine(BatchEngine):
 
     def _solo_model_draft(self, r, cache) -> List[int]:
         """The draft model's tokens after the row's last one, as far as it is sure of them (each token's probability
-        over ``draft_min_p``: a token it gives 0.9 is the target's nine times in ten, one it gives 0.3 seldom) and
+        over ``draft_min_p``, or cumulative probability over ``draft_min_cum`` once token 0 clears ``draft_min_p``) and
         as far as the row's grammar allows them."""
         mtp = self.lm.mtp
+        least = getattr(self.lm, "draft_min_p", 0.7)
+        min_cum = getattr(self.lm, "draft_min_cum", None)
         # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
         if getattr(mtp, "single_forward", False):
             # (ZAYA only: drafts from the canvas its last pass ran, drawn at the request's temperature; the logits
@@ -1279,15 +1281,34 @@ class HybridBatchEngine(BatchEngine):
             if got is not None and getattr(self, "_solo_temp", 0.0):
                 r.draft_q = got[2]
         else:
-            got = mtp.draft(r.out[-1], cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):])
+            tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
+            if hasattr(mtp, "markov_head"):
+                if min_cum is not None:
+                    got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=min_cum)
+                else:
+                    got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
+            else:
+                got = mtp.draft(r.out[-1], tail)
         if got is None:
             return []
-        toks, probs = (got[0], got[1]) if isinstance(got[0], list) else (got[0].tolist(), got[1].tolist())
-        least = getattr(self.lm, "draft_min_p", 0.7)
+        if isinstance(got[0], list):
+            toks, probs = got[0], got[1]
+        else:
+            mx.eval(*got)
+            toks, probs = got[0].tolist(), got[1].tolist()
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
         draft = []
-        for tok, p in zip(toks, probs):
-            if p <= least or tok in eos:
+        cum = 1.0
+        for i, (tok, p) in enumerate(zip(toks, probs)):
+            if not (p > 0.0) or tok in eos:
+                break
+            if min_cum is not None:
+                if i == 0 and not (p > least):
+                    break
+                cum *= p
+                if not (cum > min_cum):
+                    break
+            elif not (p > least):
                 break
             draft.append(tok)
         constrained = self._drafts_allowed(r, cache)[1]
