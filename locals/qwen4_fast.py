@@ -43,48 +43,63 @@ _HEADER = """
         const float s_ = simd_sum(lane < NS ? buf[i_][lane] : 0.0f); if (lane == 0) red[i_] = s_; } \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+}
+template <typename T> inline void store_f4_(device T* p, float4 v);
+template <> inline void store_f4_<float>(device float* p, float4 v) { *((device packed_float4*)p) = v; }
+template <> inline void store_f4_<half>(device half* p, float4 v) { *((device packed_half4*)p) = half4(v); }
+template <> inline void store_f4_<bfloat16_t>(device bfloat16_t* p, float4 v) {
+    p[0] = bfloat16_t(v.x); p[1] = bfloat16_t(v.y); p[2] = bfloat16_t(v.z); p[3] = bfloat16_t(v.w);
+}
+template <typename T> inline float4 round_f4_(float4 v) {
+    return float4(float(T(v.x)), float(T(v.y)), float(T(v.z)), float(T(v.w)));
+}
+inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 """
 
-# Each stream of a row normed on its own: a threadgroup a row, a thread the dimensions TG apart of every stream. With
-# PUT, the streams are first the ones given plus a sublayer's output by each stream's weight (``_PUT``), and those are
-# written too: the add after a layer's first sublayer and the read before its second in one launch.
+# Each stream of a row normed in its own threadgroup (N * M threadgroups, vectorized float4 loads): 4x core occupancy
+# at M=1 and 1 scalar reduction per threadgroup. With PUT, first adds a sublayer's output weighted by inj.
 _NORM = """
-    constexpr int NS = TG / 32, P = D / TG;
-    const uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
+    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG;
+    constexpr bool FULL = (P4 * 4 * TG == D);
+    const uint t = thread_position_in_threadgroup.x, sr = threadgroup_position_in_grid.y;
+    const uint row = sr / N, s = sr % N;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    threadgroup float buf[N][NS];
-    threadgroup float red[N];
-    float part[N], tot[N], val[N * P];
-    const device T* x = streams + size_t(row) * N * D;
-    for (int s = 0; s < N; s++) {
-        part[s] = 0.0f;
-        const float w = PUT ? 2.0f / (1.0f + metal::precise::exp(-float(inj[row * N + s]) / float(N))) : 0.0f;
-        for (int c = 0; c < P; c++) {
-            const int d = int(t) + c * TG;
-            float v = float(x[s * D + d]);
-            if (PUT) {
-                const T nv = T(v + float(y[size_t(row) * D + d]) * w);
-                moved[size_t(row) * N * D + s * D + d] = nv;
-                v = float(nv);
+    threadgroup float buf[1][NS];
+    threadgroup float red[1];
+    const float w_inj = PUT ? 2.0f * sigmoid_(float(inj[row * N + s]) / float(N)) : 0.0f;
+    const size_t base = (size_t(row) * N + s) * D;
+    float4 val[P4];
+    float part[1] = {0.0f}, tot[1];
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D) {
+            float4 v = load_f4_<T>(streams + base + d);
+            if constexpr (PUT) {
+                v = round_f4_<T>(v + load_f4_<T>(y + size_t(row) * D + d) * w_inj);
+                store_f4_<T>(moved + base + d, v);
             }
-            val[s * P + c] = v;
-            part[s] += v * v;
+            val[c] = v;
+            part[0] += dot(v, v);
         }
     }
-    REDUCE2(N, part, tot)
-    for (int s = 0; s < N; s++) {
-        const float r = metal::rsqrt(tot[s] / float(D) + prm[0]);
-        for (int c = 0; c < P; c++) {
-            const int d = s * D + int(t) + c * TG;
-            normed[size_t(row) * N * D + d] = T(val[s * P + c] * r * weight[d]);
-        }
+    REDUCE2(1, part, tot)
+    const float r = metal::rsqrt(tot[0] / float(D) + prm[0]);
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D)
+            store_f4_<T>(normed + base + d, val[c] * r * (*((const device packed_float4*)(weight + s * D + d))));
     }
 """
 
 # The low-rank gate's first product for M rows, 8-bit weights in groups of 64 (four values a word): a simdgroup an
-# output, a lane the groups 32 apart, each word read once for every row (a row a launch of its own read the weights
-# again: 0.34 GB a token and a row). The first RANK outputs leave as the SiLU the second product reads (``_ACT``),
-# the others (the weights a sublayer's output goes back by, before their sigmoid) as they are.
+# output, a lane the groups 32 apart, each word unpacked via native uchar4 -> float4 and paired with load_f4_.
 _DOWN = """
     constexpr int NG = (N * D) / 64;
     const uint lane = thread_index_in_simdgroup;
@@ -96,13 +111,11 @@ _DOWN = """
         float qs[M], xs[M];
         for (int m = 0; m < M; m++) { qs[m] = 0.0f; xs[m] = 0.0f; }
         for (int k = 0; k < 16; k++) {
-            const uint word = wp[k];
-            const float w0 = float(word & 0xffu), w1 = float((word >> 8) & 0xffu), w2 = float((word >> 16) & 0xffu), w3 = float(word >> 24);
+            const float4 wv = float4(as_type<uchar4>(wp[k]));
             for (int m = 0; m < M; m++) {
-                const device T* xp = normed + size_t(m) * N * D + g * 64 + 4 * k;
-                const float x0 = float(xp[0]), x1 = float(xp[1]), x2 = float(xp[2]), x3 = float(xp[3]);
-                qs[m] += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-                xs[m] += (x0 + x1) + (x2 + x3);
+                const float4 xv = load_f4_<T>(normed + size_t(m) * N * D + g * 64 + 4 * k);
+                qs[m] += dot(wv, xv);
+                xs[m] += (xv.x + xv.y) + (xv.z + xv.w);
             }
         }
         const float sc = float(scales[size_t(j) * NG + g]), bi = float(biases[size_t(j) * NG + g]);
@@ -121,9 +134,8 @@ _DOWN = """
     }
 """
 
-# The gate's second product and the gated mean (``_MIX``) for M rows: a simdgroup a dimension, its lanes split among
-# the streams, a stream's among its row's groups of 64 inputs (8-bit), a group's among its words, each read once for
-# every row.
+# The gate's second product and the gated mean (``_MIX``) for M rows: uchar4 + load_f4_ inner loop and subgroup
+# simd_shuffle_xor / simd_shuffle_down epilogue (replacing 4 full-simdgroup simd_sums and 4x redundant exp/loads).
 _UPMIX = """
     constexpr int NG = RANK / 64, LPS = 32 / N, LPG = LPS / NG, WPL = 16 / LPG;
     const uint lane = thread_index_in_simdgroup;
@@ -134,24 +146,33 @@ _UPMIX = """
     float qs[M], xs[M];
     for (int m = 0; m < M; m++) { qs[m] = 0.0f; xs[m] = 0.0f; }
     for (int k = 0; k < WPL; k++) {
-        const uint word = wp[k];
-        const float w0 = float(word & 0xffu), w1 = float((word >> 8) & 0xffu), w2 = float((word >> 16) & 0xffu), w3 = float(word >> 24);
+        const float4 wv = float4(as_type<uchar4>(wp[k]));
         for (int m = 0; m < M; m++) {
-            const device T* a = act + size_t(m) * RANK + g * 64 + (h * WPL + k) * 4;
-            const float x0 = float(a[0]), x1 = float(a[1]), x2 = float(a[2]), x3 = float(a[3]);
-            qs[m] += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-            xs[m] += (x0 + x1) + (x2 + x3);
+            const float4 xv = load_f4_<T>(act + size_t(m) * RANK + g * 64 + (h * WPL + k) * 4);
+            qs[m] += dot(wv, xv);
+            xs[m] += (xv.x + xv.y) + (xv.z + xv.w);
         }
     }
     const float sc = float(scales[r * NG + g]), bi = float(biases[r * NG + g]);
     for (int m = 0; m < M; m++) {
         const float part = sc * qs[m] + bi * xs[m];
-        float sum = 0.0f;
-        for (uint t = 0; t < N; t++) {
-            const float up = float(T(simd_sum(s == t ? part : 0.0f)));
-            sum += float(T(1.0f / (1.0f + metal::precise::exp(-up)))) * float(normed[(size_t(m) * N + t) * D + d]);
+        if constexpr ((LPS & (LPS - 1)) == 0) {
+            float up_s = part;
+            for (uint off = LPS / 2; off > 0; off >>= 1) up_s += simd_shuffle_xor(up_s, off);
+            up_s = float(T(up_s));
+            float sum = (lane % LPS == 0)
+                ? float(T(1.0f / (1.0f + metal::precise::exp(-up_s)))) * float(normed[(size_t(m) * N + s) * D + d])
+                : 0.0f;
+            for (uint off = 16; off >= LPS; off >>= 1) sum += simd_shuffle_down(sum, off);
+            if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
+        } else {
+            float sum = 0.0f;
+            for (uint t = 0; t < N; t++) {
+                const float up = float(T(simd_sum(s == t ? part : 0.0f)));
+                sum += float(T(1.0f / (1.0f + metal::precise::exp(-up)))) * float(normed[(size_t(m) * N + t) * D + d]);
+            }
+            if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
         }
-        if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
     }
 """
 
@@ -278,18 +299,46 @@ _ROUTE = """
     }
 """
 
-# a row's routed experts summed by their weights, plus its gated shared expert, added to each stream by its weight
-_FEED = """
-    const uint i = thread_position_in_grid.x, row = thread_position_in_grid.y;
-    const uint s = i / D, d = i % D;
-    constexpr int KK = K + SH;  // (SH: the shared expert's output is the slot after the K routed ones, its weight the gate)
-    float acc = 0.0f;
-    for (int k = 0; k < K; k++) acc += float(ys[(size_t(row) * KK + k) * D + d]) * weights[row * KK + k];
-    const T part = SH ? T(float(T(weights[row * KK + K])) * float(ys[(size_t(row) * KK + K) * D + d]))
-                      : T(float(T(gate[row])) * float(shared[size_t(row) * D + d]));
-    const T y = T(float(T(acc)) + float(part));
-    const float w = 2.0f / (1.0f + metal::precise::exp(-float(inj[row * N + s]) / float(N)));
-    out[size_t(row) * N * D + i] = T(float(streams[size_t(row) * N * D + i]) + float(y) * w);
+# Vectorized float4 expert + shared residual stream injection, optionally fusing the next layer's hc_norm (NEXT_NORM).
+_FEED_NORM = """
+    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG, KK = K + SH;
+    constexpr bool FULL = (P4 * 4 * TG == D);
+    const uint t = thread_position_in_threadgroup.x, sr = threadgroup_position_in_grid.y;
+    const uint row = sr / N, s = sr % N;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float buf[1][NS];
+    threadgroup float red[1];
+    const float w_inj = 2.0f * sigmoid_(float(inj[row * N + s]) / float(N));
+    const float g_sh = float(T(SH ? weights[row * KK + K] : gate[row]));
+    const size_t sbase = (size_t(row) * N + s) * D;
+    float4 val[P4];
+    float part[1] = {0.0f}, tot[1];
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D) {
+            float4 acc = float4(0.0f);
+            for (int k = 0; k < K; k++) acc = fma(load_f4_<T>(ys + (size_t(row) * KK + k) * D + d), weights[row * KK + k], acc);
+            float4 shv;
+            if constexpr (SH) {
+                shv = load_f4_<T>(ys + (size_t(row) * KK + K) * D + d);
+            } else {
+                shv = load_f4_<T>(shared + size_t(row) * D + d);
+            }
+            const float4 yv = round_f4_<T>(round_f4_<T>(acc) + round_f4_<T>(shv * g_sh));
+            const float4 nv = round_f4_<T>(load_f4_<T>(streams + sbase + d) + yv * w_inj);
+            store_f4_<T>(out + sbase + d, nv);
+            if constexpr (NEXT_NORM) { val[c] = nv; part[0] += dot(nv, nv); }
+        }
+    }
+    if constexpr (NEXT_NORM) {
+        REDUCE2(1, part, tot)
+        const float r = metal::rsqrt(tot[0] / float(D) + prm[0]);
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D)
+                store_f4_<T>(next_normed + sbase + d, val[c] * r * (*((const device packed_float4*)(next_w + s * D + d))));
+        }
+    }
 """
 
 ROUTE_ROWS = 32  # one threadgroup, a simdgroup a row
@@ -428,11 +477,24 @@ def _kernel(name, inputs, outputs, source):
     return _K[name]
 
 
+_SIMD_WIDTH = 32
+_NORM_VEC_MIN_DIMS = 128
+_NORM_MAX_TG4 = 512
+_NORM_MAX_TG = 1024
+
+
 def _tg(dims: int) -> int:
-    """The threadgroup a row's norm takes: up to 1,024 threads, a count that divides the stream's width."""
-    tg = min(1024, dims) // 32 * 32
-    while tg > 32 and dims % tg:
-        tg -= 32
+    """The threadgroup a single stream's norm takes: prefers 4-wide float4 threads (up to 512) when dims >= 128."""
+    if dims >= _NORM_VEC_MIN_DIMS and dims % 4 == 0:
+        d4 = dims // 4
+        tg = min(_NORM_MAX_TG4, d4) // _SIMD_WIDTH * _SIMD_WIDTH
+        while tg > _SIMD_WIDTH and d4 % tg:
+            tg -= _SIMD_WIDTH
+        if d4 % tg == 0:
+            return tg
+    tg = min(_NORM_MAX_TG, dims) // _SIMD_WIDTH * _SIMD_WIDTH
+    while tg > _SIMD_WIDTH and dims % tg:
+        tg -= _SIMD_WIDTH
     return tg
 
 
@@ -450,7 +512,7 @@ class FusedGatedResidual:
         y, inj = (none, none) if put is None else (put[0].reshape(M, D), put[1])
         normed, moved = _kernel("norm", ["streams", "weight", "prm", "y", "inj"], ["normed", "moved"], _NORM)(
             inputs=[rows, self._w, self._eps, y, inj], template=[("T", T), ("N", n), ("D", D), ("TG", tg), ("PUT", put is not None)],
-            grid=(tg, M, 1), threadgroup=(tg, 1, 1), output_shapes=[rows.shape, rows.shape if put is not None else (1,)],
+            grid=(tg, n * M, 1), threadgroup=(tg, 1, 1), output_shapes=[rows.shape, rows.shape if put is not None else (1,)],
             output_dtypes=[T, T])
         return normed if put is None else (normed, moved.reshape(streams.shape))
 
@@ -756,9 +818,9 @@ class FusedMoe:
         return bool(self.norm_topk_prob and R <= ROUTE_ROWS and E % 32 == 0 and E <= 1024 and R * k <= 1024 and k <= E
                     and experts_fit(rows, sw.gate_up_proj, sw.down_proj, wide=True))
 
-    def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int):
+    def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int, next_hc=None):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
-        weights before their sigmoid; None where the kernels do not take these (a prompt, another dtype)."""
+        weights before their sigmoid; with ``next_hc``, also computes ``next_hc.norm(out)`` in the same kernel."""
         from .moe import experts_down, experts_up
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
@@ -772,12 +834,17 @@ class FusedMoe:
         inds, weights, order, gate = route(self.route_proj(rows), k, slot)
         h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
         ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
-        out = _kernel("feed", ["ys", "weights", "gate", "shared", "streams", "inj"], ["out"], _FEED)(
-            inputs=[ys, weights, gate, gate if slot else self._shared(rows), streams.reshape(R, n * D), inj],
-            template=[("T", T), ("N", n), ("D", D), ("K", k), ("SH", int(slot))], grid=(n * D, R, 1), threadgroup=(256, 1, 1),
-            output_shapes=[(R, n * D)], output_dtypes=[T])[0]
-        return out.reshape(streams.shape)
-
+        has_next = next_hc is not None
+        tg = next_hc._tg if has_next else _tg(D)
+        nw = next_hc._w if has_next else weights
+        ne = next_hc._eps if has_next else weights
+        out, next_normed = _kernel("feed_norm", ["ys", "weights", "gate", "shared", "streams", "inj", "next_w", "prm"],
+                                   ["out", "next_normed"], _FEED_NORM)(
+            inputs=[ys, weights, gate, ys if slot else self._shared(rows), streams.reshape(R, n * D), inj, nw, ne],
+            template=[("T", T), ("N", n), ("D", D), ("K", k), ("TG", tg), ("SH", int(slot)), ("NEXT_NORM", has_next)],
+            grid=(tg, n * R, 1), threadgroup=(tg, 1, 1),
+            output_shapes=[(R, n * D), (R, n * D) if has_next else (1,)], output_dtypes=[T, T])
+        return (out.reshape(streams.shape), next_normed) if has_next else out.reshape(streams.shape)
 
 def fuse_moe(block) -> bool:
     """A layer's experts in place; False (unchanged) where the router or the experts are not the build's."""
@@ -810,21 +877,27 @@ def fuse_moe(block) -> bool:
 
 class FusedLayer:
     """A decoder layer with the add after its first sublayer in the kernel that norms the streams for its second,
-    and its experts and the add after them ``FusedMoe.into`` where that takes the rows."""
+    and its experts and the add after them ``FusedMoe.into`` (fusing the next layer's ``attn_hyper_connection.norm``
+    when ``next_hc`` is given)."""
 
-    def __call__(self, streams: mx.array, tokens: mx.array, cache=None, extra=None) -> mx.array:
+    def __call__(self, streams: mx.array, tokens: mx.array, cache=None, extra=None, *, normed=None, next_hc=None):
         a, m = self.attn_hyper_connection, self.mlp_hyper_connection
         if not (isinstance(a, FusedGatedResidual) and isinstance(m, FusedGatedResidual)):
-            return super().__call__(streams, tokens, cache, extra)
+            out = super().__call__(streams, tokens, cache, extra)
+            return (out, None) if next_hc is not None else out
         if "ple" in self:
             streams = (streams.astype(mx.float32) + self.ple(streams, tokens, extra).astype(mx.float32)).astype(streams.dtype)
+            normed = None
         if COMPILE and streams.size // streams.shape[-1] <= FEW_ROWS:
-            out = self._replayed(streams, cache, extra)
+            out = self._replayed(streams, cache, extra, normed=normed, next_hc=next_hc)
             if out is not None:
                 return out
-        x, weights = a(streams)
-        normed, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
-        x, weights = m.read(normed, streams.shape[:-1])
+        x, weights = a.read(normed, streams.shape[:-1]) if normed is not None else a(streams)
+        normed_m, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
+        x, weights = m.read(normed_m, streams.shape[:-1])
+        if next_hc is not None:
+            res = self.mlp.into(x, streams, weights, m.n, next_hc=next_hc)
+            return res if res is not None else (m.put(streams, self.mlp(x), weights), None)
         out = self.mlp.into(x, streams, weights, m.n)
         return out if out is not None else m.put(streams, self.mlp(x), weights)
 
@@ -837,7 +910,7 @@ class FusedLayer:
                 return out
         return hc.put(streams, self.mlp(x), weights)
 
-    def _replayed(self, streams: mx.array, cache, extra):
+    def _replayed(self, streams: mx.array, cache, extra, *, normed=None, next_hc=None):
         """A few rows' step with the layer's operations replayed by MLX (``mx.compile``), not made again by Python: the
         same kernels on the same weights, so the same numbers. A token's step is some 2,000 operations, and making
         them took Python 5 ms of an M4 Pro, a fifth of Qwen3.8-Flash-Next's step there and, with what MLX takes to
@@ -857,17 +930,19 @@ class FusedLayer:
         if not ok:
             return None
         if not self.is_linear:
-            x, weights = a(streams)
+            x, weights = a.read(normed, streams.shape[:-1]) if normed is not None else a(streams)
             y = self.mixed(x, cache, extra)
-            fn = fns.get("feed")
+            feed_fns = fns.setdefault("feed", {})
+            key = id(next_hc) if next_hc is not None else None
+            fn = feed_fns.get(key)
             if fn is None:
 
                 def feed(streams, y, weights):
-                    normed, moved = m.norm(streams, (y, weights))
-                    x, inj = m.read(normed, moved.shape[:-1])
-                    return mlp.into(x, moved, inj, m.n)
+                    normed_m, moved = m.norm(streams, (y, weights))
+                    x, inj = m.read(normed_m, moved.shape[:-1])
+                    return mlp.into(x, moved, inj, m.n, next_hc=next_hc)
 
-                fn = fns["feed"] = mx.compile(feed)
+                fn = feed_fns[key] = mx.compile(feed)
             return fn(streams, y, weights)
         from .fuse import _GDN_MAX_S, USE_GDN_KERNEL
         from .gdn_kernel import gdn_decode
@@ -879,27 +954,77 @@ class FusedLayer:
                 and cache[1].dtype == mx.float32 and cache[0].dtype == T and (S <= _GDN_MAX_S or (wants and S <= 16))):
             return None
         want = wants and S > 1
-        fn = fns.get(("gdn", want))
+        has_normed = normed is not None
+        key = ("gdn", want) if not has_normed and next_hc is None else ("gdn", want, has_normed, id(next_hc) if next_hc is not None else None)
+        fn = fns.get(key)
         if fn is None:
 
-            def step(streams, conv, state):
-                x, weights = a(streams)
+            def _run(streams, conv, state, x, weights):
                 proj = mx.concatenate([product(lin.in_proj_qz, x), lin.in_proj_ba(x)], axis=-1)
                 outs = gdn_decode(proj, conv, lin._conv_w, lin.A_log, lin.dt_bias, state, lin.norm.weight, lin.num_k_heads,
                                   lin.num_v_heads, lin.head_k_dim, lin.head_v_dim, states=want, sigmoid_gate=lin._sigmoid_gate)
-                normed, moved = m.norm(streams, (product(lin.out_proj, outs[0]), weights))
-                x, inj = m.read(normed, moved.shape[:-1])
-                out = mlp.into(x, moved, inj, m.n)
-                return (out, outs[1], outs[2]) + ((outs[3], proj[..., : lin.conv_dim]) if want else ())
+                normed_m, moved = m.norm(streams, (product(lin.out_proj, outs[0]), weights))
+                x, inj = m.read(normed_m, moved.shape[:-1])
+                res = mlp.into(x, moved, inj, m.n, next_hc=next_hc)
+                out_pair = res if next_hc is not None else (res,)
+                return out_pair + (outs[1], outs[2]) + ((outs[3], proj[..., : lin.conv_dim]) if want else ())
 
-            fn = fns[("gdn", want)] = mx.compile(step)
-        outs = fn(streams, cache[0], cache[1])
+            step = ((lambda streams, conv, state, normed_in: _run(streams, conv, state, *a.read(normed_in, streams.shape[:-1])))
+                    if has_normed else (lambda streams, conv, state: _run(streams, conv, state, *a(streams))))
+            fn = fns[key] = mx.compile(step)
+        outs = fn(streams, cache[0], cache[1], normed) if has_normed else fn(streams, cache[0], cache[1])
+        idx = 2 if next_hc is not None else 1
         if want:  # (what takes a pass back: FusedGatedDeltaNet._mix's)
-            cache.token_states = outs[3]
-            cache.token_conv = (cache[0], outs[4])
-        cache[0], cache[1] = outs[1], outs[2]
+            cache.token_states = outs[idx + 2]
+            cache.token_conv = (cache[0], outs[idx + 3])
+        cache[0], cache[1] = outs[idx], outs[idx + 1]
         cache.advance(S)
-        return outs[0]
+        return (outs[0], outs[1]) if next_hc is not None else outs[0]
+
+
+class FusedBody:
+    """Body with cross-layer ``_FEED_NORM`` fusion across consecutive fused layers and the final mixer."""
+
+    def _run_streams(self, inputs: mx.array, cache=None, want_final_norm: bool = False):
+        h = self.embed_tokens(inputs)
+        streams = mx.concatenate([h] * self.args.hc_count, axis=-1)
+        at, n_layers, normed = 0, len(self.layers), None
+        mixer = self.hyper_connection_mixer
+        every = int(self.hand_over)  # (True: every layer; n: every n-th, qwen4_fast.calibrate's choice on another GPU)
+        for i, (layer, two) in enumerate(zip(self.layers, self.extras())):
+            own = cache[at] if cache is not None else None
+            extra = cache[at + 1] if cache is not None and two else None
+            at += 2 if two else 1
+            next_hc = None
+            if isinstance(layer, FusedLayer):
+                if i + 1 < n_layers:
+                    nxt = self.layers[i + 1]
+                    if isinstance(nxt, FusedLayer) and "ple" not in nxt and isinstance(nxt.attn_hyper_connection, FusedGatedResidual):
+                        next_hc = nxt.attn_hyper_connection
+                elif want_final_norm and isinstance(mixer, FusedGatedResidual):
+                    next_hc = mixer
+                if next_hc is not None:
+                    streams, normed = layer(streams, inputs, own, extra, normed=normed, next_hc=next_hc)
+                else:
+                    streams, normed = layer(streams, inputs, own, extra, normed=normed), None
+            else:
+                streams, normed = layer(streams, inputs, own, extra), None
+            if every and (i + 1) % every == 0:
+                mx.async_eval(streams, normed) if normed is not None else mx.async_eval(streams)
+        draft = getattr(self, "draft", None)
+        if draft is not None and cache is not None and len(cache) >= at + draft.cache_entries:
+            draft.absorb(streams, h, cache[at: at + draft.cache_entries])
+        return streams, normed
+
+    def streams(self, inputs: mx.array, cache=None) -> mx.array:
+        return self._run_streams(inputs, cache, want_final_norm=False)[0]
+
+    def __call__(self, inputs: mx.array, cache=None) -> mx.array:
+        streams, final_normed = self._run_streams(inputs, cache, want_final_norm=True)
+        if final_normed is not None:
+            x, _ = self.hyper_connection_mixer.read(final_normed, streams.shape[:-1])
+            return x
+        return self.hyper_connection_mixer(streams)
 
 
 def fuse_layer(layer) -> bool:
@@ -921,8 +1046,14 @@ def drafts_ok(lm, cache) -> bool:
     n-gram layer's two tokens and the drafting head's streams."""
     from .fuse import USE_GDN_KERNEL
 
-    lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
-    if not USE_GDN_KERNEL or not all(getattr(m, "_gdn_ok", False) for m in lin):
+    if not USE_GDN_KERNEL:
+        return False
+    gdn_ok = getattr(lm, "_qwen4_gdn_ok", None)
+    if gdn_ok is None:
+        lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
+        gdn_ok = all(getattr(m, "_gdn_ok", False) for m in lin)
+        object.__setattr__(lm, "_qwen4_gdn_ok", gdn_ok)
+    if not gdn_ok:
         return False
     for c in cache:
         if isinstance(c, ArraysCache):
@@ -1055,6 +1186,9 @@ def fuse(model) -> int:
     """Fuse a Qwen4 text model in place. Returns the number of layers changed."""
     n = sum(fuse_layer(layer) for layer in model.model.layers)
     fuse_hyper(model.model.hyper_connection_mixer)
+    if not isinstance(model.model, FusedBody):
+        orig_body = type(model.model)
+        model.model.__class__ = type("FusedQwen4Body", (FusedBody, orig_body), {"__module__": orig_body.__module__})
     model.model.hand_over = True  # (a layer at a time to the GPU: see Body)
     mx.eval(model.parameters())
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)
