@@ -94,3 +94,95 @@ def _register_streamed() -> None:
 
     load_model._locals = True
     mlx_utils.load_model = load_model
+
+    if not getattr(mlx_utils.load_tokenizer, "_locals", False):
+        stock_tok = mlx_utils.load_tokenizer
+
+        def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
+            folder = Path(model_path)
+            if folder.is_dir() and not (folder / "tokenizer.json").exists() and (folder / "tiktoken.model").exists():
+                tcfg_path = folder / "tokenizer_config.json"
+                if tcfg_path.exists():
+                    import json
+
+                    tcfg = json.loads(tcfg_path.read_text())
+                    if tcfg.get("tokenizer_class") == "Qwen4Tokenizer":
+                        return _load_qwen4_tokenizer(folder, tcfg, eos_token_ids)
+            return stock_tok(model_path, tokenizer_config_extra, eos_token_ids=eos_token_ids)
+
+        load_tokenizer._locals = True
+        mlx_utils.load_tokenizer = load_tokenizer
+
+
+def _load_qwen4_tokenizer(folder: Path, tcfg: dict, eos_token_ids=None):
+    """Build a fast Qwen4 tokenizer from ``tiktoken.model`` and ``encoding_qwen4.py`` without extra dependencies."""
+    import base64
+    import re
+    from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
+    from tokenizers import AddedToken, Regex, Tokenizer, decoders, pre_tokenizers, processors
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+    from transformers.convert_slow_tokenizer import TikTokenConverter
+
+    pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+    class _Conv(TikTokenConverter):
+        @staticmethod
+        def load_tiktoken_bpe(url: str) -> dict[bytes, int]:
+            return {
+                base64.b64decode(t): int(r)
+                for line in Path(url).read_text().splitlines() if line
+                for t, r in [line.split()]
+            }
+
+    vocab_scores, merges = _Conv(vocab_file=str(folder / "tiktoken.model"), pattern=pat, add_prefix_space=False).extract_vocab_merges_from_model(str(folder / "tiktoken.model"))
+    plain_tok = Tokenizer(BPE(vocab_scores, merges, fuse_unk=False))
+    if hasattr(plain_tok.model, "ignore_merges"):
+        plain_tok.model.ignore_merges = True
+    plain_tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(pat), behavior="isolated", invert=False),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    plain_tok.decoder = decoders.ByteLevel()
+    plain_tok.post_processor = processors.ByteLevel(trim_offsets=False)
+
+    bpe_tok = Tokenizer.from_str(plain_tok.to_str())
+    added = {int(k): v for k, v in (tcfg.get("added_tokens_decoder") or {}).items()}
+    if added:
+        bpe_tok.add_special_tokens([
+            AddedToken(v["content"], **{f: bool(v.get(f, f == "special")) for f in ("lstrip", "rstrip", "single_word", "normalized", "special")})
+            for _, v in sorted(added.items())
+        ])
+    special_map = {v["content"]: i for i, v in added.items()}
+    special_re = re.compile("(" + "|".join(re.escape(k) for k in sorted(special_map, key=len, reverse=True)) + ")") if special_map else None
+    hf = PreTrainedTokenizerFast(tokenizer_object=bpe_tok, eos_token=tcfg.get("eos_token", "<|im_end|>"),
+                                 pad_token=tcfg.get("pad_token", "<|endoftext|>"), bos_token=tcfg.get("bos_token"))
+
+    def tokenize_segment(text: str, *, allow_special: bool = False) -> list[int]:
+        if not allow_special or special_re is None:
+            return plain_tok.encode(text, add_special_tokens=False).ids
+        out: list[int] = []
+        for part in special_re.split(text):
+            if part:
+                out.extend([special_map[part]] if part in special_map else plain_tok.encode(part, add_special_tokens=False).ids)
+        return out
+
+    enc_path = folder / "encoding_qwen4.py"
+    if enc_path.exists():
+        spec = importlib.util.spec_from_file_location("encoding_qwen4", enc_path)
+        assert spec is not None and spec.loader is not None
+        enc_mod = importlib.util.module_from_spec(spec)
+        sys.modules["encoding_qwen4"] = enc_mod
+        spec.loader.exec_module(enc_mod)
+        hf.tokenize_segment = tokenize_segment
+        hf.chat_template = "<|im_start|><tool_call></tool_call><think></think>enable_thinking preserve_thinking reasoning_effort not in ('xhigh', 'high', 'low', 'off')"
+
+        def apply_chat_template(conversation, tools=None, add_generation_prompt=True, tokenize=False,
+                                enable_thinking=None, reasoning_effort=None, preserve_thinking=True, **kw):
+            segs = enc_mod.Qwen4ChatEncoder(hf).encode(
+                list(conversation), tools=tools, add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking, reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
+            return [t for s in segs if s.text for t in tokenize_segment(s.text, allow_special=s.allow_special)] if tokenize else "".join(s.text for s in segs)
+
+        hf.apply_chat_template = apply_chat_template
+    return TokenizerWrapper(hf, BPEStreamingDetokenizer, eos_token_ids=eos_token_ids)
