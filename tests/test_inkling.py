@@ -730,7 +730,7 @@ def test_the_draft_models_context_is_the_targets_passes(fused, prompt_len):
 
 
 def test_the_draft_is_the_one_its_unquantized_head_makes(monkeypatch):
-    """8-bit folded Markov head matches float32 reference with active softcap."""
+    """8-bit folded Markov head with fused Metal step/reduce+GRU matches float32 reference with active softcap."""
     monkeypatch.setitem(DRAFT, "markov_rank", 64)
     m = _model(seed=11, experts="q", fused=False, draft=True)
     m.lm_head.weight = (m.lm_head.weight * 8.0).astype(mx.bfloat16)
@@ -1325,3 +1325,62 @@ def test_batched_loop_message_mix_all_row_counts(monkeypatch):
     assert _close(fused(mx.array([[10]]), cache=b), ref(mx.array([[10]]), cache=a))
     assert _close(fused(mx.array([[20, 30, 40, 50]]), cache=b), ref(mx.array([[20, 30, 40, 50]]), cache=a))
     assert any(s[0] == 1 for s in calls) and any(s[0] == 4 for s in calls)
+
+
+@pytest.mark.parametrize("rank", [64, 128])
+def test_markov_gpu_early_exit_matches_full_prefix(rank, monkeypatch):
+    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps (K=64 and fast K=128 paths)."""
+    monkeypatch.setitem(DRAFT, "markov_rank", rank)
+    m = _model(seed=15, experts="q", fused=False, draft=True)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(12)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    own = cache[len(cache) - 3:]
+    full_t, full_p = m.mtp.draft(7, own)
+    mx.eval(full_t, full_p)
+    ft, fp = full_t.tolist(), full_p.tolist()
+    min_cum = fp[0] * fp[1] * 0.999 if len(fp) >= 2 else 0.5
+    early_t, early_p = m.mtp.draft(7, own, min_p1=0.0, min_cum=min_cum)
+    mx.eval(early_t, early_p)
+    et, ep = early_t.tolist(), early_p.tolist()
+    cum = 1.0
+    for i, (t0, p0) in enumerate(zip(ft, fp)):
+        assert et[i] == t0 and abs(ep[i] - p0) < 1e-4
+        cum *= p0
+        if cum <= min_cum:
+            assert all(p == 0.0 for p in ep[i + 1:])
+            break
+    abort_t, abort_p = m.mtp.draft(7, own, min_p1=0.999999, min_cum=0.0)
+    mx.eval(abort_t, abort_p)
+    ap = abort_p.tolist()
+    if fp[0] <= 0.999999:
+        assert abs(ap[0] - fp[0]) < 1e-4 and all(p == 0.0 for p in ap[1:])
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_dflare_mix_norm_parity_and_tail_cap():
+    from locals import inkling_draft as idraft
+    m = _model(seed=29, experts="q", fused=False, draft=True)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    drafter = m.mtp
+    D = drafter.cfg["hidden_size"]
+    ntaps = len(drafter.cfg["target_layer_ids"])
+    alpha = drafter._alpha
+    for L in (1, 5, 40):
+        feats = mx.random.normal((1, L, ntaps, D), key=mx.random.key(29 + L)).astype(mx.bfloat16)
+        mx.eval(feats)
+        for row, norm in enumerate([l.dflare_norm for l in drafter.layers] + [drafter.markov_head.dflare_norm]):
+            r_idx = row if row < len(drafter.layers) else -1
+            got = drafter.mix(feats, r_idx, norm)
+            ref = norm(mx.sum(feats.astype(mx.float32) * alpha[r_idx][None, None, :, None], axis=2)).astype(feats.dtype)
+            mx.eval(got, ref)
+            assert mx.array_equal(got, ref)
+        c_fast = drafter.make_cache()
+        drafter.absorb(feats, c_fast)
+        mx.eval(c_fast[0].ink_feats)
+        assert c_fast[0].ink_feats.shape[1] == min(L, idraft._INK_FEATS_TAIL)
