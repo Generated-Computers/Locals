@@ -304,3 +304,11 @@ Toward bases with nondecreasing pointers ("ordered" bases). Two cases beyond a f
 - For the potentials of Lemma 159: potentials that are nonnegative at every state, and a density
   that may vary over the whole interval [l_4, mu_4] inside one window, are too pessimistic; narrow
   boxes of the density around its value at the start of the window work.
+
+## deduction/ — bounded-memory deduction on block bases
+
+The program behind the section "Bounded-memory deduction on block bases": exact values of the
+existential 3-pebble game, route-depth potentials with the naive and the drop rule for held truths,
+windowed potentials and their certificates, and the closed-form statistics (cut damage, ladders,
+gaps excluded by hypothesis (W), floor rises). Unlike the folders above, the certificates in that
+section are computed by this program; see `deduction/README.md` for the commands.

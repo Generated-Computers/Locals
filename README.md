@@ -652,7 +652,10 @@ the natural parallel iterations. On bases in which every gate reads a fixed larg
 it is fast from noise 0.008 on, far below the hardness level, and at every positive noise level
 if one explicit model loses its open positions fast enough at one depth, as it does in
 simulation; below 0.22 that model is controlled by weight functions checked in exact arithmetic.
-It is one standalone paper
+A new section studies sound deduction that remembers three values: it is fast wherever the
+pruned iteration is, and on unsmoothed random block bases the paper proves that a single derived
+truth far below the output is not a bottleneck (under a stated hypothesis), toward a conjectured
+linear lower bound. It is one standalone paper
 that merges the Generated Computers manuscripts on random and smoothed Sequential NOR. Its source, the
 programs behind its computer-assisted proofs and the records of automated referees are in
 [`sequential-nor/`](sequential-nor/), and the deterministic lemmas behind its embeddings are

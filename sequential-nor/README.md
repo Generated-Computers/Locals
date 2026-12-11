@@ -5,7 +5,7 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
 
 - [`paper.tex`](paper.tex): the LaTeX source.
 - [`verification/scripts/`](verification/scripts/): the programs that the proofs and remarks
-  cite. Section 22 of the paper says what each one does and how to run it. Programs that are part
+  cite. Section 23 of the paper says what each one does and how to run it. Programs that are part
   of a proof work in exact rational or interval arithmetic.
 - [`verification/referee-scripts/`](verification/referee-scripts/): programs that automated
   referees wrote to check sections of the paper; kept as a record.
@@ -16,6 +16,23 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
 
 ## Results added in this version
 
+- **Bounded-memory deduction (Section 22, new).** Sound deduction that remembers three values
+  (the existential 3-pebble game on the formula that asserts a wrong output) refutes it in
+  O(D log n) rounds, D the depth of the relevance-pruned iteration (Proposition 258), so it is fast
+  wherever that iteration is. On unsmoothed random block bases the exact round counts grow
+  linearly, about 1.5 to 2.1 times the number of blocks; Conjecture 259 states the linear lower
+  bound. Proved toward it: a potential certificate (Lemma 260); the floor of the route defects
+  never falls (Lemma 261); a held truth at a true-one position harms nothing beyond its readers
+  (Lemma 262); the drop rule for a held truth at OR positions and a ladder lemma (Lemma 263); and
+  **no deep bottleneck** (Theorem 264): a single truth h blocks below the output lowers the route
+  depth by 2 or more with probability O(r(m)^h), r(12) < 0.46, uniformly in the length, under a
+  hypothesis (W) on rare defect gaps (about 0.002 per block for m >= 12). Lemma 265 reduces the
+  top of the circuit to two statements about single pebbles, which hold exactly in every run. The
+  bottlenecks that the naive cut rule finds are artefacts: the exact value with the cut held
+  equals the empty value on all four instances tested (Table 1). The program is
+  `verification/exploration/deduction/rt4.c`; it also gives certificates R3 >= 9 to 31 on eleven
+  instances. The lower bound itself is open; the remaining gaps are listed at the end of the
+  section.
 - **Fixed-distance bases, counting positions (Theorems 160, 164 and 167).** On the base in which
   every gate reads the gate H positions back, with H large, the relevance-pruned iteration
   finishes in O(log n) rounds at every noise level from 0.22 on. The earlier bound for this
@@ -60,5 +77,5 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
   logarithm; and the two-row argument fails for bases with two distances.
 
 Not refereed by a human. The proofs were developed with the assistance of an AI system; the
-paper's status paragraph and Section 22 say which steps rest on computations and which were read
+paper's status paragraph and Section 23 say which steps rest on computations and which were read
 by automated referees. Nothing here bears on P versus NC in the worst case.

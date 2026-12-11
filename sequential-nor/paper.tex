@@ -74,6 +74,16 @@ bundles (logarithmically many chains, reading random copies or one or two positi
 embeddings can be built in this form, so this method of proving hardness stops between $0.4468$
 and $0.455$.
 
+(4) \emph{Bounded-memory deduction.} A sound deduction that remembers three values (the
+existential $3$-pebble game on the formula that asserts a wrong output) refutes it in
+$O(D\log n)$ rounds, where $D$ is the depth of the relevance-pruned iteration, so it is fast
+wherever that iteration is. On unsmoothed random block bases its exact round counts grow linearly
+in the number of blocks. We reduce a linear lower bound to statements about positions with a single
+pebble, and prove the central one: a single derived truth $h$ blocks below the output is a
+bottleneck of the route depth with probability $O(r(m)^h)$, with $r(12)<0.46$, uniformly in the
+length, under a sparsity hypothesis on rare defect gaps. Exact game values show that the
+bottlenecks of the naive route model are artefacts. The lower bound itself remains open.
+
 None of this says anything about $\mathrm P$ versus $\mathrm{NC}$ in the worst case.
 \end{abstract}
 
@@ -83,7 +93,9 @@ None of this says anything about $\mathrm P$ versus $\mathrm{NC}$ in the worst c
 of an AI system. One law-of-large-numbers step in Section~\ref{sec:newton} is only sketched; it is
 marked there. All other proofs are complete; several rest on computations in exact or interval
 arithmetic, and Section~\ref{sec:checks} lists them together with the passes of automated
-referees and the deterministic lemmas that are checked in Lean.
+referees and the deterministic lemmas that are checked in Lean. Section~\ref{sec:deduction} states
+a conjecture and proves partial results toward it; its Theorem~\ref{thm:ded-nobottle} carries an
+explicit hypothesis, and it has not been read by a referee.
 
 \section{Introduction}\label{sec:intro}
 
@@ -126,7 +138,12 @@ shows that from noise $0.455$ on every layered base with wide bundles over a lon
 circuit embeddings built in this form included, is solved by the relevance-pruned iteration in
 $O(\log n)$ rounds; and
 Section~\ref{sec:levels} restates the hardness and the algorithms for the levels of NC and for
-polynomial speedups. Section~\ref{sec:checks} records the computations and checks.
+polynomial speedups. Section~\ref{sec:deduction} turns to a class of algorithms: sound deduction
+that remembers three values. It gives an upper bound through the pruned depth, reduces a linear
+lower bound on unsmoothed random block bases to statements about single pebbles, and proves that a
+single truth far below the output is not a bottleneck of the route depth (under a stated
+hypothesis); it also shows that the bottlenecks of a naive route model are not real.
+Section~\ref{sec:checks} records the computations and checks.
 
 \section{Setting}\label{sec:setting}
 
@@ -12211,6 +12228,333 @@ derive the hardness from $\mathrm P\not\subseteq\mathrm{BPNC}$.
 \end{enumerate}
 \end{remark}
 
+\section{Bounded-memory deduction on block bases}\label{sec:deduction}
+
+The lower bounds of Section~\ref{sec:block} are about two algorithms. This section studies a class
+that contains every sound deduction: an algorithm that derives values of positions from the
+clauses of the gates and never keeps more than three derived values at a time. The main results
+are an upper bound (three values suffice wherever the relevance-pruned iteration is fast,
+Proposition~\ref{prop:ded-upper}), a reduction of a linear lower bound on unsmoothed random block
+bases to statements about positions with one pebble (Lemma~\ref{lem:ded-top}), and a proof of the
+central one of them, that a single derived truth far below the output is not a bottleneck
+(Theorem~\ref{thm:ded-nobottle}), up to one sparsity hypothesis on rare defect gaps. A complete
+lower bound for this class remains open (Conjecture~\ref{conj:ded}); the computations of
+Section~\ref{sec:ded-data} support it.
+
+\subsection{The formula and the game}
+
+For an instance $j$ with trace $x$ let $F_v$ be the CNF on the variables $y_0,\dots,y_n$ with the
+unit clause $y_0$, for every gate $k\ge1$ with inputs $a=k-1$ and $b=j_k$ the clauses
+$(\neg y_k\vee\neg y_a)$, $(\neg y_k\vee\neg y_b)$ and $(y_k\vee y_a\vee y_b)$ (for a NOT gate
+$a=b$ and these are $(\neg y_k\vee\neg y_a)$ and $(y_k\vee y_a)$), and the unit clause
+$y_n=1-x_n$. The gate clauses force $y=x$, so $F_v$ is unsatisfiable: it asserts a wrong value of
+the output. A position $p$ with $y_p\ne x_p$ is a \emph{lie}, one with $y_p=x_p$ a \emph{truth}.
+
+In the existential $3$-pebble game on $F_v$ (Kolaitis and Vardi~\cite{dd-kv}) a position of the
+game is a partial assignment $S$ to at most two variables (the held pebbles). In a round Spoiler
+names a variable $p$, Duplicator answers a value $b$, and if $S\cup\{p{:}b\}$ falsifies a clause of
+$F_v$ Spoiler wins; otherwise Spoiler keeps a subset of $S\cup\{p{:}b\}$ with at most two elements.
+Let $R_3(F_v)$ be the least number of rounds in which Spoiler can force a win. A deduction that
+remembers three values is a Spoiler strategy, and $R_3$ is the round count of the best one; it is
+the propagation depth of $3$-consistency (Berkholz~\cite{dd-berkholz}), and the corresponding
+refutations derive only clauses with at most two literals (for the width version see Atserias and
+Dalmau~\cite{dd-ad}).
+
+\begin{proposition}[three values suffice]\label{prop:ded-upper}
+For every instance, $R_3(F_v)\le D(n)\,(\lceil\log_2 n\rceil+2)+2$, with $D$ the depth of
+\eqref{kp:eq-D}. In particular $R_3=O(\log^2 n)$ wherever the relevance-pruned iteration needs
+$O(\log n)$ rounds: on every base above noise $0.7288$ (Section~\ref{sec:allbases}), on block bases
+over zero gates above $4/9$, and on fixed-distance bases from noise $0.008$ on.
+\end{proposition}
+
+\begin{proof}
+Spoiler keeps a \emph{token}, a held lie $P$. He starts by naming $y_n$; Duplicator must answer the
+lie. Let $P\ge1$ be the token and $r$ an anchor of $P$ with $D(P)=1+V_r(P)$; recall that no
+relevant reset lies in $(r,P]$. Spoiler names $y_r$, holding $P$.
+
+If $r\ge1$ and $y_r$ lies, then $r$ is a reset, $x_r=0$, so $y_r=1$, and the clause
+$(\neg y_r\vee\neg y_{j_r})$ forces $y_{j_r}=0$ while $x_{j_r}=1$. Spoiler holds $r$, names
+$y_{j_r}$ and either wins or obtains the token $j_r$ with $D(j_r)\le V_r(P)=D(P)-1$.
+
+Otherwise $y_r$ is a truth (for $r=0$ by the unit clause). Holding a truth below and the lie $P$
+above, Spoiler halves the interval $\lceil\log_2n\rceil$ times and finds $g\in(r,P]$ with $y_{g-1}$
+a truth and $y_g$ a lie. If $g$ is a NOT gate, or if $x_{g-1}=1$, a clause of gate $g$ on
+$y_g,y_{g-1}$ is falsified. If $x_{g-1}=0$, gate $g$ is relevant and not a reset, so $x_{j_g}=0$,
+$x_g=1$, $y_g=y_{g-1}=0$, and the clause $(y_g\vee y_{g-1}\vee y_{j_g})$ forces $y_{j_g}=1$, a lie;
+Spoiler names $y_{j_g}$ and either wins or obtains the token $j_g$ with $D(j_g)\le V_r(P)=D(P)-1$,
+because $g\in R_r(P)$.
+
+At most two values are held between rounds. Every move of the token lowers $D$ by one and costs at
+most $\lceil\log_2n\rceil+2$ rounds; $D(i)\ge1$ for $i\ge1$, and a forced lie at position $0$ is
+refuted by the unit clause $y_0$ in one more round.
+\end{proof}
+
+\noindent Wide memory makes unsmoothed block bases easy: remembering $2m+1$ values, Spoiler names a
+whole block at a time, binary-searches over blocks for one that contains a lie above a block of
+truths, and then binary-searches the line between them; this refutes $F_v$ in
+$1+m(\lceil\log_2T\rceil+1)+\lceil\log_2m\rceil$ rounds. So a linear lower bound can only hold for
+memory well below the block width. On the other hand, exact values of the game on random block
+bases at noise $0$ (Section~\ref{sec:ded-data}) lie between $1.5T$ and $2.1T$ for $m=12$ and $m=16$.
+
+\begin{conjecture}\label{conj:ded}
+There are $m_0$ and $c>0$ such that for every $m\ge m_0$, on a random block base with noise $0$,
+$n_0\ge1$ zero gates and output the last position of block $T$, $R_3(F_v)\ge cT$ with probability
+$1-o(1)$ as $T\to\infty$.
+\end{conjecture}
+
+\subsection{Potentials and the route depth}
+
+\begin{lemma}[potential certificate]\label{lem:ded-pot}
+Let $\Phi$ map game positions to integers $\ge0$, and suppose Duplicator answers so that every
+position $S$ she reaches satisfies, for every variable $p$ she is asked, that her answer $b$ does
+not falsify a clause and $\Phi(K)\ge\Phi(S)-1-d$ for every kept set $K$, or else $\Phi(S)\le d$.
+Then $R_3(F_v)\ge(\Phi(\emptyset)-d)/(d+1)+1$.
+\end{lemma}
+
+\begin{proof}
+Each round lowers $\Phi$ by at most $d+1$ and Spoiler can win only from a position with
+$\Phi\le d$.
+\end{proof}
+
+\noindent The potential we use is an AND--OR depth of lies. Write $\ell(i)=t$ for $i\in\mathcal B_t$
+and $\ell(i)=-1$ for the zero gates below block $0$, and call the gates with a true-one input
+read through the line or the pointer as follows. A lie at $i$ with $x_i=0$ claims $y_i=1$; then both
+inputs claim $0$ and every input with $x=1$ lies, and Spoiler chooses which to follow (an \emph{AND}
+position). A lie at $i$ with $x_i=1$ claims $y_i=0$; then some input claims $1$, both inputs are
+truly $0$, and Duplicator chooses (an \emph{OR} position). Following a pointer costs one round of
+depth, following the line costs none. The \emph{route depth} is $\mathrm{rd}(0)=0$ and, for
+$i\ge1$,
+\[
+\mathrm{rd}(i)=\begin{cases}\min_{u}\,\bigl(c_u+\mathrm{rd}(u)\bigr) & x_i=0,\ u\text{ over the inputs with }x_u=1,\\
+\max\bigl(0,\max_{u}\,(c_u+\mathrm{rd}(u))\bigr) & x_i=1,\ u\text{ over the inputs }u\ne0,\end{cases}
+\]
+with $c_{i-1}=0$ and $c_{j_i}=1$ (and $\mathrm{rd}(u)$ replaced by $0$ for the positions that the
+output claim forces true in one step, which are never available to a lie). The \emph{defect} is
+$\delta(i)=\ell(i)+1-\mathrm{rd}(i)$. By induction $\delta\ge0$ on blocks $0,\dots,T$; in defect form an OR position takes the
+minimum and an AND position the maximum of $\delta'(u)$ over its options, where
+$\delta'(u)=\delta(u)+1$ if $u$ is the line input of the first position of a block (the block
+boundary) and $\delta'(u)=\delta(u)$ otherwise.
+
+\begin{lemma}[the floor]\label{lem:ded-floor}
+Let $\underline\delta(t)=\min_{i\in\mathcal B_t}\delta(i)$. Then $\underline\delta(t+1)\ge\underline\delta(t)$
+for $1\le t<T$, and $\underline\delta(1)=0$. Hence $\mathrm{rd}(n)=T+1-\underline\delta(T)-(\delta(n)-\underline\delta(T))$,
+where $\underline\delta(T)$ is the total rise of the floor and $\delta(n)-\underline\delta(T)$ is the excess of the output
+over it.
+\end{lemma}
+
+\begin{proof}
+Let $k=\underline\delta(t)$. The first position of block $t+1$ has the line option at defect
+$\ge k+1$ and the pointer option, in block $t$, at defect $\ge k$; both the minimum and the maximum
+are $\ge k$. Along block $t+1$ every later position has its line option in block $t+1$ (defect
+$\ge k$ by induction) and its pointer option in block $t$. Positions without options have route
+depth $0$ and defect $\ell+1\ge k$, since $k\le\ell(i)+1$ for every position of block $t$. In
+block $1$ the first position reads two zero gates of route depth $1$ and has route depth $2$, so
+$\underline\delta(1)=0$.
+\end{proof}
+
+\noindent In the data the floor almost never rises for $m\ge12$ (four rises in $4000$ levels for
+$m=12$, none in $3000$ for $m=16,20$), and $\mathrm{rd}(n)=T+1$ on almost every instance; a proof
+that the floor rises at rate $o(1)$ per level would give $\mathrm{rd}(n)=(1-o(1))T$.
+
+\emph{The cut.} The route potential of a position with held pebbles uses, for each held truth $c$,
+the route depth $\mathrm{rd}_c$ computed while Spoiler also holds $c$. The naive recursion lets
+Spoiler keep $c$ through every OR choice. That is wrong: at an OR position $v$ Spoiler holds $v$
+and $c$ and names one option; if Duplicator answers it truthfully, the other option must lie, and
+to follow it Spoiler must hold $v$, the answered option and the other option at once, so he drops
+$c$. Naming $c$ again later does not restore it, since Duplicator may then answer $c$ with a lie.
+This gives the \emph{drop rule}. Let $F_c$ be the set of positions that $c$ forces in one step. At
+an OR position $v\ne c$ the available options are its inputs other than $0$, $c$ and the
+output-forced positions; for an option $u$ put $B_u=c_u+\mathrm{rd}(u)$ and
+$A_u=c_u+\mathrm{rd}_c(u)$ (with $\mathrm{rd}_c(u)=\mathrm{rd}(u)$ if $u\in F_c$), capped at $B_u$. Then
+\[
+\mathrm{rd}_c(v)=\begin{cases}0&\text{no option},\\ A_u&\text{one option }u,\\
+\min\bigl(\max(A_u,B_w),\max(A_w,B_u)\bigr)&\text{two options }u,w;\end{cases}
+\]
+AND positions take the minimum of $c_u+\mathrm{rd}_c(u)$ over their true-one inputs, with value $0$
+for an input equal to $c$; and $\mathrm{rd}_c(c)=0$. The \emph{damage} of the cut is
+$\lambda_c=\mathrm{rd}-\mathrm{rd}_c\ge0$.
+
+\begin{lemma}[true-one cuts]\label{lem:ded-trueone}
+If $x_c=1$ then $\lambda_c(v)=0$ for every $v$ other than $c$ and the readers of $c$. This holds for
+the drop rule and for the naive rule.
+\end{lemma}
+
+\begin{proof}
+The readers of $c$ are exactly the positions that $c$ forces in one step (to $0$), together with its
+inputs. They have $x=0$, so no AND position uses them as an option, and an OR position that reads
+one of them uses its unconstrained depth. Position $c$ itself has $x_c=1$ and is an option of no
+OR position. By induction on positions, every other position has $\mathrm{rd}_c=\mathrm{rd}$.
+\end{proof}
+
+\begin{lemma}[ladder]\label{lem:ded-ladder}
+Let $x_c=0$, let $v$ be neither $c$ nor a reader of $c$, and use the drop rule.
+\begin{enumerate}[label=\textup{(\alph*)},leftmargin=2em]
+\item If $v$ is an OR position with two available options, then $\lambda_c(v)\le|B_u-B_w|$, and
+$\lambda_c(v)\ge2$ implies that the option with the larger $B$ has damage $\ge2$.
+\item If $v$ is an AND position, $\lambda_c(v)\le\max_u\lambda_c(u)$ over its true-one inputs.
+\item If $v$ is an OR position with one available option $u$, $\lambda_c(v)=\lambda_c(u)$ ($0$ if
+$u\in F_c$).
+\end{enumerate}
+\end{lemma}
+
+\begin{proof}
+(a) Let $B_u\ge B_w$, so $\mathrm{rd}(v)=B_u$. Since $\max(A_w,B_u)\ge B_u$,
+\[
+\mathrm{rd}_c(v)\ge\min\bigl(\max(A_u,B_w),B_u\bigr)\ge\min(B_w,B_u)=B_w,
+\]
+which gives the first claim; and
+$\lambda_c(v)\ge2$ forces $\max(A_u,B_w)\le B_u-2$, so $A_u\le B_u-2$. (b) and (c) are immediate
+from the recursion.
+\end{proof}
+
+\noindent For a position $v$ that is not the first of its block, $|B_u-B_w|=|\delta(v-1)-\delta(j_v)|$.
+We use the hypothesis
+\begin{itemize}[leftmargin=2em]
+\item[(W)] every OR position with two available options that is not the first position of its
+block has $|\delta(v-1)-\delta(j_v)|\le1$.
+\end{itemize}
+
+\begin{theorem}[no deep bottleneck]\label{thm:ded-nobottle}
+Let $r(m)=\bigl(1/m+\sqrt{1/m^2+8/m}\bigr)/2$, so $r(8)<0.57$, $r(12)<0.46$, $r(16)<0.39$. There
+are absolute constants $C,h_0$ such that on a random block base with noise $0$, for every $T$ and
+every $h\ge h_0$,
+\[
+\PP\bigl[\exists c,\ \ell(c)\le T-h:\ \lambda_c(n)\ge2,\ \text{and (W) holds on blocks }\ell(c)+1,\dots,T\bigr]
+\le\frac Cm\,r(m)^{h-h_0}.
+\]
+\end{theorem}
+
+\begin{proof}
+By Lemma~\ref{lem:ded-trueone} we may assume $x_c=0$. If $x_n=1$, position $n$ is an OR position
+with two options that is not the first of its block, so $\lambda_c(n)\le1$ by (W) and
+Lemma~\ref{lem:ded-ladder}(a). Otherwise Lemma~\ref{lem:ded-ladder} gives a path from $n$ down to a
+reader of $c$ along which the damage stays $\ge2$; it alternates between AND positions (which pass
+to a true-one input, an OR position) and OR positions. By (W) and Lemma~\ref{lem:ded-ladder}(a),(c),
+every OR position on it, apart from the reader of $c$ at its end and the two positions next to the
+output whose other input is output-forced, is the first position $f_t$ of its block: either a NOT
+gate ($j_{f_t}$ is the last position of block $t-1$, the only available option) or a two-option
+position with gap $\ge2$. From $f_t$ the path goes to an AND position $w$ of block $t-1$ ($w$ is the
+last position of block $t-1$ or $w=J_{f_t}$), and from $w$ to the next first position: to
+$f_{t-1}$ only if $w=f_{t-1}+1$, i.e.\ $J_{f_t}=f_{t-1}+1$ (probability $1/m$), or to $f_{t-2}$ if
+$J_w=f_{t-2}$ (probability $1/m$ for each of the two choices of $w$). Different steps use the pointers of
+different positions (a step from $f_t$ uses those of $f_t$ and of $w$), so for a fixed
+sequence of $a$ one-block and $b$ two-block steps the probability is at most $m^{-a}(2/m)^b$. The
+generating function $\sum_{a,b}\binom{a+b}{a}m^{-a}(2/m)^bz^{a+2b}$ has radius of convergence
+$1/r(m)$, so the sequences that cover $h-h_0$ blocks have total probability $O(r(m)^{h-h_0})$. The
+first step, from $n$, needs $J_n=f_{T-1}$ or one of the two output-forced positions, which costs a
+factor $O(1/m)$; the last step picks the cut and costs nothing.
+\end{proof}
+
+\noindent The naive rule has no such bound. Under it the damage bootstraps: an OR position whose two
+options are both damaged is damaged, a set of damaged positions of size about $m/2$ takes over the
+whole block, and a fully damaged block stays fully damaged above it. On random block bases with
+$m=12$ and $T=200$ this happens on $2$ of $20$ instances, with cuts $76$ and $175$ blocks below the
+output that lower the route depth by $125$ and $27$. These bottlenecks are not real: on the
+instances with $T=40$ where they occur, the exact value of the game with the cut held equals the
+value of the empty position (Table~\ref{tab:ded-takeover}).
+
+Hypothesis (W) fails at a few positions: two-option OR positions with gap $2$ that are not first in
+their block occur at about $0.002$ per block for $m\ge12$ and $0.006$--$0.008$ per block for
+$m=8,10$. Such a position is one more possible rung of the ladder (the path must still hit it with a
+pointer), so the bound should survive with a sparsity estimate for these positions, a statement
+about the defect process that we have not proved.
+
+\subsection{The output: a reduction to one-pebble positions}
+
+Near the output the claim $y_n=1-x_n$ acts like a lie that Spoiler never has to hold, and the route
+potential is too optimistic there: pairs of truths a few blocks below the output can be fatal even
+though each is harmless (a \emph{funnel}). We value the top $K$ blocks exactly. Let $\Phi_B$ be the
+route potential (the minimum over the lie sources of the position of their route depths, with each
+held truth as a cut under the drop rule, closed under forced answers and under taking subsets of
+the held set), and let $\Phi_K$ agree with $\Phi_B$ on positions with a held pebble below block
+$T-K+1$ and be the value of the game, continued by $\Phi_B$, on the others. Let
+$V=\Phi_K(\emptyset)$ and, for a position $p$, $M(p)=\max_b\bigl(1+\Phi_K(\{p{:}b\})\bigr)$.
+
+\begin{lemma}[top reduction]\label{lem:ded-top}
+Suppose (H1) every position $p$ in the top $K$ blocks with $M(p)\le V$ has $M(p)\ge1+\min\bigl(V,
+\mathrm{rd}(p)-c_1\bigr)$, and (H2) every position $p$ below them has
+$M(p)\ge1+\min\bigl(V,\mathrm{rd}(n)-c_2\bigr)$. Then
+$V\ge\min\bigl(\Phi_B(\emptyset),\ \mathrm{rd}(n)+1-c_2,\ 1+\min_p\mathrm{rd}(p)-c_1\bigr)$, the last
+minimum over the positions in (H1).
+\end{lemma}
+
+\begin{proof}
+The closures only lower values, starting from $\Phi_B$, so $V=\min\bigl(\Phi_B(\emptyset),\min_pM(p)\bigr)$.
+A position of the top blocks with $M(p)>V$ contributes at least $V+1$; one with $M(p)\le V$
+contributes at least $1+\min(V,\mathrm{rd}(p)-c_1)$; a position below contributes at least
+$1+\min(V,\mathrm{rd}(n)-c_2)$. A contribution $\ge V+1$ cannot be the minimum.
+\end{proof}
+
+\noindent Since $\mathrm{rd}(p)\ge\ell(p)+1-\delta(p)$, the lemma turns a lower bound on the window
+into two statements about single pebbles: lies near the top keep their route depth (H1), and a
+single truth below the window costs at most a constant (H2). Theorem~\ref{thm:ded-nobottle} is the
+closed-form core of (H2). With the drop rule and $K=7$, all our runs satisfy (H1) with $c_1=0$ and
+(H2) with $c_2=0$ (no position below the window has $M(p)\le V$), and the bound of the lemma equals
+$V$ on most of them and is within $3$ of it on all. With the naive rule (H2) fails on the instances
+of Table~\ref{tab:ded-takeover}.
+
+\subsection{Computations}\label{sec:ded-data}
+
+The program \texttt{deduction/rt4.c} of the exploration folder computes the exact game value $W$
+(so $R_3=W(\emptyset)+1$) by a fixpoint over all positions with at most two pebbles, the route
+potential with the drop rule (environment \texttt{DROP=1}), a top window of $K=7$ blocks, and the
+largest per-round deficit $d$ over the positions reachable when Duplicator answers by the
+potential. Random block bases with noise $0$ and $n_0=4$ zero gates:
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+$m$, $T$, seed & $R_3$ & $\mathrm{rd}(n)$ & $\Phi_K(\emptyset)$ & $d$ & certified $R_3\ge$\\
+\midrule
+12, 20, 1 & 45 & 21 & 21 & 0 & 22\\
+12, 20, 2 & 32 & 21 & 17 & 1 & 9\\
+12, 20, 3 & 42 & 21 & 21 & 0 & 22\\
+12, 30, 3 & 57 & 31 & 30 & 0 & 31\\
+12, 40, 1 & 82 & 41 & 41 & 1 & 21\\
+12, 40, 2 & 74 & 41 & 37 & 1 & 19\\
+16, 20, 1 & 42 & 21 & 20 & 0 & 21\\
+16, 30, 1 & 58 & 31 & 28 & 0 & 29\\
+8, 40, 163 & 79 & 41 & 41 & 1 & 21\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Further instances: $m=12$, $T=20$, seeds $4,5$: $d=2,1$; $T=30$, seed $2$: $d=1$;
+$m=8$, $T=40$, seed $1$: $d=2$; on $m=8$, $T=40$, seed $2$ a few positions far below the output have
+$d=22$, so narrow blocks are not covered. The certificates are rigorous for these instances
+(Lemma~\ref{lem:ded-pot}), given the program; the exact values $R_3$ are larger by a factor of
+about $2$.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+$m$, seed, cut (block) & $W(\emptyset)$ & $W(\{c\})$ & naive damage & drop damage & naive $d$ / drop $d$\\
+\midrule
+12, 9, 316 (25) & 72 & 72 & 27 & 0 & 20 / 25\\
+8, 163, 260 (31) & 78 & 78 & 33 & 0 & 30 / 1\\
+8, 44, 196 (23) & 69 & 69 & 25 & 0 & 22 / 23\\
+8, 71, 212 (25) & 41 & 41 & 27 & 0 & 22 / 25\\
+\bottomrule
+\end{tabular}
+\caption{Four of the $32$ instances with $T=40$ (among $1200$ searched, $400$ each for
+$m=8,10,12$) where the naive cut rule finds a cut at least $8$ blocks below the output with damage
+$\ge3$ at the output. The cut held as a truth does not
+lower the exact value. The drop rule removes the bottleneck; on three of the instances a few
+positions next to it keep a large deficit $d$ for a different reason (below).}
+\label{tab:ded-takeover}
+\end{table}
+
+\noindent\emph{What is still missing.} The remaining large deficits come from a second gap of the
+route model: a lie at an AND position forces its true-zero input to its true value, which can cut
+its own route. In the instance $m=12$, seed $9$, a lie at position $320=\NOR(319,316)$ fixes
+$y_{316}=0$, and position $317$ is the NOT gate of $316$, so the lie dies in about five rounds,
+while its route depth is $27$. Taking these self-cuts into the recursion, a sparsity estimate for
+the positions excluded by (W), a proof of (H1) and of the remaining part of (H2), and the bulk
+estimate that the deficit stays at most $1$ below the window would together prove
+Conjecture~\ref{conj:ded}. With noise the pointers cross many blocks, and the locality used here
+fails; the conjecture is stated for noise $0$ only.
+
 \section{Computations and checks}\label{sec:checks}
 
 The scripts are in the folder \texttt{scripts/} of this paper's verification folder. The Python scripts use only
@@ -13199,12 +13543,26 @@ lemma of Section~\ref{sec:newton}) were rechecked when they were set into this p
 deterministic lemmas listed in the Lean library of the collection's repository are formalized; the
 probabilistic steps are not.
 
+\medskip\noindent\textbf{Section~\ref{sec:deduction}.} The program
+\texttt{exploration/deduction/rt4.c} of the verification folder (plain C, usage in its header and in
+the folder's notes) computes the exact game values, the route depths with the naive and the drop
+rule, the windowed potential and its deficits on the reachable positions, and the statistics quoted
+in the section (cut damage, ladder positions, gaps excluded by hypothesis (W), floor rises). The
+table of certificates and Table~\ref{tab:ded-takeover} come from it. These are computations on
+fixed instances; no automated referee has read the section.
+
 \medskip\noindent\textbf{Not checked.} No human referee has read any of this paper. Apart from
 the lemmas checked in Lean and the referee passes described above, the proofs have been checked
 only by their authors.
 
 \begin{thebibliography}{99}
 \bibitem{adleman} L.~Adleman. Two theorems on random polynomial time. \emph{FOCS}, 1978.
+\bibitem{dd-ad} A.~Atserias and V.~Dalmau. A combinatorial characterization of resolution width.
+\emph{J. Comput. System Sci.} 74(3):323--334, 2008.
+\bibitem{dd-berkholz} C.~Berkholz. The propagation depth of local consistency. \emph{CP}, 2014;
+arXiv:1406.4679.
+\bibitem{dd-kv} Ph.~G.~Kolaitis and M.~Y.~Vardi. A game-theoretic approach to constraint
+satisfaction. \emph{AAAI}, 2000.
 \bibitem{elias} P.~Elias. Universal codeword sets and representations of the integers.
 \emph{IEEE Trans.\ Inform.\ Theory} 21(2), 1975.
 \bibitem{evansschulman} W.~S.~Evans and L.~J.~Schulman. Signal propagation and noisy circuits.
