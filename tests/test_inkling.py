@@ -1088,3 +1088,49 @@ def test_a_prompt_asked_again_or_with_another_end_starts_from_its_kept_prefix(tm
     assert read == 10
     _, read = ask(other, [(32, "user"), (62, "shared")])
     assert read == 62 - 32  # (from the multiple: the SSD's copy, the prompt cache's having given way to the end's)
+
+
+def test_a_kept_prefix_larger_than_the_prompt_cache_is_not_copied_into_it(tmp_path, monkeypatch):
+    """A state that the whole prompt cache cannot hold went out of it as it went in, with the entries before it, and
+    its copy made the request write its keys and values a second time: such a prefix goes to the SSD alone, and the
+    next request starts from there."""
+    from locals import hybrid_batch
+    from locals.engine import Controller
+    from locals.hybrid_batch import DiskPromptCache, HybridBatchEngine
+    from locals.packed import Request
+
+    class Free(Controller):
+        eos_ids = [127]
+
+    class Tok:
+        eos_token_ids = [127]
+
+        def decode(self, ids):
+            return " ".join(map(str, ids))
+
+    m = _model(seed=12, experts="q", fused=True)
+    object.__setattr__(m, "disk_checkpoint_tokens", 16)
+    tokens = [int(t) for t in mx.random.randint(0, 120, (90,), key=mx.random.key(3)).tolist()]
+    p, other = tokens[:60], tokens[:48] + tokens[75:90]
+    copies = []
+    real = hybrid_batch.copy.deepcopy
+    monkeypatch.setattr(hybrid_batch.copy, "deepcopy", lambda x, *a: copies.append(1) or real(x, *a))
+
+    def ask(lru, prompt, cps, folder):
+        eng = HybridBatchEngine(m, Tok(), n_slots=4, min_share=8)
+        eng.disk = DiskPromptCache(tmp_path / folder)
+        r = Request(list(prompt), Free(), 6)
+        r.pend, r.fed, r.checkpoints = [], [], list(cps)
+        waiting = [r]
+        eng.serve(lambda block: [waiting.pop(0) for _ in list(waiting)], lru=lru, lru_key="tiny")
+        return r.out, eng.counters["prefill_tokens"], eng
+
+    small = hybrid_batch.chain_cache(max_size=16, max_bytes=2000)  # (less than one state of this model)
+    out, read, eng = ask(small, p, [(32, "user"), (59, "shared")], "a")
+    assert read == 59 and not copies and eng.disk.longest(p) == 59 and eng.disk.longest(other) == 32
+    assert hybrid_batch._outgrows(small, eng.model.make_cache()) is False  # (an empty state: nothing to hold)
+    _, read, _ = ask(small, other, [(32, "user"), (62, "shared")], "a")
+    assert read == 62 - 32 and not copies  # (from the SSD's copy)
+    large = hybrid_batch.chain_cache(max_size=16, max_bytes=1 << 30)
+    out2, read, _ = ask(large, p, [(32, "user"), (59, "shared")], "b")
+    assert copies and out2 == out

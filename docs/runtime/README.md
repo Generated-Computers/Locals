@@ -813,7 +813,9 @@ model (lookup drafts still run). What is its own:
   checkpoints, as a chat request carries its own: its end (the engine's "shared" kind: kept in the prompt cache, so
   the same prompt again, or a longer one, reads nothing of it) and the last multiple of 2,048 tokens before the end
   (a "user" checkpoint: on the SSD too, where a state that is larger than the prompt cache has to be). A later
-  prompt is read from the longest of them it starts with.
+  prompt is read from the longest of them it starts with. A state larger than the whole prompt cache is not copied
+  into it at all (`hybrid_batch._outgrows`, Inkling 2 only: mlx-lm's cache would drop every entry to make room,
+  the new one last); the SSD's copy is what serves it.
 
 | the prompt, M4 Pro with 24 GB | read with nothing kept | the same prompt again | the same start, another ending |
 |---|---|---|---|

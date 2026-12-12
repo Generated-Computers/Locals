@@ -519,6 +519,13 @@ def _reads_by_size(engine) -> bool:
     return bool(getattr(getattr(engine, "lm", None), "read_room_by_size", False))
 
 
+def _outgrows(lru, cache) -> bool:
+    """(Inkling 2 only) Whether a request's state is larger than all the prompt cache may hold (mlx-lm's cache then
+    drops its entries oldest first until it fits, the new one last: nothing is left)."""
+    limit = getattr(lru, "max_bytes", None)
+    return bool(limit) and sum(getattr(c, "nbytes", 0) for c in cache) > limit
+
+
 def chain_cache(max_size: int, max_bytes: int):
     """mlx-lm's LRUPromptCache, without the stale copies of a conversation where the cache cannot be
     cut back (a recurrent state; mlx-lm drops the prefixes a new entry extends only for trimmable
@@ -2376,6 +2383,12 @@ class HybridBatchEngine(BatchEngine):
                                 break
                             if kind == "reply":
                                 self._keep_reply(r, cp, c0)
+                            elif ink and _outgrows(lru, c0):
+                                # (Inkling 2 only) a state larger than the whole prompt cache: its copy went out of
+                                # the cache as it went in, with every entry before it, and the request, its keys and
+                                # values meanwhile shared with the copy, wrote them anew at its next chunk. The SSD
+                                # keeps such a prefix, below.
+                                pass
                             elif self._room_for_copy(lru, len(r.prompt)):
                                 lru.insert_cache(lru_key, list(r.prompt[:cp]), copy.deepcopy(c0),
                                                  cache_type="user" if kind == "shared" else kind)

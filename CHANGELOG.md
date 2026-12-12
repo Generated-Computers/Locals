@@ -43,11 +43,18 @@
     plain text from both, the function token for token the same. So the base model is the better model of text and
     0.64 GB smaller, and not better at the rest of what was tried; sampled text, long texts and other languages were
     not tried.
-  - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and contexts
-    past 7,561 tokens (a 24,000-token prompt and a 30,000-token one each took the Mac's free memory to 7% while
-    they were read, and the runs were stopped; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at
-    226 tokens/s in November). The build measured is a linked one; a whole build (without `--link`) has not been
-    made from the real release.
+  - On Inkling 2, a kept prefix whose state is larger than the whole prompt cache is no longer copied into it:
+    mlx-lm's cache drops its entries oldest first until the new one fits, so the copy pushed every entry out and
+    went last itself, and the request, sharing its keys and values with the copy meanwhile, wrote them again. The
+    SSD keeps such a prefix, as before.
+  - Longer texts, read with less held at once (for the measurement: chunks of 256 tokens, MLX's pool at 256 MB,
+    `--cache-gb 0.25`): 13,808 tokens at 250 tokens/s and 17,466 at 242, the reply then at 26 and 30 tokens/s, with
+    11% and 8% of that Mac's memory free at the lowest.
+  - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and a
+    30,000-token text (five tries, with the server's own settings and with those above, each stopped when the Mac's
+    free memory fell to 7%; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at 226 tokens/s in
+    November). The build measured is a linked one; a whole build (without `--link`) has not been made from the real
+    release.
 
 - Zyphra's ZAYA1.5-8B-Diffusion runs in Locals: `--model zaya` (`models/zaya.py`, `zaya_fast.py`,
   `python -m locals.convert_zaya`; no mlx-lm release has the model). 8.8B parameters of which a token reads 1.3B: 40

@@ -756,10 +756,15 @@ and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's 
 | 2,446 tokens | 9.0 to 9.3 s (263 to 273 tokens/s), every time | 7.8 to 8.2 s (300 to 315 tokens/s) | 0.08 s | 0.15 s |
 | 7,561 tokens | | 25.5 s (296 tokens/s) | 5.3 s | 5.3 s |
 
-Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s). Not measured on this model:
-contexts past 7,561 tokens. A 24,000-token prompt and a 30,000-token one each took the Mac's free memory to 7%
-while they were read, and the runs were stopped. Inkling 2 Mini's rows above (32k) are the same code on the other
-weights.
+Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s).
+
+Longer texts were read with less held at once, a setting made for the measurement and not one Locals ships: prompts
+in chunks of 256 tokens where the model's own are 512, MLX's pool of freed buffers at 256 MB, and `--cache-gb 0.25`.
+Nothing kept, to the first token: 2,446 tokens at 271 tokens/s, 13,808 at 250 (the reply then written at 26
+tokens/s) and 17,466 at 242 (30 tokens/s), the Mac's free memory 11% and 8% at its lowest in the last two. A
+30,000-token prompt was not read to its end: in five tries, with the server's own settings and with these, with the
+SSD's copies and without, the Mac's free memory fell to 7% and the run was stopped. Inkling 2 Mini's rows above
+(32k, November) are the same code on the other weights.
 
 **Against Inkling 2 Mini, asked as a base model is** (the two builds of the same converter, one loaded at a time,
 the same Mac; in short). How well each predicts a text: the mean loss of 668 tokens after 32 of context, in nats a
