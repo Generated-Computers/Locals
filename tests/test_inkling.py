@@ -1134,3 +1134,36 @@ def test_a_kept_prefix_larger_than_the_prompt_cache_is_not_copied_into_it(tmp_pa
     large = hybrid_batch.chain_cache(max_size=16, max_bytes=1 << 30)
     out2, read, _ = ask(large, p, [(32, "user"), (59, "shared")], "b")
     assert copies and out2 == out
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_full_layers_keys_and_values_in_8_bits(rows):
+    """With ``kv8`` the full layers keep their keys and values as 8-bit groups (locals/qkv.py): a step in kernels
+    attends to them in place, with the distance's bias and the row's sink, as the reference does to them unpacked;
+    a text's few tokens in one pass too, and tokens taken back (a draft's end) leave the cache as it was."""
+    from locals import qkv
+
+    text = {**TEXT, "head_dim": 128, "num_attention_heads": 4, "num_key_value_heads": 2}  # (groups of 64 need 128)
+    mx.random.seed(0)
+
+    def model(fused):
+        mx.random.seed(0)
+        m = ink.Model(ink.ModelArgs.from_dict({"model_type": "inkling2_loop", "text_config": {**text, "loop_config": LOOP}}))
+        m.update(tree_unflatten([(k, mx.random.normal(v.shape) * (v.shape[-1] if v.ndim > 1 else 16) ** -0.5 if not k.endswith(("norm.weight", "l2_clip.scale")) else 1 + 0.1 * mx.random.normal(v.shape))
+                                 for k, v in tree_flatten(m.parameters())]))
+        mx.eval(m.parameters())
+        if fused:
+            assert inkling.fuse(m) == 8
+        object.__setattr__(m, "kv8", True)
+        return m
+
+    ref, fused = model(False), model(True)
+    toks = mx.random.randint(0, 120, (rows, 30), key=mx.random.key(4))
+    a, b = ref.make_cache(), fused.make_cache()
+    assert sum(isinstance(c, qkv.QuantizedKVCache8) for c in b) == sum(not l.sliding for l in fused.model.language_model.visits)
+    assert _close(fused(toks[:, :6], cache=b), ref(toks[:, :6], cache=a), 2e-3)
+    b = [c.merge([c] * 1) if rows == 1 else c for c in b] if rows == 1 else b  # (one row as the engine holds it)
+    for i in range(6, 16):
+        assert _close(fused(toks[:, i:i + 1], cache=b), ref(toks[:, i:i + 1], cache=a), 2e-3), i
+    if rows == 1:
+        assert _close(fused(toks[:, 16:21], cache=b), ref(toks[:, 16:21], cache=a), 2e-3)  # (a pass of five)

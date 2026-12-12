@@ -760,6 +760,16 @@ layers score each query against every key before it, which is what the longer co
 | 32k tokens | 142 s (226 tokens/s) | 142 to 154 s, every request | 1.0 to 1.2 s | 12 to 14% |
 | 96k tokens | refused: 64,512 tokens fit beside the weights on a 24 GB Mac (`context_length_exceeded`, at once) | | | |
 
+With the full layers' keys and values in 8 bits (the default since; `LOCALS_KV_BITS=16` for bfloat16) a
+conversation's state is a third smaller (0.84 GB after 27k tokens where it was 1.26: the full layers' 17 KB a token
+where they were 33, the windows as they were), 110,592 tokens fit where 64,512 did, and the prompt is read a little
+faster (270 tokens/s after 27k where it was 244). A step attends to the 8-bit groups in place (`qkv.attend`, Flint's
+kernel with Inkling's bias by distance and its sink a row); a pass over several tokens unpacks them. The next token
+is the same as with bfloat16 at 48 of 48 places after 6k and after 27k tokens (mean KL 0.0018 and 0.0012). A
+47k-token conversation was read in 298 s (157 tokens/s: the full layers score every key) and answered at 22
+tokens/s, with 6 to 13% of the Mac's memory free; nothing longer was run. The table above is from before, in
+bfloat16.
+
 Between 32k and that limit nothing was run: a 60k-token conversation's state is 2.5 GB and its reading takes
 another, which would leave a 24 GB Mac a few percent of its memory.
 

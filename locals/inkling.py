@@ -32,10 +32,11 @@ from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache,
 from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
 
 from . import inkling_experts as once
+from . import qkv
 from .models import inkling2_loop as ink
 
 _F32 = mx.float32
-_KV = (KVCache, RotatingKVCache, BatchKVCache, BatchRotatingKVCache)
+_KV = (KVCache, RotatingKVCache, BatchKVCache, BatchRotatingKVCache, qkv.QuantizedKVCache8, qkv.BatchQuantizedKVCache)
 SEQ_MAX = 32  # tokens of one text a pass takes in kernels (a forced span, a draft); longer passes: the reference
 
 # Sums over a threadgroup: each lane's value summed over its simdgroup, the simdgroups' sums added by every thread.
@@ -943,8 +944,21 @@ class FusedText(ink.TextModel):
         if seq:  # (M, kv heads, 1, hd) to the cache's (1, kv heads, M, hd)
             ko, vo = ko.transpose(2, 1, 0, 3), vo.transpose(2, 1, 0, 3)
         keys, values = kv.update_and_fetch(ko, vo)
-        S = keys.shape[2]
-        if S <= window(qo.shape[-1]) or (seq and layer.sliding):
+        if isinstance(keys, tuple):
+            # A full layer's keys and values in 8 bits (locals/qkv.py): a token a row is attended to in place, the
+            # distance's bias and the row's sink in the kernel; a text's few tokens read them unpacked.
+            g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
+            if seq:
+                a = A._attend(qo.transpose(1, 0, 2)[None], qkv.dequantized(keys).astype(qo.dtype),
+                              qkv.dequantized(values).astype(qo.dtype), bias[None], sinks[None], kv)
+            else:
+                start = getattr(kv, "left_padding", None)
+                start = start if start is not None else mx.zeros((M,), dtype=mx.int32)
+                a = qkv.attend(qo[:, :, None, :], kv.keys, kv.values, kv._idx if hasattr(kv, "_idx") else kv.offset,
+                               sinks, A.scale, start, bias=bias)
+            a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
+        elif keys.shape[2] <= window(qo.shape[-1]) or (seq and layer.sliding):
+            S = keys.shape[2]
             # (a pass over several tokens leaves a window in order, with the keys the pass pushes out still there)
             idx = kv._idx if not seq and isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
@@ -1021,6 +1035,13 @@ def fuse(model) -> int:
     # against the keys it sees (ink.QUERY_BLOCK) and the weights come from one kernel (soft); before, chunks of 256
     # read 272 tokens/s and longer ones no more. The chunk's attention is bounded by the model (MAX_SCORES), so it
     # does not halve as the context grows.
+    # The eight full visits' keys and values in 8 bits (locals/qkv.py: groups of 64, attended to in place, with the
+    # distance's bias and the row's sink in its kernel): 17 KB a token where bfloat16 keeps 33. After 27k tokens a
+    # conversation's state is 0.84 GB where it was 1.26, its prompt is read at 270 tokens/s where it was 244, a step
+    # takes 35.9 ms where it took 36.7, and the next token is the same at 48 of 48 places (mean KL 0.0012); 110,592
+    # tokens fit beside the weights on a 24 GB Mac where 64,512 did. LOCALS_KV_BITS=16 keeps bfloat16.
+    if os.environ.get("LOCALS_KV_BITS", "8") != "16" and text.args.head_dim == 128:
+        object.__setattr__(model, "kv8", True)
     object.__setattr__(model, "prefill_chunk_tokens", PREFILL_CHUNK)
     object.__setattr__(model, "prefill_scores", None)
     # A pass over a prompt is evaluated a visit at a time (ink.EVAL_TOKENS), so what it holds goes by its tokens:
@@ -1053,8 +1074,6 @@ def fuse(model) -> int:
     # mask from the automaton each step instead (locals/walk.py; forced spans still go in one pass).
     object.__setattr__(model, "walk_constraints", True)
     if "mtp" in model:  # the build's draft model (locals/inkling_draft.py); LOCALS_INKLING_DRAFT=0: as if it had none
-        import os
-
         if os.environ.get("LOCALS_INKLING_DRAFT", "1") == "0":
             text.taps = None
             object.__setattr__(model, "draft_off", True)
@@ -1072,7 +1091,7 @@ def drafts_ok(cache) -> bool:
         if isinstance(c, ArraysCache):
             if c.lengths is not None:
                 return False
-        elif not isinstance(c, (BatchKVCache, BatchRotatingKVCache)):
+        elif not isinstance(c, (BatchKVCache, BatchRotatingKVCache, qkv.BatchQuantizedKVCache)):
             return False
     return True
 

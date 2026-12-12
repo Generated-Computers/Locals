@@ -2,6 +2,17 @@
 
 ## 0.2.3 (unreleased)
 
+- Inkling 2 keeps its full layers' keys and values in 8 bits (Inkling 2 only here, Inkling 2 Mini and Inkling 2
+  Mini Base; `LOCALS_KV_BITS=16` keeps bfloat16). The eight full visits' caches are `qkv.QuantizedKVCache8` (groups
+  of 64, as Flint's): a step attends to them in place (`qkv.attend` with the distance's bias and a sink a row), a
+  pass over several tokens reads them unpacked. They are 17 KB a token where bfloat16 is 33. Measured in November
+  on Inkling 2 Mini, an M4 Pro with 24 GB, after 27k tokens: a conversation's state 0.84 GB (1.26), its prompt read
+  at 270 tokens/s (244), a step 35.9 ms (36.7), the next token the same at 48 of 48 places (mean KL 0.0012); a
+  47k-token conversation was read (298 s, 157 tokens/s; its reply at 22 tokens/s) with 6 to 13% of memory free. A
+  saved cache of this kind loads again (mlx-lm finds a cache's class by name among its own). Not measured again
+  since it was moved onto the current code, and not yet on Inkling 2 Mini Base, whose 30,000-token text is what it
+  is for. The idea of 8-bit keys and values by default for this model is Strata's (github.com/Niko1221/Strata,
+  `--kv-q8`).
 - Thinking Machines' Inkling 2 Mini Base runs in Locals: `--model inkling-base` (`thinkingmachines/Inkling-2-Mini-Base`,
   released 2026-12-11: Inkling 2 Mini before post-training). Its release has the same tensors as Inkling 2 Mini's,
   name for name and shape for shape, with other values (the same bytes are only the vision tower's backbone, which

@@ -210,12 +210,40 @@ _PASS2 = """
 _k1 = _k2 = _k1m = None
 
 
-def attend(q: mx.array, keys, values, n: int, sinks: mx.array, scale: float, start: mx.array) -> mx.array:
+_kb = None  # (the kernels with a bias by distance and a sink a row: Inkling 2's full layers)
+
+
+def attend(q: mx.array, keys, values, n: int, sinks: mx.array, scale: float, start: mx.array, bias=None) -> mx.array:
     """One query per row against 8-bit keys and values: ``q`` (B, H, 1, HD) with HD = 128; ``keys``/``values`` a
     cache's whole buffers, (words, scales, biases) of shape (B, KVH, capacity, ...), read in place (a copy of the
     valid part would be a step's worth of traffic), of which positions ``start[b]`` to ``n`` are row b's. Softmax over
-    those keys and the head's sink."""
-    global _k1, _k2, _k1m
+    those keys and the head's sink (``sinks`` (H,)).
+
+    ``bias`` (B, H, R), Inkling 2's: the query is the newest key, and a key ``d`` positions before it has
+    ``bias[..., d]`` added to its score where d < R; ``sinks`` is then a logit a row and head, (B, H)."""
+    global _k1, _k2, _k1m, _kb
+    if bias is not None:
+        if _kb is None:
+            src = _PASS1.replace("const float sc = simd_sum(", "const float sc = (n - 1 - t < R ? float(bias[(size_t(b) * H + h * G + g) * R + (n - 1 - t)]) : 0.0f) + simd_sum(")
+            join = _PASS2.replace("sinks[sg % (KVH * G)]", "sinks[sg]")
+            assert src != _PASS1 and join != _PASS2
+            _kb = (mx.fast.metal_kernel(name="locals_qkv_attend_bias", source=src,
+                                        input_names=["q", "kq", "ks", "kb", "vq", "vs", "vb", "start", "scale", "meta", "bias"],
+                                        output_names=["pm", "pl", "po"]),
+                   mx.fast.metal_kernel(name="locals_qkv_join_rows", source=join, input_names=["pm", "pl", "po", "sinks", "meta"],
+                                        output_names=["out"]))
+        B, H, _, HD = q.shape
+        KVH, cap = keys[0].shape[1], keys[0].shape[2]
+        G = H // KVH
+        block = BLOCK if BLOCK else (1024 if n <= 16384 else 2048)
+        nb = max(1, -(-n // block))
+        meta = mx.array([n, cap, nb, B * H], dtype=mx.uint32)
+        pm, pl, po = _kb[0](inputs=[q, *keys, *values, start.astype(mx.int32), mx.array([scale], dtype=mx.float32), meta, bias],
+                            template=[("T", q.dtype), ("HD", HD), ("G", G), ("KVH", KVH), ("BLOCK", block), ("R", bias.shape[-1])],
+                            grid=(nb * 8 * 32, KVH, B), threadgroup=(8 * 32, 1, 1),
+                            output_shapes=[(B * H * nb,)] * 2 + [(B * H * nb * HD,)], output_dtypes=[mx.float32] * 3)
+        return _kb[1](inputs=[pm, pl, po, sinks, meta], template=[("T", q.dtype), ("HD", HD), ("G", G), ("KVH", KVH)],
+                      grid=(B * H * 256, 1, 1), threadgroup=(256, 1, 1), output_shapes=[(B, H, 1, HD)], output_dtypes=[q.dtype])[0]
     if _k1m is None:
         _k1m = mx.fast.metal_kernel(name="locals_qkv_attend_mma", source=_PASS1_MMA, header="#include <metal_simdgroup_matrix>\n",
                                     input_names=["q", "kq", "ks", "kb", "vq", "vs", "vb", "start", "scale", "meta"],
@@ -290,6 +318,22 @@ class QuantizedKVCache8(QuantizedKVCache):
     @classmethod
     def merge(cls, caches):
         return BatchQuantizedKVCache.merge(caches)
+
+    @classmethod
+    def from_state(cls, state):
+        """(a cache read back from a file: mlx-lm makes it without ``__init__``, so without its bits and group)"""
+        obj = cls()
+        obj.state = state
+        if obj.keys is not None and not obj.offset:
+            obj.offset = obj.keys[0].shape[-2]
+        return obj
+
+
+# mlx-lm's load_prompt_cache finds a saved cache's class by name among its own: without this a snapshot with such a
+# cache did not load (Inkling 2's long conversations on the SSD with LOCALS_KV_BITS=8 were read again after a restart)
+import mlx_lm.models.cache as _mlx_cache  # noqa: E402
+
+_mlx_cache.QuantizedKVCache8 = QuantizedKVCache8
 
 
 class BatchQuantizedKVCache(_BaseCache):

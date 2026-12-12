@@ -314,6 +314,10 @@ class Attention(nn.Module):
         q, k, v = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
+            if isinstance(k, tuple):  # (8-bit keys and values, locals/qkv.py: a pass over a prompt reads them unpacked)
+                from ..qkv import dequantized
+
+                k, v = dequantized(k).astype(q.dtype), dequantized(v).astype(q.dtype)
         out = self._attend(q, k, v, bias, sinks, kv_cache)
         out = out.reshape(B, L, -1).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
         return self.o_proj(out.astype(gate.dtype))
@@ -804,7 +808,10 @@ class Model(nn.Module):
         the last inputs of its four short convolutions. (ml-explore/mlx-lm#2086 pairs them in a CacheList; flat,
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
+        full = KVCache
+        if getattr(self, "kv8", False):  # (the full layers' keys and values in 8 bits: locals/qkv.py, LOCALS_KV_BITS=8)
+            from ..qkv import QuantizedKVCache8 as full
         own = [c for layer in self.model.language_model.visits
-               for c in (RotatingKVCache(max_size=window) if layer.sliding else KVCache(), ArraysCache(4))]
+               for c in (RotatingKVCache(max_size=window) if layer.sliding else full(), ArraysCache(4))]
         # (then the draft model's three, where the build has it: what its attention reads of the text so far)
         return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])
