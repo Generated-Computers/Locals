@@ -354,9 +354,15 @@ class Attention(nn.Module):
             return mx.concatenate(outs, axis=1)
         if L <= step:
             return attend(q, k, v, bias, sinks, scale=self.scale, window=self.window, q_pos=q_pos, k_pos=k_pos, soft=soft)
-        return mx.concatenate([attend(q[:, :, a : a + step], k, v, bias[:, a : a + step], sinks[:, a : a + step], scale=self.scale,
-                                      window=self.window, q_pos=q_pos[..., a : a + step], k_pos=k_pos, soft=soft)
-                               for a in range(0, L, step)], axis=1)
+        # Each block of queries is evaluated before the next is made: left to one evaluation, every block's scores
+        # were held to its end, L x S of them whatever the block (a 512-token chunk after 10,000 tokens held 1.25 GB
+        # where it held 0.8 after 2,000, and after 30,000 it would hold 2.4), which is what MAX_SCORES is there to bound.
+        outs = []
+        for a in range(0, L, step):
+            outs.append(attend(q[:, :, a : a + step], k, v, bias[:, a : a + step], sinks[:, a : a + step], scale=self.scale,
+                               window=self.window, q_pos=q_pos[..., a : a + step], k_pos=k_pos, soft=soft))
+            mx.eval(outs[-1])
+        return mx.concatenate(outs, axis=1)
 
 
 class Experts(nn.Module):

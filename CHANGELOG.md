@@ -2,17 +2,34 @@
 
 ## 0.2.3 (unreleased)
 
-- Inkling 2 keeps its full layers' keys and values in 8 bits (Inkling 2 only here, Inkling 2 Mini and Inkling 2
-  Mini Base; `LOCALS_KV_BITS=16` keeps bfloat16). The eight full visits' caches are `qkv.QuantizedKVCache8` (groups
-  of 64, as Flint's): a step attends to them in place (`qkv.attend` with the distance's bias and a sink a row), a
-  pass over several tokens reads them unpacked. They are 17 KB a token where bfloat16 is 33. Measured in November
-  on Inkling 2 Mini, an M4 Pro with 24 GB, after 27k tokens: a conversation's state 0.84 GB (1.26), its prompt read
-  at 270 tokens/s (244), a step 35.9 ms (36.7), the next token the same at 48 of 48 places (mean KL 0.0012); a
-  47k-token conversation was read (298 s, 157 tokens/s; its reply at 22 tokens/s) with 6 to 13% of memory free. A
-  saved cache of this kind loads again (mlx-lm finds a cache's class by name among its own). Not measured again
-  since it was moved onto the current code, and not yet on Inkling 2 Mini Base, whose 30,000-token text is what it
-  is for. The idea of 8-bit keys and values by default for this model is Strata's (github.com/Niko1221/Strata,
-  `--kv-q8`).
+- Inkling 2 reads long texts in less memory: a 30,000-token prompt is read on a 24 GB Mac, where it was stopped
+  three times for memory. Inkling 2 only (Inkling 2 Mini and Inkling 2 Mini Base); `LOCALS_KV_BITS=16` keeps the
+  keys and values in bfloat16.
+  - The eight full visits keep their keys and values in 8 bits (`qkv.QuantizedKVCache8`, groups of 64, as Flint's):
+    17 KB a token where bfloat16 is 33. A step attends to them in place (`qkv.attend` with the distance's bias and a
+    sink a row), a pass over several tokens reads them unpacked. On Inkling 2 Mini Base after 8,000 tokens, an M4 Pro
+    with 24 GB: the state 0.37 GB where it was 0.49, the same top token as bfloat16 at 48 of 48 places with the same
+    tokens fed to both (0.003 nats apart on average, 0.04 at most), the greedy text the same for all 48, the prompt
+    read at 276 tokens/s (277) and a step at 29.8 tokens/s (29.0). On Inkling 2 Mini in November, after 27,000
+    tokens: 0.84 GB where it was 1.26, the same top token at 48 of 48.
+  - A full layer scores a chunk's queries a block at a time, and each block is now evaluated before the next is
+    made. In one evaluation every block's scores were held to its end, as many as the chunk times the context
+    whatever the block: a 512-token chunk held 0.8 GB after 2,000 tokens, 1.25 after 10,000, and would hold 2.4
+    after 30,000. Now 0.8 GB at any length (measured to 12,000: the read's highest 1.32 GB over the weights where it
+    was 1.83, at 264 tokens/s where it was 271). The result is the same bit for bit.
+  - A state with 8-bit keys saved to the SSD loads as it was saved: mlx-lm hands the triples back as lists, which
+    nothing here took for 8-bit keys, so the first request that started from such a prefix failed.
+  - On that Mac, through the server, Inkling 2 Mini Base: 17,426 tokens read at 282 tokens/s with the server's own
+    settings (11% of the Mac's memory free at the lowest); 29,890 tokens in 120 s (249 tokens/s) and the reply at 23
+    tokens/s with `--cache-gb 0.25` (11% free at the lowest). After a restart the same prompt answers after 7.0 s,
+    again after 6.7 s, and with another ending after 6.8 s, from the SSD's copy at 28,672 tokens (9% free at the
+    lowest). Inkling 2 Mini with its draft model, a 2,740-token conversation: 34 and 39 tokens/s, 99 of 158 and 154
+    of 184 drafted tokens kept.
+  - Not measured: 30,000 tokens with the server's own prompt cache (its copy of the state in memory would take
+    another 0.7 GB), anything longer, and Inkling 2 Mini on long texts since November. The server now says 174,080
+    tokens fit beside the weights (92,160 before): that counts the GPU's limit, not what the Mac's other programs
+    hold. The idea of 8-bit keys and values by default for this model is Strata's (github.com/Niko1221/Strata,
+    `--kv-q8`).
 - Thinking Machines' Inkling 2 Mini Base runs in Locals: `--model inkling-base` (`thinkingmachines/Inkling-2-Mini-Base`,
   released 2026-12-11: Inkling 2 Mini before post-training). Its release has the same tensors as Inkling 2 Mini's,
   name for name and shape for shape, with other values (the same bytes are only the vision tower's backbone, which

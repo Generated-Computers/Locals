@@ -321,9 +321,12 @@ class QuantizedKVCache8(QuantizedKVCache):
 
     @classmethod
     def from_state(cls, state):
-        """(a cache read back from a file: mlx-lm makes it without ``__init__``, so without its bits and group)"""
+        """(a cache read back from a file: mlx-lm makes it without ``__init__``, so without its bits and group, and
+        hands its keys and values as lists, which nothing here takes for 8-bit triples: the first pass over several
+        tokens after a loaded prefix failed)"""
         obj = cls()
-        obj.state = state
+        keys, values, *rest = state
+        obj.state = (None if keys is None else tuple(keys), None if values is None else tuple(values), *rest)
         if obj.keys is not None and not obj.offset:
             obj.offset = obj.keys[0].shape[-2]
         return obj

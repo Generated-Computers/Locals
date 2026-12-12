@@ -1167,3 +1167,57 @@ def test_full_layers_keys_and_values_in_8_bits(rows):
         assert _close(fused(toks[:, i:i + 1], cache=b), ref(toks[:, i:i + 1], cache=a), 2e-3), i
     if rows == 1:
         assert _close(fused(toks[:, 16:21], cache=b), ref(toks[:, 16:21], cache=a), 2e-3)  # (a pass of five)
+
+
+def test_a_saved_state_with_8_bit_keys_and_values_goes_on_where_it_was(tmp_path):
+    """A state saved to a file comes back with its 8-bit triples as tuples and its offset as it was (the buffers are
+    longer than the text): mlx-lm hands lists, which no pass took for 8-bit keys, so the first request that started
+    from a prefix kept on the SSD failed. The loaded state continues as the one in memory does, bit for bit."""
+    from mlx_lm.models.cache import load_prompt_cache, save_prompt_cache
+
+    from locals import hybrid_batch, qkv
+
+    text = {**TEXT, "head_dim": 128, "num_attention_heads": 4, "num_key_value_heads": 2}
+    mx.random.seed(0)
+    m = ink.Model(ink.ModelArgs.from_dict({"model_type": "inkling2_loop", "text_config": {**text, "loop_config": LOOP}}))
+    m.update(tree_unflatten([(k, mx.random.normal(v.shape) * (v.shape[-1] if v.ndim > 1 else 16) ** -0.5 if not k.endswith(("norm.weight", "l2_clip.scale")) else 1 + 0.1 * mx.random.normal(v.shape))
+                             for k, v in tree_flatten(m.parameters())]))
+    assert inkling.fuse(m) == 8
+    object.__setattr__(m, "kv8", True)
+    toks = mx.random.randint(0, 120, (1, 30), key=mx.random.key(4))
+    held = m.make_cache()
+    m(toks[:, :11], cache=held)
+    mx.eval([c.state for c in held])
+    save_prompt_cache(str(tmp_path / "state.safetensors"), held)
+    loaded = load_prompt_cache(str(tmp_path / "state.safetensors"))
+    full = [c for c in loaded if isinstance(c, qkv.QuantizedKVCache8)]
+    assert len(full) == sum(not layer.sliding for layer in m.model.language_model.visits)
+    assert all(isinstance(c.keys, tuple) and isinstance(c.values, tuple) and c.offset == 11 < c.keys[0].shape[-2] for c in full)
+    assert hybrid_batch._marks(loaded) is not None  # (what a prompt's chunk notes of each layer before it is read)
+    assert bool(mx.array_equal(m(toks[:, 11:19], cache=loaded), m(toks[:, 11:19], cache=held)))  # (a pass of eight)
+    assert bool(mx.array_equal(m(toks[:, 19:20], cache=loaded), m(toks[:, 19:20], cache=held)))
+
+
+def test_a_full_layers_queries_a_block_at_a_time_are_the_same_attention(monkeypatch):
+    """A chunk's queries go through a full layer a block at a time, each block evaluated before the next is made
+    (all of them in one evaluation held every block's scores to the end: 2.4 GB for a 512-token chunk after 30,000
+    tokens, where a block is 0.2). Evaluating them in turn changes nothing of the result, bit for bit, and the
+    blocks give what all the queries at once give, to rounding."""
+    ref = _model(seed=5)
+    toks = mx.random.randint(0, 120, (1, 36), key=mx.random.key(6))
+
+    def run():
+        cache = ref.make_cache()
+        out = mx.concatenate([ref(toks[:, :20], cache=cache), ref(toks[:, 20:], cache=cache)], axis=1)
+        real(out)
+        return out
+
+    evals, real = [], mx.eval
+    whole = run()
+    monkeypatch.setattr(ink, "MAX_SCORES", 72)  # (36 keys: two queries a block in the second chunk)
+    monkeypatch.setattr(ink.mx, "eval", lambda *a, **k: evals.append(1) or real(*a, **k))
+    in_turn = run()
+    monkeypatch.setattr(ink.mx, "eval", lambda *a, **k: None)  # (as before: every block in one evaluation)
+    at_once = run()
+    monkeypatch.undo()
+    assert len(evals) >= 8 and bool(mx.array_equal(in_turn, at_once)) and _close(in_turn, whole)
