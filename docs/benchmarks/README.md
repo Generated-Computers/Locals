@@ -762,7 +762,7 @@ Longer texts were read with less held at once, a setting made for the measuremen
 in chunks of 256 tokens where the model's own are 512, MLX's pool of freed buffers at 256 MB, and `--cache-gb 0.25`.
 Nothing kept, to the first token: 2,446 tokens at 271 tokens/s, 13,808 at 250 (the reply then written at 26
 tokens/s) and 17,466 at 242 (30 tokens/s), the Mac's free memory 11% and 8% at its lowest in the last two. A
-30,000-token prompt was not read to its end: in five tries, with the server's own settings and with these, with the
+30,000-token prompt was not read to its end: in three tries, with the server's own settings and with these, with the
 SSD's copies and without, the Mac's free memory fell to 7% and the run was stopped. Inkling 2 Mini's rows above
 (32k, November) are the same code on the other weights.
 

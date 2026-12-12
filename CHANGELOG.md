@@ -51,7 +51,7 @@
     `--cache-gb 0.25`): 13,808 tokens at 250 tokens/s and 17,466 at 242, the reply then at 26 and 30 tokens/s, with
     11% and 8% of that Mac's memory free at the lowest.
   - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and a
-    30,000-token text (five tries, with the server's own settings and with those above, each stopped when the Mac's
+    30,000-token text (three tries, with the server's own settings and with those above, each stopped when the Mac's
     free memory fell to 7%; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at 226 tokens/s in
     November). The build measured is a linked one; a whole build (without `--link`) has not been made from the real
     release.
