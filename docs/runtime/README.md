@@ -760,6 +760,30 @@ layers score each query against every key before it, which is what the longer co
 | 32k tokens | 142 s (226 tokens/s) | 142 to 154 s, every request | 1.0 to 1.2 s | 12 to 14% |
 | 96k tokens | refused: 64,512 tokens fit beside the weights on a 24 GB Mac (`context_length_exceeded`, at once) | | | |
 
+With the full layers' keys and values in 8 bits (the default since; `LOCALS_KV_BITS=16` for bfloat16) a
+conversation's state is a third smaller (0.84 GB after 27k tokens where it was 1.26: the full layers' 17 KB a token
+where they were 33, the windows as they were), 110,592 tokens fit where 64,512 did, and the prompt is read a little
+faster (270 tokens/s after 27k where it was 244). A step attends to the 8-bit groups in place (`qkv.attend`, Flint's
+kernel with Inkling's bias by distance and its sink a row); a pass over several tokens unpacks them. The next token
+is the same as with bfloat16 at 48 of 48 places after 6k and after 27k tokens (mean KL 0.0018 and 0.0012). A
+47k-token conversation was read in 298 s (157 tokens/s: the full layers score every key) and answered at 22
+tokens/s, with 6 to 13% of the Mac's memory free; nothing longer was run. The table above is from before, in
+bfloat16. On Inkling 2 Mini Base in December, after 8,000 tokens: the state 0.37 GB where it was 0.49, the same top
+token at 48 of 48 places (mean KL 0.003, 0.04 at most), the greedy text the same for 48 tokens. A state saved with
+8-bit keys comes back from mlx-lm with its triples as lists; `QuantizedKVCache8.from_state` makes them tuples again
+(nothing took a list for 8-bit keys, and the first request from a prefix on the SSD failed).
+
+What a long text's read holds besides its state is the pass over a chunk, and that grew with the context too. A
+full layer scores a chunk's queries a block at a time (`MAX_SCORES` pairs, 0.2 GB of scores), but the blocks were
+one lazy evaluation, so every block's scores lived to its end: chunk times context of them whatever the block. A
+512-token chunk held 0.8 GB after 2,000 tokens, 1.25 after 10,000, and would have held 2.4 after 30,000, on top of
+a state reserved whole when the read begins: three 30,000-token reads on a 24 GB Mac were stopped at 7% of its
+memory free. `Attention._attend` now evaluates each block before it makes the next: 0.8 GB at any length, bit for
+bit the same output, 2.6% slower at 12,000 tokens (264 tokens/s against 271). With both, Inkling 2 Mini Base read
+29,890 tokens through the server in 120 s (249 tokens/s, `--cache-gb 0.25`), wrote its reply at 23 tokens/s, and
+after a restart answered the same prompt after 7.0 s from the SSD's copy at 28,672 tokens; the Mac's free memory
+was 11% at its lowest in the read and 9% in the reload.
+
 Between 32k and that limit nothing was run: a 60k-token conversation's state is 2.5 GB and its reading takes
 another, which would leave a 24 GB Mac a few percent of its memory.
 
@@ -1366,7 +1390,7 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_EXPERT_KERNELS` | `1` | `0`: Flint's routed experts through `FusedSwitchGLU` (gather_qmm) at every row count (`moe.USE_EXPERT_KERNELS`) |
 | `LOCALS_QK_KERNEL` | `1` | `0`: Flint's q/k norms and RoPE as four MLX kernels (`qk_kernel.USE_QK_KERNEL`) |
 | `LOCALS_TEXT_CHECKPOINTS` | `1` | `0`: Inkling 2's text prompts (`/v1/completions`) keep no prefixes and are read whole each time (`Server._text_checkpoints`) |
-| `LOCALS_KV_BITS` | `16` | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing |
+| `LOCALS_KV_BITS` | `16` (Inkling 2: `8`) | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing. Inkling 2 has them in 8 bits unless `16` |
 | `LOCALS_GDN_FAST` | timed | `1`: unpadded prompts through MLX's `mx.fast.gated_delta_update` in Qwen3.5's recurrent layers; `0`: through mlx-lm's kernel (`kernels.gdn_fast`) |
 | `LOCALS_ZAYA_DRAFT` | `1` | `0`: ZAYA a token a step, without its own drafts (`zaya_fast.bind_draft`) |
 | `LOCALS_ZAYA_CANVAS_REUSE` | `1` | `0`: a new canvas every pass that drafts, as the release's servers run it |
