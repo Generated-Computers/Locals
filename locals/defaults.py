@@ -299,6 +299,50 @@ def zaya_ready(model) -> bool:
     return (Path(str(model)).expanduser() / "config.json").exists()
 
 
+# Thinking Machines' Inkling 2 Mini Base (Inkling 2 Mini before post-training: it continues text, and its release has
+# no chat template and no draft model): no repository to download as it is either. Its build (15.6 GB: the experts as
+# released or 4-bit, the rest at 8 bits or as released, as Inkling 2 Mini's) is made on the Mac from Thinking
+# Machines' 19.5 GB release (convert_inkling --repo; app.fetch_model runs it on first use).
+INKLING_BASE_NAMES = ("inkling-base", "inkling-2-mini-base", "inkling2-mini-base", "inkling-mini-base")
+INKLING_BASE_RELEASE = "thinkingmachines/Inkling-2-Mini-Base"
+INKLING_BASE_GB = 14.5  # (the build's 15.6e9 bytes, in the units of weights_gb)
+INKLING_LINK = "model-release.safetensors"  # (convert_inkling.LINK, which imports MLX)
+
+
+def inkling_base_build() -> str:
+    """The folder of Inkling 2 Mini Base's build."""
+    return str(Path("~/models").expanduser() / "Inkling-2-Mini-Base-MLX-nvfp4")
+
+
+def is_inkling_base_build(model) -> bool:
+    """Whether ``model`` is the folder of Inkling 2 Mini Base's build as the converter names it (made or not)."""
+    path = Path(str(model)).expanduser()
+    return path.name == "Inkling-2-Mini-Base-MLX-nvfp4" and path.parent == Path("~/models").expanduser()
+
+
+def inkling_base_ready(model) -> bool:
+    """Whether the build in this folder is whole: the converter writes its config last, and a build that links the
+    release's weight file (convert_inkling --link) needs that file where the link says."""
+    path = Path(str(model)).expanduser()
+    link = path / INKLING_LINK
+    return (path / "config.json").exists() and (not link.is_symlink() or link.exists())
+
+
+def _held_bytes(path: Path, f: Path) -> int:
+    """The bytes of a weight file a model holds: the file's, or, for the release's file an Inkling build links
+    (convert_inkling --link: the experts of 20 layers, of a 19.5 GB file), what the build's config says it uses."""
+    if f.name == INKLING_LINK and f.is_symlink():
+        import json
+
+        try:
+            used = json.loads((path / "config.json").read_text()).get("release_weights") or {}
+            if used.get("file") == f.name:
+                return int(used["bytes"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return f.stat().st_size
+
+
 def is_qwenputer(model) -> bool:
     """Whether ``model`` is Qwenputer, either version (models/qwenputer.py: served by code of its own; every other
     model is not)."""
@@ -332,7 +376,7 @@ def weights_gb(model: str, remote: bool = False) -> "float | None":
         files = list(path.glob("*.safetensors"))
         if files:
             resident = _resident_gb(path)
-            return resident if resident is not None else sum(f.stat().st_size for f in files) / 2**30
+            return resident if resident is not None else sum(_held_bytes(path, f) for f in files) / 2**30
     if not remote:
         return None
     try:
@@ -354,14 +398,14 @@ def weights_gb(model: str, remote: bool = False) -> "float | None":
         return None
 
 
-def too_big(model: str, remote: bool = False) -> "str | None":
+def too_big(model: str, remote: bool = False, weights: "float | None" = None) -> "str | None":
     """Why ``model`` cannot run on this Mac (its weights and HEADROOM_GB exceed the GPU memory), or None.
-    LOCALS_IGNORE_MEMORY=1 skips the check."""
+    LOCALS_IGNORE_MEMORY=1 skips the check. ``weights``: those of a build not made yet, in GB."""
     import os
 
     if os.environ.get("LOCALS_IGNORE_MEMORY"):
         return None
-    w, limit = weights_gb(model, remote), gpu_limit_gb()
+    w, limit = weights if weights is not None else weights_gb(model, remote), gpu_limit_gb()
     if not w or not limit or w + HEADROOM_GB <= limit:
         return None
     raise_to = wired_limit_hint(w)
@@ -494,8 +538,9 @@ MODEL_HELP = ("model: qwen (Qwen3.5-4B, the default from 16 GB of memory), qwen3
               "(Qwen3.5-4B with a computer in its weights that runs its calc tool), qwenputer-cpu (the same, its computer "
               "also doing CPU work: 60 tools, checks, a small Python; slower), qwen3.8 (Qwen3.8-Flash-Next on a Mac with 128 GB "
               "or more, made from its release on first use; Qwen3.8-27B at 4 bits on smaller ones, 32 GB and up), zaya (Zyphra's "
-              "ZAYA1.5-8B-Diffusion, which drafts its own tokens; 5.9 GB, made from its 19 GB release on first use), or any "
-              "mlx-lm model id or local path")
+              "ZAYA1.5-8B-Diffusion, which drafts its own tokens; 5.9 GB, made from its 19 GB release on first use), "
+              "inkling-base (Thinking Machines' Inkling 2 Mini Base, which continues text: /v1/completions, no chat; 15.6 GB, "
+              "made from its 19.5 GB release on first use, 24 GB Macs and up), or any mlx-lm model id or local path")
 
 
 def short_name(model: str) -> str:
@@ -524,6 +569,8 @@ def model_id(name: str) -> str:
         return flash_build()
     if key in ZAYA_NAMES and not Path(name).expanduser().exists():
         return zaya_build()
+    if key in INKLING_BASE_NAMES and not Path(name).expanduser().exists():
+        return inkling_base_build()
     if key in ALIASES or key in MODELS:
         return MODELS[ALIASES.get(key, key)]
     path = Path(name).expanduser()

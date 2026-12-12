@@ -576,6 +576,56 @@ its caches need; `locals start` says how to raise that, until the next restart.
 [How Locals runs it](docs/runtime/README.md#inkling-2-mini-modelsinkling2_looppy-inklingpy),
 [all its numbers](docs/benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb).
 
+### Inkling 2 Mini Base
+
+Thinking Machines' [Inkling 2 Mini Base](https://huggingface.co/thinkingmachines/Inkling-2-Mini-Base)
+is Inkling 2 Mini before post-training: the same network with other weights,
+a model that continues the text it is given. Its release has no chat
+template and no draft model, and its makers say it is for research and
+fine-tuning, not for an assistant. It needs what Inkling 2 Mini needs: a Mac
+with 24 GB or more, the GPU's memory limit raised (`locals start` says how),
+and Locals from GitHub. Name it and the first command makes its build (a
+19.5 GB download to `~/models/Inkling-2-Mini-Base`, which can be deleted
+afterwards, and a 15.6 GB build in `~/models/Inkling-2-Mini-Base-MLX-nvfp4`):
+
+```bash
+locals serve --model inkling-base
+```
+
+A disk without the 35 GB for both is told so before the download. With
+`--link` the build keeps most of the experts in the release's file instead of
+copying them: 4.1 GB beside the release, which then has to stay.
+
+```bash
+uvx --python 3.12 --from git+https://github.com/Generated-Computers/Locals python -m locals.convert_inkling --repo thinkingmachines/Inkling-2-Mini-Base --link
+```
+
+Send it text to continue, at `/v1/completions` (or Ollama's `/api/generate`
+with `"raw": true`):
+
+```bash
+curl http://127.0.0.1:8321/v1/completions -H 'Content-Type: application/json' -d '{"prompt": "Water boils at 100 degrees Celsius, and it freezes at", "max_tokens": 12}'
+```
+
+A chat request is refused with the reason: Locals does not make up a chat
+format the model was never trained on.
+
+On an M4 Pro with 24 GB, through the server at temperature 0, 256 tokens
+each: 35 tokens/s for one request, 57 for two, 82 for four and 94 for eight
+at once, where mlx-lm's generator on the same build writes 16, 31 and 49 for
+one, two and four (eight were not run there). A prompt is read at about 300 tokens/s, and a base model is asked
+the same long prompt many times, so Locals keeps a text prompt's state: a
+2,446-token prompt asked again starts after 0.08 s instead of 7.8 s, the
+same with another ending after 0.15 s, and a 7,561-token one after 5.3 s
+instead of 25.5 s. The longest text read on this model so far is 17,466
+tokens, at 242 tokens/s in smaller chunks that hold less memory; a
+30,000-token read was stopped for memory on that Mac.
+Against Inkling 2 Mini it predicts plain text a little better (2.5 to 6.7% lower
+loss on five kinds of text) and is no better at patterns shown by example;
+Inkling 2 Mini is the one with chat, tools and a draft model.
+[How Locals runs it](docs/runtime/README.md#inkling-2-mini-modelsinkling2_looppy-inklingpy),
+[its numbers](docs/benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb).
+
 ### Qwen4-35B-A3B
 
 Alibaba's [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (text

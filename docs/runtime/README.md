@@ -22,7 +22,7 @@ After these steps, `mx.set_wired_limit` is set to the GPU's `max_recommended_wor
 | `inkling.py` | Inkling 2's one-token step in kernels: `mix`, `kv_prep`, `attend`, `route`, `act`, `combine` |
 | `inkling_experts.py` | Inkling 2's NVFP4 experts read once for the rows that share them (`slots`, `xmm`) |
 | `inkling_draft.py` | Inkling 2's bundled draft model: up to 7 tokens ahead in one small pass, its context in caches the target's passes feed |
-| `convert_inkling.py` | Inkling 2 Mini's build for a 24 GB Mac from the release |
+| `convert_inkling.py` | Inkling 2 Mini's build for a 24 GB Mac from the release, and Inkling 2 Mini Base's (`--repo`) |
 | `qwen4_fast.py` | Qwen4's layers in kernels: hyper-connections, router and experts, gated delta projections, attention's heads and the indexer's pick; `bind_draft`, `drafts_ok` |
 | `qwen4_draft.py` | Qwen4's drafting head outside the engine: `write` (greedy text with drafts, for measuring) |
 | `convert_qwen4.py` | Qwen4-35B-A3B's build for a 24 GB Mac from the release, a file at a time |
@@ -783,6 +783,61 @@ cost 2 ms a step, as a kernel of its own 1.5). The new build links the base's we
 the server it runs within a few percent of the base (a file written through a tool 70.9 against 73.7 tokens/s,
 prose 34.7 against 35.1). The model is another model: what the adapter does to its answers was not measured here.
 
+**Inkling 2 Mini Base** (`--model inkling-base`; `thinkingmachines/Inkling-2-Mini-Base`). The checkpoint before
+post-training: its release has Inkling 2 Mini's 1,244 tensors under the same names, shapes, types and offsets with
+other values (byte for byte the same are only the vision tower without its two projections, the routers' biases
+and the experts' scale constants: 0.58 of 19.5 GB), the same tokenizer, no `mtp.safetensors`, no chat template, and `<|endoftext|>` as its end token where Inkling 2 Mini has
+`<|content_model_end_sampling|>`. Model code, kernels and engine are Inkling 2 Mini's unchanged, without the draft
+model (lookup drafts still run). What is its own:
+
+- *The build*, made on first use (`defaults.inkling_base_build`, `app.make_inkling_base`) by `convert_inkling --repo
+  thinkingmachines/Inkling-2-Mini-Base`: 15.6 GB, as Inkling 2 Mini's without the draft model. The converter refuses
+  to start where the disk has no room for the download and the build (`convert_inkling.room`).
+- *A linked build* (`--link`, either model). Of a build's 15.6 GB, 11.5 are the NVFP4 experts of layers 0 to 19,
+  copied from the release bit for bit. `--link` does not copy them: the build is its own 4.1 GB (the 8-bit attention,
+  embedding and output layer, the four layers of experts converted from MXFP8, the rest) and a link to the release's
+  weight file, `model-release.safetensors`. mlx-lm loads every `model*.safetensors` lazily, so the model is handed
+  the build's tensors and the release's 1,244; `Model.sanitize` takes of the release's only the experts the build
+  has none of, and no other tensor of that file is ever read. The loaded weights are a whole build's (15,552 MB on
+  the GPU, as counted from the tensors), `defaults.weights_gb` counts what the build uses of the linked file
+  (`release_weights` in its config), and a linked build whose release is gone is made again.
+- *Text, not messages.* `/v1/completions` and Ollama's raw `/api/generate` take a prompt as its tokens, with nothing
+  put in front: after `<|endoftext|>` the model starts a new document (`#`, a newline, "How") and gives
+  `<|begin_of_text|>` under 0.0001, and 480 tokens of text cost 2.019 nats a token alone, 2.065 after
+  `<|begin_of_text|>` and 2.013 after `<|endoftext|>`. A chat request is refused (`Server._continues_text`: an
+  `inkling2_loop` model whose tokenizer has no chat template), with a message that says why and where text goes.
+- *A raw prompt's prefixes* (`Server._text_checkpoints`, for Inkling 2's text requests; the model's
+  `text_checkpoint_tokens`). A conversation keeps its state between messages; a text had none kept, and this model's
+  state cannot be cut back to a shorter prefix, so the same few-shot prompt, or a document asked again with another
+  ending, was read from its first token every time. A text request from 192 tokens now carries two
+  checkpoints, as a chat request carries its own: its end (the engine's "shared" kind: kept in the prompt cache, so
+  the same prompt again, or a longer one, reads nothing of it) and the last multiple of 2,048 tokens before the end
+  (a "user" checkpoint: on the SSD too, where a state that is larger than the prompt cache has to be). A later
+  prompt is read from the longest of them it starts with. A state larger than the whole prompt cache is not copied
+  into it at all (`hybrid_batch._outgrows`, Inkling 2 only: mlx-lm's cache would drop every entry to make room,
+  the new one last); the SSD's copy is what serves it.
+
+| the prompt, M4 Pro with 24 GB | read with nothing kept | the same prompt again | the same start, another ending |
+|---|---|---|---|
+| 2,446 tokens | 7.8 to 8.2 s (300 to 315 tokens/s) | 0.08 s (before: 7.8 s) | 0.15 s (before: 7.8 s) |
+| 7,561 tokens | 25.5 s (296 tokens/s) | 5.3 s, from the multiple at 6,144 | 5.3 s |
+
+  (Run with `LOCALS_MEMORY_MARGIN_GB=3.25`, a stricter memory guard, which at 7,561 tokens left the end's copy no
+  room in the prompt cache; the SSD's copy at 6,144 served both.) A request that starts from a kept prefix repeats the request
+  that kept it bit for bit, through the prompt cache's copy and through the file (48 tokens' log-probabilities,
+  compared with `array_equal` on the real weights). A prompt read to a kept prefix and on is the same arithmetic as
+  a prompt read whole in another arrangement of the keys: `_run` reads the first part into a single text's cache,
+  and the batch's takes it from there, where a whole read goes through the batch's alone, and the sliding layers'
+  windows are laid out differently in the two. In bfloat16 that rounds differently: with the same 48 tokens fed to
+  both after a 2,446-token prompt, the top token was the same at 46 positions, the distributions 0.005 nats apart on
+  average (0.029 at most), and the greedy texts parted at the fifth token. A conversation's checkpoints have always
+  had this property. `LOCALS_TEXT_CHECKPOINTS=0` reads text prompts whole.
+
+Through the server, 256 tokens at temperature 0, all requests writing: 34.8, 57.0, 81.5 and 94.4 tokens/s for 1, 2, 4
+and 8 at once, mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4. Against Inkling 2 Mini, the
+base model predicts plain text 2.5 to 6.7% better (five texts) and is no better at patterns shown by example or at
+continuing a text ([the numbers](../benchmarks/README.md#13-thinking-machines-inkling-2-mini-m4-pro-24-gb)).
+
 Others' numbers for this model, none measured here: EXO Labs reported 210 tokens/s on a 96 GB M5 Ultra and 125 on a
 48 GB M5 Max for "an upcoming Apple Silicon inference engine, with DSpark" (posted on X; engine, quantization and
 method unpublished as of 2026-11-21); oMLX 83 tokens/s on an M5 Ultra with the draft model and 40 on an M3 Ultra
@@ -1310,6 +1365,7 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_PAD_ROWS` | `1` | `0`: never compute a batch at more rows. By default batches of 8 to 16 are computed at a larger size, up to twice the rows, where the tuned timings show it at least 7% faster (`_pad_rows`; on an M5 Pro 12 requests computed as 16 ran 10-20% faster). `all`: other sizes too (the timings also pad 2 rows to 3, 4 to 5 and 24 to 32 on some M5 layers; measured end to end, within noise) |
 | `LOCALS_EXPERT_KERNELS` | `1` | `0`: Flint's routed experts through `FusedSwitchGLU` (gather_qmm) at every row count (`moe.USE_EXPERT_KERNELS`) |
 | `LOCALS_QK_KERNEL` | `1` | `0`: Flint's q/k norms and RoPE as four MLX kernels (`qk_kernel.USE_QK_KERNEL`) |
+| `LOCALS_TEXT_CHECKPOINTS` | `1` | `0`: Inkling 2's text prompts (`/v1/completions`) keep no prefixes and are read whole each time (`Server._text_checkpoints`) |
 | `LOCALS_KV_BITS` | `16` | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing |
 | `LOCALS_GDN_FAST` | timed | `1`: unpadded prompts through MLX's `mx.fast.gated_delta_update` in Qwen3.5's recurrent layers; `0`: through mlx-lm's kernel (`kernels.gdn_fast`) |
 | `LOCALS_ZAYA_DRAFT` | `1` | `0`: ZAYA a token a step, without its own drafts (`zaya_fast.bind_draft`) |

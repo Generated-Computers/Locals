@@ -1,6 +1,7 @@
 """Make Inkling 2 Mini's build for Locals from Thinking Machines' release.
 
     python -m locals.convert_inkling [--src ~/models/Inkling-2-Mini] [--out ~/models/Inkling-2-Mini-MLX-nvfp4]
+    python -m locals.convert_inkling --repo thinkingmachines/Inkling-2-Mini-Base [--link]
 
 The release (thinkingmachines/Inkling-2-Mini, 19.5 GB) has the routed experts in NVFP4 in layers 0 to 19 and in
 MXFP8 in layers 20 to 23, and everything else in bfloat16. Its maker asks for 32 GB; the build is 15.6 GB:
@@ -14,6 +15,14 @@ MXFP8 in layers 20 to 23, and everything else in bfloat16. Its maker asks for 32
 
 Text only: the vision tower is left out. The bundled draft model (``mtp.safetensors``, 0.64 GB) goes in as released
 unless ``--no-draft`` (``--draft-only`` adds it to a build already made). ``--src`` is downloaded if it is not there.
+
+``--repo`` names another release of the same model: Inkling 2 Mini Base (thinkingmachines/Inkling-2-Mini-Base, the
+checkpoint before post-training: the same tensors with other values, no draft model and no chat template), whose
+folders are ``~/models/Inkling-2-Mini-Base`` and ``~/models/Inkling-2-Mini-Base-MLX-nvfp4``.
+
+``--link`` leaves the experts of layers 0 to 19 where they are, in the release's file, which the build links: the
+build is 4.1 GB of its own instead of 15.6, and the release's folder has to stay. For a disk that cannot hold the
+release and a whole build at once (35 GB), or a release that is kept anyway.
 """
 
 import json
@@ -25,6 +34,8 @@ import mlx.core as mx
 import numpy as np
 
 REPO = "thinkingmachines/Inkling-2-Mini"
+BASE_REPO = "thinkingmachines/Inkling-2-Mini-Base"  # (the checkpoint before post-training: --repo)
+LINK = "model-release.safetensors"  # (--link: the release's weight file, linked into the build under this name)
 WEIGHTS = "model-00001-of-00001.safetensors"
 DRAFT = "mtp.safetensors"
 SMALL = ["config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
@@ -247,17 +258,23 @@ def add_adapter(base: Path, adapter: Path, out: Path, log=print) -> None:
 
 
 def convert(src: Path, out: Path, attention_bits: int = 8, head_bits: int = 8, tail: str = "nvfp4",
-            shard_bytes: float = 5e9, log=print, draft: bool = True):
+            shard_bytes: float = 5e9, log=print, draft: bool = True, repo: str = REPO, link: bool = False):
+    """The build of the release in ``src``, written to ``out``. With ``link`` the experts the build keeps as released
+    (NVFP4: layers 0 to 19) are not written again: the build links the release's weight file (``LINK``), the model
+    takes them from it under the release's names (inkling2_loop.Model.sanitize), and the build's config says how
+    many of that file's bytes it uses (``release_weights``: defaults.weights_gb counts those, not the file)."""
     from .models import inkling2_loop as ink
 
     t0 = time.time()
     out.mkdir(parents=True, exist_ok=True)
+    if (out / LINK).is_symlink():  # (a build made again: its own tensors first, the link last, as the first time)
+        (out / LINK).unlink()
     config = json.loads((src / "config.json").read_text())
     model = ink.Model(ink.ModelArgs.from_dict(config))
     weights = model.sanitize(mx.load(str(src / WEIGHTS)))  # (lazy: a tensor is read when it is converted)
     names = sorted(weights, key=lambda k: (int(k.split(".layers.")[1].split(".")[0]) if ".layers." in k else -1, k))
 
-    quant, shard, shards, size, index = {}, {}, [], 0, {}
+    quant, shard, shards, size, index, linked = {}, {}, [], 0, {}, 0
 
     def flush():
         nonlocal shard, size
@@ -286,7 +303,9 @@ def convert(src: Path, out: Path, attention_bits: int = 8, head_bits: int = 8, t
             base = k.rsplit(".", 1)[0]
             w, s = weights[base + ".weight"], weights[base + ".scales"]
             done.update({base + ".weight", base + ".scales", base + ".global_scale"})
-            if base + ".global_scale" in weights:  # NVFP4: as released
+            if base + ".global_scale" in weights and link:  # NVFP4: as released, and left in the release's file
+                linked += w.nbytes + s.nbytes
+            elif base + ".global_scale" in weights:  # NVFP4: as released
                 put(base + ".weight", w), put(base + ".scales", s), put(base + ".global_scale", weights[base + ".global_scale"])
             elif tail == "mxfp8":
                 put(base + ".weight", w), put(base + ".scales", s)
@@ -328,29 +347,56 @@ def convert(src: Path, out: Path, attention_bits: int = 8, head_bits: int = 8, t
     config["quantization"] = {"group_size": GS, "bits": common, "mode": "affine",
                               **{p: q for p, q in sorted(quant.items()) if q["bits"] != common}}
     config["quantization_config"] = config["quantization"]
-    (out / "config.json").write_text(json.dumps(config, indent=2))
+    if linked:
+        (out / LINK).symlink_to((src / WEIGHTS).resolve())
+        config["release_weights"] = {"file": LINK, "bytes": linked}
+        total += linked
+        log(f"linked {LINK} -> {(src / WEIGHTS).resolve()}: {linked / 1e9:.2f} GB of experts stay there")
     for f in SMALL[1:]:
         if (src / f).exists():
             shutil.copy(src / f, out / f)
+    name = repo.split("/")[-1].replace("-", " ")
     (out / "README.md").write_text(
-        f"# Inkling 2 Mini, MLX, NVFP4 experts\n\nConverted from https://huggingface.co/{REPO} with Locals "
+        f"# {name}, MLX, NVFP4 experts\n\nConverted from https://huggingface.co/{repo} with Locals "
         "(`python -m locals.convert_inkling`). Text only: the vision tower is left out.\n\n"
-        "- Routed experts of layers 0 to 19: NVFP4 with a scale per expert, as released, bit for bit.\n"
+        "- Routed experts of layers 0 to 19: NVFP4 with a scale per expert, as released, bit for bit"
+        + (f" (in the release's own file, linked as {LINK}: the release's folder has to stay).\n" if linked else ".\n")
         + ("- Routed experts of layers 20 to 23: MXFP8, as released.\n" if tail == "mxfp8" else
            "- Routed experts of layers 20 to 23 (MXFP8 in the release): NVFP4, each block's scale the one that loses least.\n")
         + f"- Attention's projections: {attention_bits}-bit affine, groups of 64. The embedding and the output layer: "
         f"{head_bits}-bit.\n- Everything else as released.\n\nApache-2.0, as the release.\n")
-    log(f"done: {total / 1e9:.2f} GB in {out} ({time.time() - t0:.0f} s)")
+    (out / "config.json").write_text(json.dumps(config, indent=2))  # (last: a build with its config is whole)
+    log(f"done: {total / 1e9:.2f} GB" + (f" ({(total - linked) / 1e9:.2f} GB of its own)" if linked else "")
+        + f" in {out} ({time.time() - t0:.0f} s)")
     return total
+
+
+def room(src: Path, out: Path, repo: str, link: bool) -> "str | None":
+    """Why the base model's build cannot be made on this disk (what is still to download and to write is more than
+    is free, with 2 GB to spare), or None."""
+    need = (0 if (src / WEIGHTS).exists() else 19.6e9) + (4.2e9 if link else 15.7e9)
+    at = next(p for p in (out, *out.parents) if p.exists())
+    free = shutil.disk_usage(at).free
+    if free >= need + 2e9:
+        return None
+    return (f"{repo}'s build needs {need / 1e9:.0f} GB of disk ("
+            + ("" if (src / WEIGHTS).exists() else "a 19.5 GB download and ")
+            + (f"4.1 GB of its own beside the release, which stays" if link else "a 15.6 GB build")
+            + f"); {at} has {free / 1e9:.0f} GB free."
+            + ("" if link else " With --link the build leaves the experts of layers 0 to 19 in the release's file: "
+                               "4.1 GB instead of 15.6, and the release's folder has to stay."))
 
 
 def main(argv=None):
     import argparse
 
     ap = argparse.ArgumentParser(prog="python -m locals.convert_inkling", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--src", default="~/models/Inkling-2-Mini", help="the release's folder (downloaded if missing)")
-    ap.add_argument("--out", help="the build's folder (default ~/models/Inkling-2-Mini-MLX-nvfp4; with --adapter a new "
+    ap.add_argument("--repo", default=REPO, help=f"the release on Hugging Face: {REPO} (the default) or {BASE_REPO}")
+    ap.add_argument("--src", help="the release's folder (default ~/models/ and the release's name; downloaded if missing)")
+    ap.add_argument("--out", help="the build's folder (default the release's with -MLX-nvfp4; with --adapter a new "
                                   "folder, which it needs)")
+    ap.add_argument("--link", action="store_true", help="leave the experts of layers 0 to 19 in the release's file, "
+                    "linked: 4.1 GB instead of 15.6, and the release's folder has to stay")
     ap.add_argument("--attention-bits", type=int, default=8, choices=(4, 5, 6, 8, 16), help="16: as released (bfloat16)")
     ap.add_argument("--head-bits", type=int, default=8, choices=(4, 5, 6, 8, 16))
     ap.add_argument("--tail", default="nvfp4", choices=("nvfp4", "mxfp8"), help="the experts of layers 20 to 23")
@@ -361,18 +407,28 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.adapter and not args.out:
         ap.error("--adapter makes a new build: give its folder with --out (the base build stays as it is)")
-    src, out = Path(args.src).expanduser(), Path(args.out or "~/models/Inkling-2-Mini-MLX-nvfp4").expanduser()
+    name = args.repo.rstrip("/").split("/")[-1]
+    src = Path(args.src or f"~/models/{name}").expanduser()
+    out = Path(args.out or f"~/models/{name}-MLX-nvfp4").expanduser()
     if args.adapter:
         add_adapter(Path(args.base).expanduser(), Path(args.adapter).expanduser(), out)
         return
+    if args.draft_only and args.repo != REPO:
+        ap.error(f"{args.repo} has no draft model (Inkling 2 Mini's release has one)")
+    if args.repo != REPO:  # (the base model's build, which a first use makes unasked; Inkling 2 Mini's as before)
+        why = room(src, out, args.repo, args.link)
+        if why:
+            raise SystemExit(f"locals: {why}")
     # only what the release's folder lacks: a folder downloaded for a build without the draft model has no
     # mtp.safetensors, and --draft-only needs its 0.64 GB alone, not the 19.5 GB of weights again
-    want = [DRAFT] if args.draft_only else [WEIGHTS] + ([] if args.no_draft else [DRAFT])
+    # (the base model's release has no draft model: nothing of it is asked for)
+    drafts = args.repo == REPO
+    want = [DRAFT] if args.draft_only else [WEIGHTS] + ([DRAFT] if drafts and not args.no_draft else [])
     missing = [f for f in want if not (src / f).exists()]
     if missing or not (src / "config.json").exists():
         from huggingface_hub import snapshot_download
 
-        snapshot_download(REPO, local_dir=str(src), allow_patterns=SMALL + missing)
+        snapshot_download(args.repo, local_dir=str(src), allow_patterns=SMALL + missing)
     if args.draft_only:
         config = json.loads((out / "config.json").read_text())
         add_draft(src, out, config, json.loads((src / "config.json").read_text())["mtp_config"])
@@ -380,7 +436,7 @@ def main(argv=None):
             config[key] = config["quantization"]
         (out / "config.json").write_text(json.dumps(config, indent=2))
         return
-    convert(src, out, args.attention_bits, args.head_bits, args.tail, draft=not args.no_draft)
+    convert(src, out, args.attention_bits, args.head_bits, args.tail, draft=not args.no_draft, repo=args.repo, link=args.link)
 
 
 if __name__ == "__main__":

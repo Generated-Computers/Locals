@@ -733,6 +733,63 @@ A 96k-token prompt is refused at once: 64,512 tokens fit beside the weights on a
 second after the first token, the build without it in brackets): a file written through a tool 70.9 (73.7), a new
 file through a tool 60.6 (57.2), prose 34.7 (35.1). What the adapter does to the answers was not measured here.
 
+**Inkling 2 Mini Base** (`thinkingmachines/Inkling-2-Mini-Base`, the checkpoint before post-training; `--model
+inkling-base`, a build of 15.6 GB without a draft model, here one that links the release's file). The same Mac in
+December 2026: macOS 15.7, MLX 0.32.4, mlx-lm 0.32.2, the GPU's memory limit at 20,480 MB. Through the server's
+`/v1/completions`, each request a different prompt of 300 to 590 tokens of this repository's documentation and 256
+tokens at temperature 0; tokens per second while all the requests write (from the last one's first token to the
+first one's end):
+
+| Requests at once | mlx-lm's generator, the same build | Locals |
+|---|---|---|
+| 1 | 16.4 | 34.8 |
+| 2 | 30.9 | 57.0 |
+| 4 | 49.3 | 81.5 |
+| 8 | not run (with 4, the Mac had 9% of its memory free) | 94.4 |
+
+Counted from the first token of all, which takes in the time the later requests' prompts are read (on Locals the
+rows that write wait meanwhile): 50, 69 to 74 and 60 to 66 for Locals's 2, 4 and 8, and 28 and 42 for mlx-lm's 2
+and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's free memory: 9% at its lowest).
+
+| A text prompt | mlx-lm, nothing kept | Locals, nothing kept | Locals, the same prompt again | Locals, the same start and another ending |
+|---|---|---|---|---|
+| 2,446 tokens | 9.0 to 9.3 s (263 to 273 tokens/s), every time | 7.8 to 8.2 s (300 to 315 tokens/s) | 0.08 s | 0.15 s |
+| 7,561 tokens | | 25.5 s (296 tokens/s) | 5.3 s | 5.3 s |
+
+Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s).
+
+Longer texts were read with less held at once, a setting made for the measurement and not one Locals ships: prompts
+in chunks of 256 tokens where the model's own are 512, MLX's pool of freed buffers at 256 MB, and `--cache-gb 0.25`.
+Nothing kept, to the first token: 2,446 tokens at 271 tokens/s, 13,808 at 250 (the reply then written at 26
+tokens/s) and 17,466 at 242 (30 tokens/s), the Mac's free memory 11% and 8% at its lowest in the last two. A
+30,000-token prompt was not read to its end: in three tries, with the server's own settings and with these, with the
+SSD's copies and without, the Mac's free memory fell to 7% and the run was stopped. Inkling 2 Mini's rows above
+(32k, November) are the same code on the other weights.
+
+**Against Inkling 2 Mini, asked as a base model is** (the two builds of the same converter, one loaded at a time,
+the same Mac; in short). How well each predicts a text: the mean loss of 668 tokens after 32 of context, in nats a
+token, one sample of each kind, from this repository's files and a manual page:
+
+| The text | Inkling 2 Mini Base | Inkling 2 Mini |
+|---|---|---|
+| Documentation (prose) | 2.305 | 2.383 |
+| Python code | 1.123 | 1.152 |
+| A changelog | 2.217 | 2.378 |
+| JSON (recorded requests) | 0.431 | 0.442 |
+| A manual page (rsync) | 1.209 | 1.245 |
+| A conversation written in Inkling 2 Mini's chat format | 2.365 | 2.331 |
+
+The base model predicts plain text a little better, by 2.5 to 6.7% of the loss on each of the five, and the post-trained
+one the text in its own chat format. That is where the base model is the better of the two: as a model of text
+(scoring a text, continuing a document), and it holds 0.64 GB less, having no draft model. It was not better at
+anything else tried. Patterns shown by example in raw text (capitals, antonyms, English to French, past tenses, and
+a made-up rule; six examples, eight questions each): 40 of 40 right on both, the right answer's probability 0.92 to
+0.99 on both. Greedy continuations of a story's opening, a function's signature and a forum post's subject line, 48
+tokens each: both wrote on in the text's own form with no chat marker, and the function's 48 tokens were the same on
+both. Inkling 2 Mini continues raw text too, and it alone has chat, tools and the draft model. Not tested: sampled
+text and its variety, long texts, other languages, and what the model card says of the base model's lack of
+post-training.
+
 ## 14. Alibaba's Qwen4-35B-A3B (M4 Pro, 24 GB)
 
 Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`: 35B, 3B read a token, text only here) in Locals's build
