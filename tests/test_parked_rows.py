@@ -59,7 +59,8 @@ def rt():
 def _serve(rt, at, span, park, after=None, wait_s=None):
     """Three requests; the first, once it wrote ``at`` tokens, goes on with ``span``: fed as a forced span (``park``
     False), or parked and let go with it once the other two wrote ``after`` more tokens (or after ``wait_s`` seconds, the
-    first request alone)."""
+    first request alone). Besides the tokens and the counters: the first request's logits after each number of tokens it
+    read in the batch."""
     import threading
 
     from locals.engine import Controller
@@ -70,6 +71,28 @@ def _serve(rt, at, span, park, after=None, wait_s=None):
     assert eng.can_park()
     eng.parks = park
     state = {"written": None}
+    logits, step = {}, {"row": None, "read": 0}
+    hold, pick = eng._hold, eng._pick
+
+    def noted_hold(cache, rows, reading=()):  # (before every step of the batch)
+        held = hold(cache, rows, reading)
+        i = next((i for i, r in enumerate(rows) if r is reqs[0]), None)
+        step["row"] = None if i is None or (held and held[i]) else i
+        return held
+
+    def noted_pick(y, *a, **k):
+        if step["row"] is not None:
+            step["read"] += 1
+            logits[step["read"] + eng.counters.get("absorbed", 0)] = y[step["row"]].astype(mx.float32)
+            step["row"] = None
+        return pick(y, *a, **k)
+
+    eng._pick = noted_pick
+    if park:
+        eng._hold = noted_hold
+    else:  # (no row is ever held: the engine doesn't ask)
+        launch = eng._launch
+        eng._launch = lambda cache, x, g, temp, budget, *a: (noted_hold(cache, budget[0]), launch(cache, x, g, temp, budget, *a))[1]
 
     class Parks(Controller):
         eos_ids = list(rt.vocab.eos_ids)
@@ -118,7 +141,20 @@ def _serve(rt, at, span, park, after=None, wait_s=None):
         return list(reqs)
 
     eng.serve(source, temp=0.0)
-    return [r.out for r in reqs], eng.counters
+    return [r.out for r in reqs], eng.counters, logits
+
+
+def _same_to_rounding(got, ref, logits, ref_logits):
+    """The row that parked has its keys at other slots than the reference's, so the GPU may round its attention
+    differently: its logits are the reference's to a rounding at every step, and its tokens are the reference's up to
+    the first step where two tokens tie (what follows is another text)."""
+    t = next((t for t, (a, b) in enumerate(zip(got, ref)) if a != b), None)
+    assert t is not None or len(got) == len(ref), f"{len(got)} tokens, the reference has {len(ref)}"
+    # (the batch reads the prompt's last token first: its n-th read gives the reply's token n - 1)
+    steps = [n for n in sorted(logits.keys() & ref_logits.keys()) if t is None or n - 1 <= t]
+    assert steps and (t is None or steps[-1] == t + 1), f"no logits to compare where the tokens part ({t})"
+    worst = mx.max(mx.abs(mx.stack([logits[n] - ref_logits[n] for n in steps])), axis=1).tolist()
+    assert max(worst) < 0.1, f"token {steps[worst.index(max(worst))] - 1}: a logit is {max(worst):.3f} off"
 
 
 @pytest.mark.model
@@ -129,9 +165,13 @@ def test_a_parked_row_goes_on_as_if_it_read_its_span_at_once(rt, case):
           "no span": dict(after=6), "alone": dict(wait_s=0.3)}[case]
     if case == "no span":
         span = []
-    ref, _ = _serve(rt, 12, span, False, **kw)
-    got, counters = _serve(rt, 12, span, True, **kw)
-    assert got == ref
+    ref, _, ref_logits = _serve(rt, 12, span, False, **kw)
+    got, counters, logits = _serve(rt, 12, span, True, **kw)
+    if case == "alone":
+        assert got == ref
+    else:
+        _same_to_rounding(got[0], ref[0], logits, ref_logits)
+        assert got[1:] == ref[1:]
     absorbed = counters.get("absorbed", 0)  # (the span read in one pass but its last token, as many as the parked slots)
     if case == "span shorter than the wait":
         assert absorbed == len(span) - 1
