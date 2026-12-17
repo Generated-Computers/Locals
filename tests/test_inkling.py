@@ -729,6 +729,64 @@ def test_the_draft_models_context_is_the_targets_passes(fused, prompt_len):
     assert _close(with_draft, m(mx.array([fed]), cache=b)[0])
 
 
+def test_the_draft_is_the_one_its_unquantized_head_makes(monkeypatch):
+    """8-bit folded Markov head matches float32 reference with active softcap."""
+    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+    m = _model(seed=11, experts="q", fused=False, draft=True)
+    m.lm_head.weight = (m.lm_head.weight * 8.0).astype(mx.bfloat16)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    m.mtp.softcap = 5.0
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    assert m.mtp._fold[1] is not None
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(8)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    d, own = m.mtp, cache[len(cache) - 3:]
+    toks, probs = d.draft(7, own)
+    embed = m.model.language_model.embed(mx.array([[7]]))
+    x, residual = mx.concatenate([embed, mx.broadcast_to(d.mask_embed.astype(embed.dtype), (1, d.block - 1, embed.shape[-1]))], axis=1), None
+    for layer, entry in zip(d.layers, own):
+        x, residual = layer(x, residual, entry)
+    x = d.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1:]
+    head = d.markov_head
+    w = mx.dequantize(m.lm_head.weight, m.lm_head.scales, m.lm_head.biases,
+                      group_size=m.lm_head.group_size, bits=m.lm_head.bits).astype(mx.float32)
+    ctx, state = head.context(x, d.mix(own[0].ink_feats[:, -1:], -1, head.dflare_norm)), mx.zeros((1, 64), x.dtype)
+    prev, want_t, want_p = mx.array([7]), [], []
+    for i in range(d.block - 1):
+        state, latent = head.step(state, prev, ctx[:, i])
+        logits = m.lm_head(x[:, i]).astype(mx.float32) + head.hidden_out(latent).astype(mx.float32) @ w.T
+        logits = (d.softcap * mx.tanh(logits / d.softcap))[:, :120]
+        prev = mx.argmax(logits, axis=-1)
+        want_t.append(int(prev[0])), want_p.append(float(mx.softmax(logits, axis=-1).max()))
+    assert toks.tolist() == want_t and _close(probs, mx.array(want_p), 1e-2)
+    d.softcap = 0.0
+    _, uncapped_probs = d.draft(7, own)
+    assert float(mx.max(mx.abs(uncapped_probs - probs)).item()) > 0.05
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_window_not_yet_full_gives_the_draft_only_the_keys_written(batch):
+    """Rotating window returns only written keys before and after wrapping."""
+    from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    from locals.inkling_draft import _stored
+
+    c = BatchRotatingKVCache(16, [0]) if batch else RotatingKVCache(max_size=16)
+    written = [mx.random.normal((1, 2, 3, 8), key=mx.random.key(1))]
+    c.update_and_fetch(written[0], written[0])
+    written.append(mx.random.normal((1, 2, 1, 8), key=mx.random.key(2)))
+    c.update_and_fetch(written[1], written[1])
+    assert c.keys.shape[2] == 16
+    keys, values = _stored(c)
+    assert keys.shape[2] == values.shape[2] == 4 and bool(mx.array_equal(keys, mx.concatenate(written, axis=2)))
+    for i in range(20):
+        one = mx.random.normal((1, 2, 1, 8), key=mx.random.key(10 + i))
+        c.update_and_fetch(one, one)
+    assert _stored(c)[0].shape[2] == 16
+
+
 def test_a_build_without_the_draft_model_has_none(monkeypatch):
     m = _model(fused=True)
     assert "mtp" not in m and getattr(m.model.language_model, "taps", None) is None
