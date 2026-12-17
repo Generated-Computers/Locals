@@ -219,9 +219,9 @@ class FusedGatedDeltaNet(nn.Module):
     def __call__(self, inputs, mask=None, cache=None):
         return self.out_proj(self._mix(self.in_proj_all(inputs), mask, cache))
 
-    def _mix(self, proj, mask=None, cache=None):
-        """Everything between the input projection (``proj``: in_proj_all of the inputs) and the
-        output projection; locals/mixed.py runs the projections of two groups of rows together."""
+    def _mix(self, proj, mask=None, cache=None, ba=None):
+        """Everything between the input projection (``proj``: in_proj_all of the inputs, or ``in_proj_qz`` with separate
+        ``ba``) and the output projection; locals/mixed.py runs the projections of two groups of rows together."""
         from mlx_lm.models.gated_delta import gated_delta_update
 
         B, S, _ = proj.shape
@@ -246,7 +246,7 @@ class FusedGatedDeltaNet(nn.Module):
             outs = gdn_decode(
                 proj, cache[0], self._conv_w, self.A_log, self.dt_bias, cache[1], self.norm.weight,
                 self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim, states=want,
-                held=held, sigmoid_gate=getattr(self, "_sigmoid_gate", False),  # (Qwen4's output gate: qwen4_fast)
+                held=held, sigmoid_gate=getattr(self, "_sigmoid_gate", False), ba=ba,
             )
             y = outs[0]
             if want:
@@ -262,8 +262,11 @@ class FusedGatedDeltaNet(nn.Module):
         c, v = self.conv_dim, self.value_dim
         qkv = proj[..., :c]
         z = proj[..., c : c + v].reshape(B, S, self.num_v_heads, self.head_v_dim)
-        b = proj[..., c + v : c + v + self.num_v_heads]
-        a = proj[..., c + v + self.num_v_heads :]
+        if ba is not None:
+            b, a = ba[..., : self.num_v_heads], ba[..., self.num_v_heads :]
+        else:
+            b = proj[..., c + v : c + v + self.num_v_heads]
+            a = proj[..., c + v + self.num_v_heads :]
 
         if cache is not None and cache[0] is not None:
             conv_state = cache[0]
