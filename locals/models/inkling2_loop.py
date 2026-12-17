@@ -314,6 +314,10 @@ class Attention(nn.Module):
         q, k, v = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
         if kv_cache is not None:
             k, v = kv_cache.update_and_fetch(k, v)
+            if isinstance(k, tuple):  # (8-bit keys and values, locals/qkv.py: a pass over a prompt reads them unpacked)
+                from ..qkv import dequantized
+
+                k, v = dequantized(k).astype(q.dtype), dequantized(v).astype(q.dtype)
         out = self._attend(q, k, v, bias, sinks, kv_cache)
         out = out.reshape(B, L, -1).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
         return self.o_proj(out.astype(gate.dtype))
@@ -350,9 +354,15 @@ class Attention(nn.Module):
             return mx.concatenate(outs, axis=1)
         if L <= step:
             return attend(q, k, v, bias, sinks, scale=self.scale, window=self.window, q_pos=q_pos, k_pos=k_pos, soft=soft)
-        return mx.concatenate([attend(q[:, :, a : a + step], k, v, bias[:, a : a + step], sinks[:, a : a + step], scale=self.scale,
-                                      window=self.window, q_pos=q_pos[..., a : a + step], k_pos=k_pos, soft=soft)
-                               for a in range(0, L, step)], axis=1)
+        # Each block of queries is evaluated before the next is made: left to one evaluation, every block's scores
+        # were held to its end, L x S of them whatever the block (a 512-token chunk after 10,000 tokens held 1.25 GB
+        # where it held 0.8 after 2,000, and after 30,000 it would hold 2.4), which is what MAX_SCORES is there to bound.
+        outs = []
+        for a in range(0, L, step):
+            outs.append(attend(q[:, :, a : a + step], k, v, bias[:, a : a + step], sinks[:, a : a + step], scale=self.scale,
+                               window=self.window, q_pos=q_pos[..., a : a + step], k_pos=k_pos, soft=soft))
+            mx.eval(outs[-1])
+        return mx.concatenate(outs, axis=1)
 
 
 class Experts(nn.Module):
@@ -804,7 +814,10 @@ class Model(nn.Module):
         the last inputs of its four short convolutions. (ml-explore/mlx-lm#2086 pairs them in a CacheList; flat,
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
+        full = KVCache
+        if getattr(self, "kv8", False):  # (the full layers' keys and values in 8 bits: locals/qkv.py, LOCALS_KV_BITS=8)
+            from ..qkv import QuantizedKVCache8 as full
         own = [c for layer in self.model.language_model.visits
-               for c in (RotatingKVCache(max_size=window) if layer.sliding else KVCache(), ArraysCache(4))]
+               for c in (RotatingKVCache(max_size=window) if layer.sliding else full(), ArraysCache(4))]
         # (then the draft model's three, where the build has it: what its attention reads of the text so far)
         return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])

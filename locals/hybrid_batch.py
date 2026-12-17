@@ -1147,9 +1147,13 @@ class HybridBatchEngine(BatchEngine):
             # (Inkling 2's grammars are walked, and their forced spans and drafts still go in one pass)
             if family != "inkling2_loop" or getattr(self, "_walk", None) is None:
                 return False
-            return name == "WalkController" and all(type(c) in (BatchKVCache, ArraysCache, BatchRotatingKVCache) for c in cache)
+            from .qkv import BatchQuantizedKVCache as Q8  # (its full layers' keys and values in 8 bits, LOCALS_KV_BITS=8)
+
+            return name == "WalkController" and all(type(c) in (BatchKVCache, ArraysCache, BatchRotatingKVCache, Q8) for c in cache)
         if family == "inkling2_loop":  # (its windows are rewound: locals/inkling.py)
-            if any(type(c) not in (BatchKVCache, ArraysCache, BatchRotatingKVCache) for c in cache):
+            from .qkv import BatchQuantizedKVCache as Q8
+
+            if any(type(c) not in (BatchKVCache, ArraysCache, BatchRotatingKVCache, Q8) for c in cache):
                 return False
         elif any(type(c) not in (BatchKVCache, ArraysCache) for c in cache):
             # sliding-window layers (Gemma, Flint) and 8-bit ones (locals/qkv.py) are not rewound, which a draft needs

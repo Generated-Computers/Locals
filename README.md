@@ -617,9 +617,10 @@ one, two and four (eight were not run there). A prompt is read at about 300 toke
 the same long prompt many times, so Locals keeps a text prompt's state: a
 2,446-token prompt asked again starts after 0.08 s instead of 7.8 s, the
 same with another ending after 0.15 s, and a 7,561-token one after 5.3 s
-instead of 25.5 s. The longest text read on this model so far is 17,466
-tokens, at 242 tokens/s in smaller chunks that hold less memory; a
-30,000-token read was stopped for memory on that Mac.
+instead of 25.5 s. A 30,000-token text is read in 120 s (249 tokens/s), its
+reply written at 23 tokens/s, and asked again after a restart it answers
+after 7 s from the copy on the SSD (Inkling 2 keeps its long layers' keys and
+values in 8 bits, which is what leaves that Mac room for it).
 Against Inkling 2 Mini it predicts plain text a little better (2.5 to 6.7% lower
 loss on five kinds of text) and is no better at patterns shown by example;
 Inkling 2 Mini is the one with chat, tools and a draft model.

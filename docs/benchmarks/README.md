@@ -758,13 +758,20 @@ and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's 
 
 Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s).
 
-Longer texts were read with less held at once, a setting made for the measurement and not one Locals ships: prompts
-in chunks of 256 tokens where the model's own are 512, MLX's pool of freed buffers at 256 MB, and `--cache-gb 0.25`.
-Nothing kept, to the first token: 2,446 tokens at 271 tokens/s, 13,808 at 250 (the reply then written at 26
-tokens/s) and 17,466 at 242 (30 tokens/s), the Mac's free memory 11% and 8% at its lowest in the last two. A
-30,000-token prompt was not read to its end: in three tries, with the server's own settings and with these, with the
-SSD's copies and without, the Mac's free memory fell to 7% and the run was stopped. Inkling 2 Mini's rows above
-(32k, November) are the same code on the other weights.
+**Long texts** (the full layers' keys and values in 8 bits, and a full layer's query blocks evaluated in turn; with
+neither, three 30,000-token reads were stopped when the Mac's free memory fell to 7%):
+
+| A text prompt | Read with nothing kept | The reply | After a restart, again, with another ending | The Mac's memory free, at the lowest |
+|---|---|---|---|---|
+| 17,426 tokens, the server's own settings | 61.8 s (282 tokens/s) | 27 tokens/s | | 11% |
+| 29,890 tokens, `--cache-gb 0.25` | 120.2 s (249 tokens/s) | 23 tokens/s | 7.0 s, 6.7 s, 6.8 s, from the SSD's copy at 28,672 tokens | 11% in the read, 9% after the restart |
+
+8-bit keys and values against bfloat16 after 8,000 tokens (one row, the engine without the server): the state 0.37
+GB against 0.49, the prompt read at 276 against 277 tokens/s, a step at 29.8 against 29.0 tokens/s, the same top
+token at 48 of 48 places with the same tokens fed to both (0.003 nats apart on average), the greedy text the same
+for 48 tokens. What a 12,000-token read holds over the weights at its highest: 2.01 GB in bfloat16, 1.83 with 8-bit
+keys, 1.32 with the query blocks evaluated in turn as well. Not measured: 30,000 tokens with the server's own
+prompt cache, and anything longer.
 
 **Against Inkling 2 Mini, asked as a base model is** (the two builds of the same converter, one loaded at a time,
 the same Mac; in short). How well each predicts a text: the mean loss of 668 tokens after 32 of context, in nats a
