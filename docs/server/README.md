@@ -558,6 +558,8 @@ Before loading the model, `main` checks that:
 
 Expected load errors, such as a model that is not on Hugging Face, or one that is not downloaded while offline, are reported in one line (`_load_error`).
 
+**A model on an external drive, with the server started by launchd.** macOS may ask for permission before a program reads a removable volume (`/Volumes/...`). A server started by a LaunchAgent then waits without printing anything, and the question is easy to miss. Start Locals once by hand from Terminal with the same model and allow the access; later starts don't ask again.
+
 ## Environment variables
 
 | Variable | Default | Effect |
