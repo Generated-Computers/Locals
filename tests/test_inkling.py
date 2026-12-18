@@ -1221,3 +1221,20 @@ def test_a_full_layers_queries_a_block_at_a_time_are_the_same_attention(monkeypa
     at_once = run()
     monkeypatch.undo()
     assert len(evals) >= 8 and bool(mx.array_equal(in_turn, at_once)) and _close(in_turn, whole)
+
+
+def test_quantized_sink_and_dynamic_conv_weights_match_reference():
+    """Models with quantized sink_proj and dynamic k/v conv weight_proj (e.g. 4-bit MLX quants) dequantize in _Consts."""
+    ref = _model(loop=False, seed=29, experts="", fused=False)
+    fused = _model(loop=False, seed=29, experts="", fused=False)
+    def pred(p, mod):
+        return isinstance(mod, nn.Linear) and p.endswith(("sink_proj", "weight_proj"))
+    nn.quantize(ref, group_size=64, bits=4, class_predicate=pred)
+    nn.quantize(fused, group_size=64, bits=4, class_predicate=pred)
+    mx.eval(ref.parameters(), fused.parameters())
+    assert inkling.fuse(fused) == TEXT["num_hidden_layers"]
+    toks = mx.random.randint(0, 120, (1, 14), key=mx.random.key(61))
+    c_r, c_f = ref.make_cache(), fused.make_cache()
+    assert _close(fused(toks[:, :10], cache=c_f), ref(toks[:, :10], cache=c_r))
+    for i in range(10, 14):
+        assert _close(fused(toks[:, i : i + 1], cache=c_f), ref(toks[:, i : i + 1], cache=c_r)), i
