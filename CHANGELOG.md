@@ -51,7 +51,8 @@
     are the plain ones' exactly (33 of 33 positions, difference 0); the build's weights computed in float32 choose
     the same token at 99.94% of them. Tasks with one right answer: 120 of 120 (mlx-lm: 40 of the 40 it was asked);
     tool calls 32 of 32; questions about documents of 1,700 and 3,350 tokens 24 of 24, read at 91 tokens/s, a
-    follow-up's first token in 1.1 s. With the adapter: 15.7, 25.7 and 34.7 tokens/s for 1, 2 and 4 at once, 120 of
+    follow-up's first token in 1.1 s. With the adapter: 15.7, 25.7 and 34.7 tokens/s for 1, 2 and 4 at once (8 was not run: about 66 by
+    the other build's 66.8 and the adapter's 1 to 2%), 120 of
     120 tasks, 32 of 32 tool calls. The Mac's free memory stayed at 16% or more in every set.
   Every engine change is for Muse Glimmer alone (`fuse_model` sends it to `muse_fast.fuse`; `post_logits`,
   `_dense_ok` and `ReplyStream` by its module, its mark and its format; `fragh` for other models is the text it

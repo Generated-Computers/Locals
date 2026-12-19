@@ -991,7 +991,10 @@ the client; in brackets, by the server's count from sending to the end of the st
 | 1 | 16.1 (15.5) | 16.0 (15.7) | 1.0x | 15.7 (15.3) | 13.8 (13.5) |
 | 2 | 15.7 (15.4) | 27.3 (26.3) | 1.7x | 25.7 (24.9) | 15.4 (15.2) |
 | 4 | 15.5 (15.4) | 35.0 (33.4) | 2.3x | 34.7 (33.2) | 27.5 (26.5) |
-| 8 | 14.7 (14.7) | 66.8 (61.3) | 4.5x | not run | not run |
+| 8 | 14.7 (14.7) | 66.8 (61.3) | 4.5x | about 66 (not run: an estimate) | not run |
+
+The uncensored build's 66 for eight at once is an estimate, not a measurement: the build without the adapter
+writes 66.8 there, and the adapter cost 1 to 2% at one, two and four at once.
 
 One request is the same in both: a token reads 12.5 GB of weights, and 62 ms a token is what this Mac's memory
 gives. mlx-lm's server answers several requests one after another, so its total stays one request's; Locals
