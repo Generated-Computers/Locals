@@ -813,6 +813,132 @@ class Inkling(ToolFormat):
         return text[:i]
 
 
+_MUSE_MSG = "<|start|>assistant"
+_MUSE_END = "<|eom|>"
+# a message's header, as the model writes it: the first after the prompt's own "<|start|>assistant", the others whole
+_MUSE_HEAD = re.compile(r"(?:<\|start\|>assistant)?[ ]?to=([^<\n]*)<\|message\|>")
+_MUSE_CUT = re.compile(r"[ ]?(<\|start\|>(assistant)?[ ]?)?(t|to|to=[^<\n]{0,80}(<[|a-z]{0,8})?)?|[ ]?<(\|(s(t(a(rt?)?)?)?)?)?")
+_MUSE_INVOKE = re.compile(r'<atem:invoke name="([^"]*)">\n?')
+_MUSE_PARAM = re.compile(r'<atem:parameter name="([^"]*)">')
+_MUSE_SPEAKS = ("user", "commentary")  # recipients whose messages are the reply's text
+
+
+def _muse_unescape(s: str) -> str:
+    """A name the template escaped for an attribute (``esc_attr``), back."""
+    return s.replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def _muse_messages(text: str) -> List[Tuple[str, str, int, int, bool]]:
+    """The messages of a reply: (recipient, body, start, end, closed). A reply is messages back to back, each
+    ``<|start|>assistant to=RECIPIENT<|message|>BODY`` and ``<|eom|>`` (the turn goes on) or the end of the turn
+    (``<|eot|>``, the model's stop token); the first one's ``<|start|>assistant`` is the prompt's. Text before a
+    first header (a reply cut inside it, or none at all) is a message to the user."""
+    text = text[: -len("<|eot|>")] if text.endswith("<|eot|>") else text
+    out, i = [], 0
+    lead = len(text) - len(text.lstrip())
+    while i < len(text):
+        m = _MUSE_HEAD.match(text, i if i else lead)
+        if m is None:
+            j = text.find(_MUSE_END, i)
+            if j < 0 and _MUSE_CUT.fullmatch(text[i:]):
+                break  # (a reply cut inside a header: the token limit ended it there, and the header was its content)
+            out.append(("user", text[i:] if j < 0 else text[i:j], i, len(text) if j < 0 else j + len(_MUSE_END), j >= 0))
+            i = len(text) if j < 0 else j + len(_MUSE_END)
+            continue
+        j = text.find(_MUSE_END, m.end())
+        end = len(text) if j < 0 else j + len(_MUSE_END)
+        out.append((m.group(1).strip(), text[m.end():] if j < 0 else text[m.end():j], i, end, j >= 0))
+        i = end
+    return out
+
+
+class MuseGlimmer(ToolFormat):
+    """Meta's Muse Glimmer 1.5: a reply is messages back to back, each to a recipient: ``to=self`` its reasoning
+    (which the model writes at every effort), ``to=user`` the answer that ends the turn, ``to=commentary`` text
+    before its calls, and ``to=NAME`` a call of the tool NAME, ``<atem:function_calls>`` with one ``<atem:invoke
+    name="NAME">`` of ``<atem:parameter name="P">V</atem:parameter>`` lines. A message ends with ``<|eom|>`` when the
+    turn goes on and with the stop token when it does not. Without this the reply's headers were its content."""
+
+    name = "muse_glimmer"
+    opener = _MUSE_END  # (of a reply's text: what ends a message that is not the turn's last; calls may follow it)
+    closer = "</atem:function_calls>"
+    think_open, think_close = "to=self<|message|>", _MUSE_END
+    opens_thinking = True
+    text_open = _MUSE_MSG + " to=user<|message|>"
+    answer_open = " to=user<|message|>"  # the answer's header after the prompt's own "<|start|>assistant" (server.py)
+    bare_start = _MUSE_MSG  # after the reasoning, a message that is not the answer: commentary or a call, held back
+    replay_raw = False  # (the template writes a turn's calls itself, from their parsed arguments)
+
+    prepare = None  # (set below: Inkling's, the template takes a call's arguments as an object too)
+
+    def message_at(self, head: str) -> Tuple[Optional[str], int]:
+        """What starts at ``head``, where a reply's content may begin (oai.ReplyStream): ("text", the header's
+        length) for the answer, ("tool", 0) for any other message (held back until the reply is whole), ("wait", 0)
+        while the header is not all there, (None, 0) for text without a header."""
+        m = _MUSE_HEAD.match(head, len(head) - len(head.lstrip(" ")))
+        if m is not None:
+            return ("text", m.end()) if m.group(1).strip() == "user" else ("tool", 0)
+        body = head.lstrip(" ")
+        for start in (_MUSE_MSG, "to="):
+            if start.startswith(body) or (body.startswith(start) and "<|message|>" not in body and "\n" not in body
+                                          and len(body) < 200):
+                return "wait", 0
+        return None, 0
+
+    def reply_regex(self, names, tool_choice="auto", thinking=False, preamble=True, parallel=True, call=None, specs=None):
+        return None  # (the model writes its calls in its own form, which parse_calls reads: no grammar for them yet)
+
+    def split(self, text: str) -> Tuple[str, str]:
+        """(the text of the messages to the user, the calls) of a reply after its reasoning. More reasoning between
+        them is neither."""
+        said, calls = [], ""
+        for to, body, a, b, _ in _muse_messages(text):
+            if "<atem:invoke" in body and to not in ("self",) + _MUSE_SPEAKS:
+                calls += text[a:b]
+            elif to in _MUSE_SPEAKS:
+                said.append(body)
+        return "\n\n".join(t for t in said if t.strip()), calls
+
+    def _calls(self, part: str) -> List[Tuple[str, dict, int]]:
+        """(name, arguments, end) of each whole call in ``part``. A value runs to its ``</atem:parameter>``."""
+        out = []
+        for to, body, a, b, _ in _muse_messages(part):
+            m = _MUSE_INVOKE.search(body)
+            if m is None or "</atem:invoke>" not in body[m.end():]:
+                continue
+            args, j = {}, m.end()
+            while True:
+                pm = _MUSE_PARAM.match(body, j)
+                if pm is None:
+                    break
+                k = body.find("</atem:parameter>", pm.end())
+                if k < 0:
+                    break
+                args.setdefault(_muse_unescape(pm.group(1)), body[pm.end():k])
+                j = k + len("</atem:parameter>")
+                j += body.startswith("\n", j)
+            out.append((_muse_unescape(m.group(1)) or to, args, b))
+        return out
+
+    def parse_calls(self, part: str) -> List[Tuple[str, dict]]:
+        return [(name, args) for name, args, _ in self._calls(part)]
+
+    def count_complete(self, text: str) -> int:
+        return len(self._calls(self.split(text)[1]))
+
+    def cut_after(self, text: str, n: int) -> str:
+        done = 0
+        for to, body, a, b, _ in _muse_messages(text):
+            if "<atem:invoke" in body and to not in ("self",) + _MUSE_SPEAKS and "</atem:invoke>" in body:
+                done += 1
+                if done == n:
+                    return text[:b]
+        return text
+
+
+MuseGlimmer.prepare = Inkling.prepare
+
+
 class Llama3JSON(ToolFormat):
     """Llama 3.x: a call is the whole reply, ``{"name": ..., "parameters": {...}}``;
     the template accepts one call per assistant turn."""
@@ -1287,13 +1413,15 @@ class MistralLegacy(MistralV3):
 
 
 FORMATS = {f.name: f for f in (QwenXML(), ZayaXML(), Hermes(), Llama3JSON(), MistralV3(), MistralLegacy(), MistralV11(), Gemma4(), MiniCPMXML(),
-                                LFM2Python(), FlintXML(), Inkling(), Fallback())}
+                                LFM2Python(), FlintXML(), Inkling(), MuseGlimmer(), Fallback())}
 
 
 def detect_from_template(template: Optional[str]) -> ToolFormat:
     t = template or ""
     if "<|content_invoke_tool_json|>" in t:
         return FORMATS["inkling"]
+    if "<atem:function_calls>" in t and "to=self<|message|>" in t:
+        return FORMATS["muse_glimmer"]
     if "<zyphra_tool_call>" in t and "<function=" in t:  # (ZAYA's: Qwen's calls in outer tags of its own)
         return FORMATS["zaya_xml"]
     if "<function=" in t and "<parameter=" in t:
@@ -1334,7 +1462,10 @@ def reasoning_efforts(template: str) -> Optional[List[str]]:
     if "reasoning_effort" not in (template or ""):
         return None
     m = re.search(r"reasoning_effort\w*\s+not\s+in\s+[(\[]([^)\]]*)[)\]]", template)
-    return [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))] if m else []
+    if m is None:  # (Muse Glimmer 1.5: a map from the values it takes to its own numbers, and it raises on any other)
+        m = re.search(r"reasoning_effort_map\s*=\s*\{([^}]*)\}", template)
+        return re.findall(r"'([^']*)'\s*:", m.group(1)) if m else []
+    return [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))]
 
 
 def effort_for(asked: str, allowed: List[str]) -> str:
@@ -1372,6 +1503,8 @@ def thinking_style(tokenizer) -> str:
     t = chat_template(tokenizer)
     if "<|content_thinking|>" in t and "reasoning_effort" in t:
         return "effort"  # Inkling 2: no switch but an effort, 0 to 0.99, and thoughts in a message of their own
+    if "to=self<|message|>" in t and "reasoning_effort_map" in t:
+        return "effort"  # Muse Glimmer 1.5: no switch either, an effort from low to xhigh, thoughts in a message to itself
     if "<|channel>" in t and "enable_thinking" in t:
         return "channel"  # Gemma 4: the switch adds <|think|> to the system turn; thoughts go in a channel
     if "enable_thinking" not in t and "<think>" not in t:

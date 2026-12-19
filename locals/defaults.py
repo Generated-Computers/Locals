@@ -328,6 +328,46 @@ def inkling_base_ready(model) -> bool:
     return (path / "config.json").exists() and (not link.is_symlink() or link.exists())
 
 
+# Meta's Muse Glimmer 1.5 (a dense 30B model, every weight read for every token): no repository to download as it
+# is either. Its build (14.8 GB: the 4-bit weights Meta trained, their codes unchanged, in MLX's groups) is made on
+# the Mac from Meta's 16 GB INT4 release (convert_muse; app.fetch_model runs it on first use). The uncensored one is
+# that build with AtomicChat's direction adapter (9 MB; convert_muse --adapter): a folder beside it that links its
+# weight files.
+MUSE_NAMES = ("muse-glimmer", "muse-glimmer-1.5", "muse-glimmer-1.5-30b", "glimmer", "glimmer-1.5")
+MUSE_UNCENSORED_NAMES = tuple(n + "-uncensored" for n in MUSE_NAMES)
+MUSE_RELEASE = "meta-models/Muse-Glimmer-1.5-30B-INT4"
+MUSE_ADAPTER = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+MUSE_GB = 13.8  # (the build's 14.8e9 bytes, in the units of weights_gb)
+MUSE_ADAPTER_FILE = "model-adapter.safetensors"  # (convert_muse.ADAPTER_FILES, which imports MLX)
+
+
+def muse_build(uncensored: bool = False) -> str:
+    """The folder of Muse Glimmer 1.5's build, or of the one with AtomicChat's adapter."""
+    name = "Muse-Glimmer-1.5-30B-Uncensored-INT4-MLX-4bit" if uncensored else "Muse-Glimmer-1.5-30B-INT4-MLX-4bit"
+    return str(Path("~/models").expanduser() / name)
+
+
+def is_muse_build(model) -> bool:
+    """Whether ``model`` is the folder of one of Muse Glimmer 1.5's two builds as the converter names them (made or
+    not)."""
+    path = Path(str(model)).expanduser()
+    return path.name in (Path(muse_build()).name, Path(muse_build(True)).name) and path.parent == Path("~/models").expanduser()
+
+
+def muse_uncensored(model) -> bool:
+    """Whether ``model`` is the folder of the build with AtomicChat's adapter."""
+    return is_muse_build(model) and Path(str(model)).expanduser().name == Path(muse_build(True)).name
+
+
+def muse_ready(model) -> bool:
+    """Whether the build in this folder is whole: the converter writes its config last, and the build with an
+    adapter links the other one's weight files, which have to be where the links say."""
+    path = Path(str(model)).expanduser()
+    if not (path / "config.json").exists():
+        return False
+    return all(f.exists() for f in path.glob("model*.safetensors")) and any(path.glob("model-0*.safetensors"))
+
+
 def _held_bytes(path: Path, f: Path) -> int:
     """The bytes of a weight file a model holds: the file's, or, for the release's file an Inkling build links
     (convert_inkling --link: the experts of 20 layers, of a 19.5 GB file), what the build's config says it uses."""
@@ -540,7 +580,9 @@ MODEL_HELP = ("model: qwen (Qwen3.5-4B, the default from 16 GB of memory), qwen3
               "or more, made from its release on first use; Qwen3.8-27B at 4 bits on smaller ones, 32 GB and up), zaya (Zyphra's "
               "ZAYA1.5-8B-Diffusion, which drafts its own tokens; 5.9 GB, made from its 19 GB release on first use), "
               "inkling-base (Thinking Machines' Inkling 2 Mini Base, which continues text: /v1/completions, no chat; 15.6 GB, "
-              "made from its 19.5 GB release on first use, 24 GB Macs and up), or any mlx-lm model id or local path")
+              "made from its 19.5 GB release on first use, 24 GB Macs and up), muse-glimmer (Meta's Muse Glimmer 1.5, a "
+              "dense 30B; 14.8 GB, made from its 16 GB 4-bit release on first use, 24 GB Macs and up) and "
+              "muse-glimmer-uncensored (the same with AtomicChat's adapter), or any mlx-lm model id or local path")
 
 
 def short_name(model: str) -> str:
@@ -571,6 +613,8 @@ def model_id(name: str) -> str:
         return zaya_build()
     if key in INKLING_BASE_NAMES and not Path(name).expanduser().exists():
         return inkling_base_build()
+    if key in MUSE_NAMES + MUSE_UNCENSORED_NAMES and not Path(name).expanduser().exists():
+        return muse_build(key in MUSE_UNCENSORED_NAMES)
     if key in ALIASES or key in MODELS:
         return MODELS[ALIASES.get(key, key)]
     path = Path(name).expanduser()

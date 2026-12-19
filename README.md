@@ -26,6 +26,14 @@
   <a href="https://arxiv.org/abs/2610.09139"><b>Paper</b></a>
 </p>
 
+> **New: Meta's Muse Glimmer 1.5 runs in Locals,** and AtomicChat's uncensored
+> version of it. A dense 30-billion-parameter model for agents, released at 4
+> bits by Meta itself: Locals' build keeps those trained weights as they are
+> (14.8 GB), and the uncensored one is 3 MB beside it. On an M4 Pro with 24 GB:
+> 16 tokens/s for one request, as fast as that Mac reads the model's weights
+> and the same as stock MLX; 67 tokens/s for eight requests at once, where
+> mlx-lm's server writes 15. [How to install it](#muse-glimmer-15).
+
 > **New: Alibaba's Qwen4-35B-A3B runs in Locals.** A 35-billion-parameter
 > mixture of experts that reads 3 billion of them a token, with a table of
 > n-gram embeddings and a head of its own that drafts tokens. Locals makes a
@@ -687,6 +695,49 @@ from drafting on a data-center GPU; on a Mac each of a pass's 24 rows reads
 its own expert from memory, which is what limits it.
 [How Locals runs it](docs/runtime/README.md#zaya15-8b-diffusion-modelszayapy-zaya_fastpy),
 [all its numbers](docs/benchmarks/README.md#16-zyphras-zaya15-8b-diffusion-m4-pro-24-gb).
+
+### Muse Glimmer 1.5
+
+Meta's [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+(released 2026-12-18) is a dense model of 30 billion parameters for agents and
+coding: unlike the mixtures of experts above, every token reads all of its
+weights. Meta also released it at 4 bits, trained that way
+([Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4)).
+Locals' build is those weights as they are: the trained 4-bit codes are not
+rounded again, only repacked for MLX (14.8 GB; text only, the vision encoder is
+left out). For now it needs Locals from GitHub, as Inkling 2 Mini does. Name it
+and the first command makes its build (a 14.4 GB download, a file at a time,
+each converted and removed; the build stays in
+`~/models/Muse-Glimmer-1.5-30B-INT4-MLX-4bit`):
+
+```bash
+locals code ~/my-project --model muse-glimmer
+```
+
+It is a model for 24 GB Macs and up, and on 24 GB `--slots 4` leaves room.
+
+`--model muse-glimmer-uncensored` is the same model with
+[AtomicChat's](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF)
+edit, which takes a refusal direction out of what each layer writes. AtomicChat
+publishes it as GGUF files and as a 9 MB adapter; Locals applies the adapter as
+the model runs, so the build is the first one's weight files, linked, and 3 MB
+of its own, and no weight is rounded again. What the edit does to the model's
+answers is AtomicChat's work: on the four questions we asked both builds, the
+one refusal stayed a refusal.
+
+On an M4 Pro with 24 GB (the GPU allowed 20 GB), through each server at
+temperature 0, replies of 256 tokens: 16 tokens/s for one request, which is what
+mlx-lm's own server writes on the same build (16; llama.cpp on Meta's GGUF of
+the same weights, 14), because one request is as fast as the Mac reads 12.5 GB
+of weights. With several requests Locals writes 27, 35 and 67 tokens/s for 2, 4
+and 8 at once, where mlx-lm's server answers them one after another (15 in
+total, the last of eight starting after a minute). Its replies are mlx-lm's
+token for token (24 of 24 test prompts, 3,504 tokens), it got 120 of 120 of the
+benchmark's tasks and 32 of 32 tool calls right with either build, and the
+Mac's free memory did not fall under 16%. A prompt is read at 91 tokens/s, so a
+long first prompt is a wait (37 s for 3,350 tokens); a follow-up starts in 1.1 s.
+[How Locals runs it](docs/runtime/README.md#muse-glimmer-15-convert_musepy-muse_fastpy-modelsmuse_glimmerpy),
+[all its numbers](docs/benchmarks/README.md#17-metas-muse-glimmer-15-m4-pro-24-gb).
 
 ### Qwen 3.8, by the Mac's memory
 

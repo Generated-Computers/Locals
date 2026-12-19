@@ -324,14 +324,53 @@ def _kernel_h():
     return _KERNEL_H
 
 
-def launch_h(M: int, K: int, N: int, dtype, TN: int = 2, NSG: int = 2, SPLIT: int = 1):
-    """Like ``launch`` but with half fragments and half2 dequantization."""
+# The same kernel for weights in groups larger than 64 (Muse Glimmer's build, groups of 128: muse_fast.py). A lane's
+# 32 weights of a chunk start at k = kbeg + chunk + 32c, and their group is that over the group size: for 64 it is
+# the kernel's own index, kbeg / 64 + chunk / 64 + c / 2, so the product for scales written once a group of 128 is
+# the product for the same scales written twice in groups of 64, bit for bit. A kernel of its own, so that the one
+# every other model runs is the text it was.
+_GROUPS = (
+    ("    constexpr int Kg = K / 64;\n", "    constexpr int Kg = K / GS;\n"),
+    ("        sp[t] = scales + row * Kg + kbeg / 64 + c / 2;\n        bp[t] = biases + row * Kg + kbeg / 64 + c / 2;\n",
+     "        sp[t] = scales + row * Kg;\n        bp[t] = biases + row * Kg;\n"),
+    ("            const half2 s2 = half2(half(float(sp[t][k / 64])));\n            const half2 b2 = half2(half(float(bp[t][k / 64])));\n",
+     "            const int g = (kbeg + k + 32 * c) / GS;\n            const half2 s2 = half2(half(float(sp[t][g])));\n"
+     "            const half2 b2 = half2(half(float(bp[t][g])));\n"),
+)
+_KERNEL_H_GROUPS = None
+
+
+def _kernel_h_groups():
+    global _KERNEL_H_GROUPS
+    if _KERNEL_H_GROUPS is None:
+        source = _SOURCE_H
+        for was, now in _GROUPS:
+            if source.count(was) != 1:
+                raise RuntimeError("qmv_frag: fragh's source is not the one its group-size variant was written for")
+            source = source.replace(was, now)
+        _KERNEL_H_GROUPS = mx.fast.metal_kernel(
+            name="locals_qmv_fragh_groups",
+            input_names=["x", "w", "scales", "biases", "mcount"],
+            output_names=["y"],
+            source=source,
+            header=_HEADER,
+        )
+    return _KERNEL_H_GROUPS
+
+
+def launch_h(M: int, K: int, N: int, dtype, TN: int = 2, NSG: int = 2, SPLIT: int = 1, GS: int = 64):
+    """Like ``launch`` but with half fragments and half2 dequantization. ``GS``: the weights' group size, 64, or
+    128 or 256 (``_kernel_h_groups``; Muse Glimmer's build is in groups of 128)."""
+    if GS not in (64, 128, 256):
+        raise ValueError(f"fragh: groups of {GS}")
     out_dtype = dtype if SPLIT == 1 else mx.float32
     template = [("T", dtype), ("U", out_dtype), ("MT", (M + 7) // 8), ("K", K), ("N", N), ("TN", TN), ("NSG", NSG), ("SPLIT", SPLIT)]
     mcount = mx.array([M], dtype=mx.int32)
     n_tg = (N + 8 * TN * NSG - 1) // (8 * TN * NSG)
     grid, tg, shapes = (n_tg * 32 * NSG, SPLIT, 1), (32 * NSG, 1, 1), [(SPLIT * M, N)]
     kern = _kernel_h()
+    if GS != 64:
+        kern, template = _kernel_h_groups(), template + [("GS", GS)]
 
     def f(x, w, scales, biases):
         (y,) = kern(inputs=[x, w, scales, biases, mcount], template=template, grid=grid, threadgroup=tg,

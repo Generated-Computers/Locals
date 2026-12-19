@@ -65,9 +65,23 @@ def _register_configs() -> None:
                                            {"model_type": name, "__module__": __name__}))
 
 
+def _muse_directed(model_path) -> bool:
+    """Whether a folder is a Muse Glimmer build with a direction adapter (read from its config.json alone: mlx-lm's
+    module for the type is imported only for such a folder)."""
+    import json
+
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return False
+    return (isinstance(config, dict) and config.get("model_type") == "muse_glimmer"
+            and isinstance(config.get("adapter"), dict) and config["adapter"].get("kind") == "direction")
+
+
 def _register_streamed() -> None:
     """mlx-lm's ``load_model``, with flint_streamed's classes for a folder whose experts stay in its files; its
-    sanitize() needs the folder, which mlx-lm does not pass. Any other folder loads as mlx-lm loads it."""
+    sanitize() needs the folder, which mlx-lm does not pass. A Muse Glimmer build with a direction adapter loads as
+    models/muse_glimmer.py's classes (mlx-lm's own, with the directions). Any other folder loads as mlx-lm loads it."""
     import mlx_lm.utils as mlx_utils
 
     if getattr(mlx_utils.load_model, "_locals", False):
@@ -77,6 +91,12 @@ def _register_streamed() -> None:
     def load_model(model_path, *args, **kwargs):
         from ..defaults import streamed
 
+        if len(args) < 4 and "get_model_classes" not in kwargs and _muse_directed(model_path):
+            from . import muse_glimmer
+
+            # (Muse Glimmer with a direction adapter only: mlx-lm's own classes with the adapter's directions)
+            kwargs["get_model_classes"] = lambda config: (muse_glimmer.Model, muse_glimmer.ModelArgs)
+            return stock(model_path, *args, **kwargs)
         if len(args) >= 4 or "get_model_classes" in kwargs or not streamed(Path(model_path)):
             LOADING.append(Path(model_path))  # (Qwen4's sanitize() maps its n-gram table from the folder)
             try:
