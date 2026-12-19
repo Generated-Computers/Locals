@@ -698,6 +698,7 @@ class ReplyStream:
         # reply's first brace) on, text is held back until the reply shows what it is
         self.loose = bool(getattr(fmt, "loose_calls", False))
         self.text_open = getattr(fmt, "text_open", "")
+        self.message_at = getattr(fmt, "message_at", None)  # (Muse Glimmer only: its messages' headers)
         if not calls:  # no tools offered: nothing to hold back as a possible call (a JSON answer streamed nothing
             # until it was complete on Llama and Mistral formats, nor text after a code fence on others)
             self.at_start, self.bare, self.loose, self.opener, self.after_text = False, None, False, "\x00", "\x00"
@@ -755,7 +756,19 @@ class ReplyStream:
         if self.mode == "content":
             while self.sent == self.base and self.sent < len(text) and text[self.sent] == "\n":
                 self.sent = self.base = self.sent + 1  # the blank lines after </think> are not content
-            if self.text_open and self.sent == self.base:  # Inkling 2: the text is a message with a marker of its own
+            if self.message_at is not None and self.sent == self.base:
+                # Muse Glimmer: the content starts at a message's header, the answer's (its body is the content) or
+                # another's (commentary and calls, which wait for the whole reply)
+                kind, n = self.message_at(text[self.base:])
+                if kind == "wait":
+                    return out
+                if kind == "tool":
+                    self.mode = "tool"
+                    return out
+                if kind == "text":
+                    self.sent = self.base = self.base + n
+                self.bare = None
+            elif self.text_open and self.sent == self.base:  # Inkling 2: the text is a message with a marker of its own
                 head = text[self.base:]
                 if head.startswith(self.text_open):
                     self.sent = self.base = self.base + len(self.text_open)

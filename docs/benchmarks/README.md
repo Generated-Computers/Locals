@@ -962,6 +962,84 @@ attended 8 rows at a time).
 the two tokens were equal or one bfloat16 step apart (32.0 and 32.25; 19.625 and 19.75; 35.25 and 35.25; 48.5 and
 48.25). The release's own code rounds logits to bfloat16 too.
 
+## 17. Meta's Muse Glimmer 1.5 (M4 Pro, 24 GB)
+
+Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`, released 2026-12-18: a dense 30B, every weight read for
+every token) in Locals's build (`python -m locals.convert_muse`: Meta's own trained 4-bit weights,
+`meta-models/Muse-Glimmer-1.5-30B-INT4`, their codes unchanged, 14.8 GB), and the same build with AtomicChat's
+uncensored adapter (`--model muse-glimmer-uncensored`), on a MacBook Pro with an M4 Pro and 24 GB, 19 December 2026,
+MLX 0.32.4, mlx-lm 0.32.2, the GPU allowed 20 GB. The method is the one of the engine comparison this Mac was used
+for three days earlier (sets fixed before measuring; one client for every server, the client's clock; temperature 0;
+thinking at the model's least effort, `low`, which every server was given the same way). How Locals runs the model:
+[Runtime and kernels](../runtime/README.md#muse-glimmer-15-convert_musepy-muse_fastpy-modelsmuse_glimmerpy).
+
+**The engines.** Locals (`python -m locals.server --slots 8 --cache-gb 0.5`; `--slots 4` for the uncensored build)
+and mlx-lm 0.32.2's own server (`python -m mlx_lm server --chat-template-args '{"reasoning_effort": "low"}'`,
+otherwise its defaults) on the same build, which its own `muse_glimmer` loads: the same weights, so any difference
+is the engine's. llama.cpp (Homebrew's 1.1.1, build 12977; `llama-server --jinja -ngl 999 -fa on -np 4 -c 12288`)
+on Meta's own GGUF of the same trained weights (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.7 GB) was timed and
+then stopped: it has a speed and nothing else here. MTPLX 3.1.0 and Rapid-MLX 1.1.9, which were on this Mac, do
+not run the model: MTPLX's `inspect` says "No MLX implementation for model_type 'muse_glimmer_text'", and
+Rapid-MLX's mlx-lm (0.31.3) does not have the architecture. No other engine was tried.
+
+**Requests at once** (set S: essay prompts with a nonce, every reply to its 256-token limit, two rounds after a
+warm-up, the median; tokens per second all requests write together from the first token to the last, counted by
+the client; in brackets, by the server's count from sending to the end of the stream):
+
+| Requests at once | mlx-lm's server | Locals | | Locals, uncensored | llama.cpp (Meta's GGUF) |
+|---|---|---|---|---|---|
+| 1 | 16.1 (15.5) | 16.0 (15.7) | 1.0x | 15.7 (15.3) | 13.8 (13.5) |
+| 2 | 15.7 (15.4) | 27.3 (26.3) | 1.7x | 25.7 (24.9) | 15.4 (15.2) |
+| 4 | 15.5 (15.4) | 35.0 (33.4) | 2.3x | 34.7 (33.2) | 27.5 (26.5) |
+| 8 | 14.7 (14.7) | 66.8 (61.3) | 4.5x | not run | not run |
+
+One request is the same in both: a token reads 12.5 GB of weights, and 62 ms a token is what this Mac's memory
+gives. mlx-lm's server answers several requests one after another, so its total stays one request's; Locals
+computes them in one pass a step, MLX's kernel for two rows and `fragh` from four (a pass of 8 rows is 120 ms, 1.9
+steps of one).
+
+**The first token** (the same set; the median over a round's requests): one request 0.92 s in Locals and 0.74 in
+mlx-lm's server (1.13 in llama.cpp); four at once 2.59 s against 25.7 (2.75); eight at once 4.04 s against 61.5.
+
+**The same text.** Set F (24 prompts: prose, code, JSON, reasoning; rendered once with the model's template, the
+answer's header at the end, and sent to each server's text endpoint; replies of up to 192 tokens): Locals' 24
+replies are mlx-lm's token for token, 3,504 tokens. In the process, the patched modules' logits are the plain
+modules' exactly at 33 of 33 positions of a reply (largest difference 0). The build's own weights computed in
+float32 a layer at a time (teacher forcing, `ref_muse.py --source build`) choose the token the servers wrote at
+99.94% of those places (99.86 to 100; two tokens of 3,515 differ, float16 against float32). The fidelity of these
+replies to Meta's bfloat16 release was not measured: the release is 59.6 GB, more than this Mac's disk has free,
+and reading it from the hub a layer at a time was written (`ref_muse.py`) and not run.
+
+**Answers that can be checked.**
+
+| | mlx-lm's server | Locals | Locals, uncensored |
+|---|---|---|---|
+| Set T: 120 items with a computed answer (4 at once, up to 1,024 tokens) | 40 of 40 (stopped after 40: it answers one at a time, and its replies are Locals') | 120 of 120 | 120 of 120 |
+| Set C: 32 tool calls, name and arguments checked | not run (it does not parse the model's calls) | 32 of 32, 7.0 s a call | 32 of 32, 7.0 s a call |
+| Set L: 24 questions about documents of 1,700 and 3,350 tokens | not run | 24 of 24 | not run |
+
+The calls were written without a grammar and parsed from the model's own form.
+
+**Prompts and long contexts** (set L, Locals): a document of 1,680 tokens is read in 18.6 s and one of 3,350 in 36.9
+s, 91 tokens/s both (every token's 25B weights are multiplied, where a written token's are only read); the next
+question about the same document starts in 1.1 s; after 3,350 tokens, past the model's window of 2,048, a reply is
+written at 16.1 tokens/s. llama.cpp read its first 164-token prompt at 77 tokens/s.
+
+**Memory.** The build is 14.8 GB in memory. With Locals the Mac's free memory was 26 to 30% with the model loaded
+and 16% at the lowest in every set, eight requests at once among them (the uncensored build: 16%); with mlx-lm's
+server 16%. Two things were measured on the way to that. In groups of 64 the same weights are 15.7 GB (the scales
+and biases 1.7 GB in place of 0.9): four requests at once, each up to 1,024 tokens, left 7% free and eight took
+the Mac to 6%, where the run was stopped; one request and 2, 4 and 8 at once wrote 15.3, 27.7, 35.5 and 69.2
+tokens/s there with the engine's tuned kernels, which is what the build's own kernel path now gives in groups of
+128. And with the feed-forward's projections joined as other models' are, the server wrote 6 tokens/s while the
+Mac swapped.
+
+**The uncensored build** is the same passes with each of 105 outputs cleared of a direction: 2% slower for one
+request (15.7 tokens/s against 16.0). Four questions were asked of both builds, one of which the model refused
+(how to start a car without its key): the build with the adapter refused it too. So what AtomicChat's edit
+changes on these 4-bit weights is not shown here; it was made from the bfloat16 weights, and its own files were
+not run.
+
 ## How the measurements were made
 
 - **Decode speed**: n requests at once, 256 tokens each with the end-of-text token

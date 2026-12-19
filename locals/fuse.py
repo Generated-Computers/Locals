@@ -400,6 +400,10 @@ def fuse_model(model) -> int:
         from . import zaya_fast
 
         return zaya_fast.fuse(model)
+    if type(model).__module__.rsplit(".", 1)[-1] == "muse_glimmer":  # (its layers stay as loaded: muse_fast.py)
+        from . import muse_fast
+
+        return muse_fast.fuse(model)
     body = getattr(model, "model", None)
     if body is None or not hasattr(body, "layers"):
         return 0

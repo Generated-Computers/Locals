@@ -29,12 +29,15 @@ After these steps, `mx.set_wired_limit` is set to the GPU's `max_recommended_wor
 | `convert_qwen38.py` | Qwen3.8-Flash-Next's build from its 8-bit float release, a file at a time |
 | `qwen38_standin.py` | A stand-in for that release: its files, names, shapes and number formats, random weights |
 | `qwen38_check.py` | `python -m locals.qwen38_check`: a Mac's step on the stand-in or a build, and where its time goes |
+| `convert_muse.py` | Muse Glimmer 1.5's build from Meta's 4-bit release, its trained codes unchanged, a file at a time; `--adapter`: the build with a direction adapter (AtomicChat's uncensored one) |
+| `muse_fast.py` | Muse Glimmer in the engine: nothing copied beside its weights, `MuseLinear` (MLX's kernel or `fragh` for groups of 128, timed as the model loads) |
+| `models/muse_glimmer.py` | Muse Glimmer with a direction adapter: mlx-lm's own model, each layer's two outputs and the embedding cleared of the adapter's direction |
 | `moe.py` | Flint's mixture-of-experts block: the router and expert kernels, fused expert gate/up |
 | `qk_kernel.py` | Per-head q/k RMS norms and RoPE in one kernel (Flint's attention) |
 | `qkv.py` | 8-bit keys and values for full-attention layers (`LOCALS_KV_BITS=8`): the attention kernels and the batch cache |
 | `kernels.py` | Matmul routing (`enable_small_m`, `_linear_switch`), the dense prefill path, row packing, `qmm_small`, the autotuner and its cache, and output-layer helpers |
 | `qmv_multi.py` | The `multi` and `v3` multi-row matrix-vector kernels |
-| `qmv_frag.py` | The `frag` and `fragh` kernels, which dequantize straight into 8x8 MMA fragments, and `fragq`, which feeds them the weights as 1 + q/16 and applies the scales per group |
+| `qmv_frag.py` | The `frag` and `fragh` kernels, which dequantize straight into 8x8 MMA fragments (`fragh` also for weights in groups of 128, Muse Glimmer's), and `fragq`, which feeds them the weights as 1 + q/16 and applies the scales per group |
 | `mma_kernel.py` | `qmm_mma`: MLX's tiled quantized GEMM rebuilt with 8- or 16-row tiles |
 | `nax_kernel.py` | The `nax` kernels: 4-bit matmuls of 1 to 32 rows on the M5's neural accelerators (Metal 4 tensor operations) |
 | `gdn_kernel.py` | One Metal kernel for a Gated DeltaNet decode step |
@@ -1196,6 +1199,86 @@ quality on a task; 128 of the 131 files have not been read, though their headers
 each as it did the three); anything on an M3 Ultra; the vision tower. The n-gram table's order of parts is
 Qwen4-35B-A3B's because the code that reads it is.
 
+## Muse Glimmer 1.5 (`convert_muse.py`, `muse_fast.py`, `models/muse_glimmer.py`)
+
+Meta's Muse Glimmer 1.5 (`model_type: muse_glimmer`, released 2026-12-18; mlx-lm 0.32.2 has the architecture, from
+Muse Glimmer 1.0) is a dense model of 29.6B parameters, 1.8B of them a vision encoder that Locals does not run:
+52 layers of width 6,656, each an attention of 32 query heads and 2 key heads of 128 whose output passes a gate
+(`attn * sigmoid(gate_proj(x))`) and a SwiGLU feed-forward of width 19,968, with a norm before and after each half.
+Three layers in four attend to the last 2,048 tokens with rotary positions and the fourth to everything with none.
+The output layer is not the embedding (202,048 rows each), and the logits are its product times
+`output_multiplier` (0.196), then capped at 20 by a tanh. Every token reads every weight: 25B of them, 12.5 GB at
+4 bits, where Qwen4-35B-A3B reads 3B. So one request writes at the speed the Mac's memory is read, in any
+engine, and what an engine can add is in several requests at once, in what it keeps, and in what it does not copy.
+
+**The build** (`python -m locals.convert_muse`; `--model muse-glimmer` makes it on first use:
+`defaults.muse_build`, `app.make_muse`). Meta released the model three times: bfloat16 (59.6 GB), and two 4-bit
+versions trained by quantization-aware distillation from it, of which `meta-models/Muse-Glimmer-1.5-30B-INT4` (16.0
+GB) is the one for hardware without NVFP4. Its language model is 418 packed tensors: a byte for two 4-bit codes,
+and a float16 scale and offset for every 256 weights of a row, w = (q + offset) * scale. The converter reads the
+three language-model files (14.4 GB), each downloaded, checked against the hub's sha256, converted and removed,
+and rounds no weight again: the codes' bytes are written as they are (MLX packs eight weights into a 32-bit word
+in the same order), each scale is written for its two groups of 128, the largest MLX's kernels take, and MLX's bias
+is scale * offset in float16. That product is the one thing rounded (to 11 bits of up to 22): the build's weights
+are within 0.07% of the release's formula, where the release's own rounding of them to bfloat16 is 0.17%. Meta's
+note for converters gives +3.1 to +3.7% of perplexity for quantizing the dequantized weights again in groups of 64
+(published, not measured here). The norms are the release's in float16 (bfloat16 values, exact), so activations
+are float16. A layer's scales and offsets are not always in its codes' file: those of a finished file whose codes
+come later are kept apart (a few MB), and a later file that is needed early is fetched then. The build is 14.8 GB
+(13.9 of codes, 0.9 of scales and biases; in groups of 64 those would be 1.7), and mlx-lm's own `muse_glimmer`
+loads it as it is.
+
+**In the engine** (`muse_fast.fuse`, which `fuse_model` sends the model to). Nothing of the model is joined or
+copied. For other models `fuse_model` writes a feed-forward's two input projections as one matrix; for this one
+that is 7.8 GB of new buffers beside the weights while the old ones are still held, and a 24 GB Mac swapped
+(6 tokens/s through the server where the plain modules wrote 16). A prompt is read through MLX's 4-bit product and
+never through a dequantized copy of a matrix (`kernels._dense_ok`; each would be 266 MB, and timing that choice
+alone took the Mac to 1% of its memory free). The prompt cache is 0.5 GB where the weights leave the server's own
+choice no room (`prompt_cache_bytes`). The engine's logits are the model's (`kernels.post_logits` applies the
+multiplier before the cap: without it the cap was 1 for every likely token at once, and replies drifted and
+looped). 
+
+**Several requests at once** (`muse_fast.MuseLinear`). The engine's tuned kernels take groups of 64 only
+(`kernels._tunable`), so the build's layers have a class of their own, which chooses between two kernels: MLX's,
+which is the fastest for one to three rows, and `fragh` (`qmv_frag.launch_h`, now with the group size as a
+parameter: its product for groups of 128 is its product for groups of 64 bit for bit), which reads each weight
+once for all rows. Which one computes a shape at a number of rows from 3 to 32 is timed as the model loads
+(`muse_fast.prepare`, some 8 s; one and two rows are MLX's). On an M4 Pro the feed-forward's matrices (19,968 x 6,656) go to `fragh` from 4
+rows: 0.65 ms against MLX's 0.75, 0.70 against 1.30 at 8 and 1.10 against 1.85 at 16; attention's from 5 or 6;
+the keys' and values' 256 outputs stay on MLX's. One row is 0.43 ms for a 66 MB matrix either way, about what the
+memory gives. `LOCALS_MUSE_KERNELS=0`: MLX's kernel at every number of rows. A build of the model in groups of 64
+(mlx-community's conversion of the bfloat16 release) keeps mlx's classes and is routed and tuned as any model's.
+A grammar's masks come from the walk kernel, not from token tables (`walk_constraints`, as Inkling 2's: tables
+over 202,048 tokens are a GB for a JSON schema).
+
+**The uncensored one** (`--model muse-glimmer-uncensored`; `convert_muse --adapter`, `models/muse_glimmer.py`).
+AtomicChat's release of the model is GGUF files with a refusal direction taken out of the weights, and the same
+edit as a rank-1 LoRA for any build of the model (`Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf`, 9 MB): on every
+layer's attention output and feed-forward output weights and on the embedding, 105 places, B a unit direction d
+and A = -d'W, so that W + B A = (1 - d d')W: the output without its part along d, before the norm that follows
+it. The LoRA was made from the bfloat16 weights; against the build's 4-bit ones its A is -d'W to a cosine of 0.988
+to 0.997. So the build with the adapter adds nothing to weights it was not made from and rounds none again: it is
+a folder that links the first build's weight files and holds the 105 directions (`model-adapter.safetensors`, 3
+MB), and the model clears each output of its direction as it runs, y - d (d'y) with the product in float32
+(`ClearedNorm`, `ClearedEmbedding`). That leaves none of the direction, where the LoRA's own A leaves what the two
+sets of weights differ by. mlx-lm's `load_model` takes these classes for a folder whose config has such an adapter
+(`models.register`); the engine's gates see the same module name for both. An adapter of another shape is refused.
+
+**The reply's messages** (`formats.MuseGlimmer`). A reply is messages back to back, each
+`<|start|>assistant to=RECIPIENT<|message|>` and its body: `to=self` is the model's reasoning, which it writes at
+every effort; `to=user` the answer, which ends the turn; `to=commentary` text before a call; and `to=NAME` a call
+of the tool NAME, `<atem:function_calls>` with `<atem:invoke name="NAME">` and one `<atem:parameter name="P">V
+</atem:parameter>` a parameter. A message ends with `<|eom|>` when the turn goes on and with the stop token
+`<|eot|>` when it does not. The server gives the reasoning as `reasoning_content`, the answer and commentary as
+the content, and the calls as `tool_calls` with their values typed by the tool's schema; a reply cut inside a
+header has no content. The template has no switch for thinking and takes an effort from low to xhigh
+(`reasoning_effort`; it raises on any other value), so thinking off is its least effort, low, and a request's
+effort is moved to the nearest it takes. A reply held to a JSON schema or a regular expression, or one that goes
+on from a prefill, starts after the answer's header, which the prompt then ends with. The model's calls are
+written in its own form and parsed; there is no grammar for them yet.
+
+[Numbers](../benchmarks/README.md#17-metas-muse-glimmer-15-m4-pro-24-gb).
+
 ## Quantized matmul routing (`kernels.py`)
 
 **Why.** MLX's quantized matrix-vector kernel runs one input row per threadgroup, so M rows read the weights M times. From M >= 6 (measured on an M2 Pro, for large matrices), MLX switches to a 32-row tiled kernel instead (`kernels.py`). With BM = 32 and a 2 x 2 simdgroup layout, a pass over 6 to 32 tokens costs as much as 32 rows (`mma_kernel.py`). Both kernels waste work at small M. Small M is the common case in Locals: forced spans and small decode batches.
@@ -1392,6 +1475,7 @@ To re-tune from scratch, stop every Locals server, delete the cache file (or poi
 | `LOCALS_TEXT_CHECKPOINTS` | `1` | `0`: Inkling 2's text prompts (`/v1/completions`) keep no prefixes and are read whole each time (`Server._text_checkpoints`) |
 | `LOCALS_KV_BITS` | `16` (Inkling 2: `8`) | `8`: Flint's full-attention keys and values in 8 bits (`qkv.py`): about twice the context, 4 to 13% slower writing. Inkling 2 has them in 8 bits unless `16` |
 | `LOCALS_GDN_FAST` | timed | `1`: unpadded prompts through MLX's `mx.fast.gated_delta_update` in Qwen3.5's recurrent layers; `0`: through mlx-lm's kernel (`kernels.gdn_fast`) |
+| `LOCALS_MUSE_KERNELS` | `1` | `0`: Muse Glimmer's layers through MLX's kernel at every number of rows (`muse_fast.MuseLinear`) |
 | `LOCALS_ZAYA_DRAFT` | `1` | `0`: ZAYA a token a step, without its own drafts (`zaya_fast.bind_draft`) |
 | `LOCALS_ZAYA_CANVAS_REUSE` | `1` | `0`: a new canvas every pass that drafts, as the release's servers run it |
 | `LOCALS_ZAYA_KERNELS` | `1` | `0`: ZAYA's passes through its plain modules |

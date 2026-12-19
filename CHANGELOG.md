@@ -2,6 +2,67 @@
 
 ## 0.2.3 (unreleased)
 
+- Meta's Muse Glimmer 1.5 runs in Locals: `--model muse-glimmer` (`meta-models/Muse-Glimmer-1.5-30B`, released
+  2026-12-18; `convert_muse.py`, `muse_fast.py`; mlx-lm 0.32.2 has the architecture), and with AtomicChat's
+  uncensored adapter `--model muse-glimmer-uncensored` (`models/muse_glimmer.py`). A dense model of 29.6B parameters
+  (1.8B of them a vision encoder, which Locals does not run): 52 layers of width 6,656 with a gated attention and a
+  SwiGLU feed-forward of 19,968, three layers in four attending to the last 2,048 tokens. Every token reads every
+  weight, 12.5 GB of them at 4 bits, so one request writes at the speed the Mac's memory is read, in any engine.
+  - The build is Meta's own 4-bit weights, as trained: `python -m locals.convert_muse` reads
+    `meta-models/Muse-Glimmer-1.5-30B-INT4` (quantization-aware distilled from the bfloat16 model; a byte for two
+    codes, a float16 scale and offset for 256 weights) a file at a time, each downloaded, converted and removed, and
+    rounds no weight again: the codes' bytes are MLX's as they are, each scale is written for its two groups of 128
+    and the bias is scale * offset in float16 (the build's weights are within 0.07% of the release's formula, whose
+    own rounding to bfloat16 is 0.17%). 14.8 GB, text only; mlx-lm's own `muse_glimmer` loads it. The first command
+    that names the model makes it (a 14.4 GB download).
+  - In the engine nothing of the model is joined or copied: its feed-forward's two input projections stay two
+    matrices (joined as other models' are, 7.8 GB of new buffers beside the weights made a 24 GB Mac swap: 6
+    tokens/s where the plain modules wrote 16), and a prompt is read through MLX's 4-bit product, never a
+    dequantized matrix (timing that choice alone took the Mac to 1% of its memory free). The engine's logits are
+    the model's: its output layer's times 0.196 before the cap (`kernels.post_logits`; without it every likely
+    token was at the cap at once, and replies drifted and looped). Grammars are walked, as Inkling 2's, and the
+    prompt cache is 0.5 GB where the weights leave no room for more.
+  - Several requests at once: the engine's tuned kernels take groups of 64, in which this model's scales and biases
+    are 1.7 GB against 0.9 in groups of 128 (with 64, four requests at once left a 24 GB Mac 7% of its memory free;
+    with 128, 16%). So the build's layers have a class of their own (`muse_fast.MuseLinear`): MLX's kernel, or
+    `fragh` for groups of 128 (`qmv_frag.launch_h(..., GS=128)`, a kernel of its own made from `fragh`'s text, its
+    product that of groups of 64 bit for bit), whichever is faster for a shape at a number of rows on this GPU,
+    timed as the model loads (some 8 s). On an M4 Pro `fragh` takes the feed-forward's matrices from 4 rows (0.65 ms
+    against 0.75; 0.70 against 1.30 at 8).
+  - The uncensored one is AtomicChat's edit (`AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF`): a rank-1 LoRA on
+    every layer's attention output and feed-forward output weights and on the embedding, 105 places, that takes a
+    direction d out of what each writes, W + B A = (1 - d d')W. `python -m locals.convert_muse --adapter` checks
+    that it is one (against the build's 4-bit weights its A is -d'W to a cosine of 0.988 to 0.997; another shape is
+    refused) and makes a build that links the first one's weight files and holds the 105 directions, 3 MB; the
+    model clears each output of its direction as it runs (`ClearedNorm`, `ClearedEmbedding`), so no weight is
+    rounded again and none of the direction is left. The first command that names it makes both builds (the
+    adapter is a 9 MB download).
+  - A reply is messages to recipients (`formats.MuseGlimmer`): `to=self` the reasoning (`reasoning_content`),
+    `to=user` the answer, `to=commentary` text before calls, `to=NAME` a call in `<atem:function_calls>` tags,
+    parsed to `tool_calls` with values typed by the tool's schema. The template has efforts low to xhigh and no
+    switch: thinking off is `low`. A reply held to a JSON schema or a regular expression starts after the answer's
+    header. Calls are parsed from the model's own form (32 of 32 right calls in the benchmark's set); there is no
+    grammar for them yet.
+  - On an M4 Pro with 24 GB (the GPU allowed 20 GB), through each server at temperature 0, 256 tokens each, for 1,
+    2, 4 and 8 requests at once: 16.0, 27.3, 35.0 and 66.8 tokens/s, where mlx-lm 0.32.2's own server on the same
+    build writes 16.1, 15.7, 15.5 and 14.7 (it answers them one after another: the median first token of eight
+    comes after 61 s, Locals' after 4.0). The first token of one request: 0.92 s (mlx-lm 0.74). The replies are
+    mlx-lm's token for token on the 24 prompts of the fidelity set (3,504 tokens), and the patched modules' logits
+    are the plain ones' exactly (33 of 33 positions, difference 0); the build's weights computed in float32 choose
+    the same token at 99.94% of them. Tasks with one right answer: 120 of 120 (mlx-lm: 40 of the 40 it was asked);
+    tool calls 32 of 32; questions about documents of 1,700 and 3,350 tokens 24 of 24, read at 91 tokens/s, a
+    follow-up's first token in 1.1 s. With the adapter: 15.7, 25.7 and 34.7 tokens/s for 1, 2 and 4 at once, 120 of
+    120 tasks, 32 of 32 tool calls. The Mac's free memory stayed at 16% or more in every set.
+  Every engine change is for Muse Glimmer alone (`fuse_model` sends it to `muse_fast.fuse`; `post_logits`,
+  `_dense_ok` and `ReplyStream` by its module, its mark and its format; `fragh` for other models is the text it
+  was). Not done: a grammar for its calls; images and video; the DFlash-2 draft model Meta ships with it (1.8 GB
+  more beside the weights; a pass of 8 rows costs this Mac 1.9 steps, which is what drafts would be verified at);
+  prompt-lookup drafts for one request (its windows are not rewound); the replies' fidelity to the bfloat16 release
+  (59.6 GB, to be read from the hub a layer at a time) and other engines' fidelity and tasks (llama.cpp on Meta's
+  GGUF of the same weights wrote 13.8, 15.4 and 27.5 tokens/s for 1, 2 and 4 at once and was stopped there);
+  what the adapter does to the model's answers (of four questions asked of both builds, the one refusal stayed
+  one); a Mac with more than 24 GB, and one with macOS's own GPU limit.
+  [Its numbers](docs/benchmarks/README.md#17-metas-muse-glimmer-15-m4-pro-24-gb).
 - Inkling 2 reads long texts in less memory: a 30,000-token prompt is read on a 24 GB Mac, where it was stopped
   three times for memory. Inkling 2 only (Inkling 2 Mini and Inkling 2 Mini Base); `LOCALS_KV_BITS=16` keeps the
   keys and values in bfloat16.

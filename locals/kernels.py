@@ -862,6 +862,10 @@ _DENSE: dict = {}  # (N, K, dtype) -> True: dequantize + dense GEMM; False: MLX'
 def _dense_ok(x, mod) -> bool:
     if not _tunable(mod) or mod["weight"].shape[0] * mod["weight"].shape[1] * 8 > DENSE_MAX:
         return False
+    if vars(mod).get("_locals_quantized_prefill"):
+        # (Muse Glimmer's layers only, which muse_fast marks) no dequantized copy of a matrix beside its 15 GB of
+        # weights: timing that choice alone took a 24 GB Mac to 1% of its memory free
+        return False
     return x.dtype in (mx.float16, mx.bfloat16) and x.size // x.shape[-1] >= PREFILL_M and _dense_prefill(mod, x.dtype)
 
 
@@ -1137,6 +1141,10 @@ def post_logits(lm, out: mx.array) -> mx.array:
 
         return inkling_logits(lm.args, out)
     args = getattr(lm, "args", None)
+    if mod == "muse_glimmer":
+        # (Muse Glimmer only) its logits are scaled before the cap, by 0.196: without it the cap, tanh of a fifth
+        # of them, was 1 for every likely token at once, and the first of those was the choice
+        out = out * args.output_multiplier
     cap = getattr(lm, "final_logit_softcapping", None)
     if cap is None:
         cap = getattr(args, "final_logit_softcapping", None)

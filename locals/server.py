@@ -461,6 +461,12 @@ class Server:
             # the template opens a think block whatever the switch says (LFM2.5): closed empty here, the model
             # answers at once (a short request answered nothing, every token spent thinking; JSON started in it)
             text += fmt.think_close
+        if getattr(fmt, "answer_open", "") and (prefill or rf0.get("type") in ("json_object", "json_schema", "regex")
+                                                 or req.get("guided_regex") or oai.response_schema(req)):
+            # (Muse Glimmer only) a reply that is held to a grammar, or goes on from a prefill, is the answer's
+            # body: the prompt ends with the answer's header, which the model writes itself otherwise (after a
+            # message to itself) and a grammar for JSON has no place for
+            text += fmt.answer_open
         text += prefill  # the reply goes on from it
         prompt = self._tokens_for(engine, tok, text)
         limit = self.limit_for(engine)
@@ -510,8 +516,9 @@ class Server:
                 calls = oai.reply_regex(tools, "required" if tc == "auto" else tc, thinking, typed=self.typed_tools,
                                         fmt=fmt, preamble=False, parallel=req.get("parallel_tool_calls") is not False,
                                         sealed=sealed, **seps)
-                schema, regex = None, ("(" + calls + "|" + out + ")" if tc == "auto" else calls)
-                output_regex = out if tc == "auto" else None
+                if calls is not None:  # (a format with no grammar for its calls, Muse Glimmer's: the output's alone)
+                    schema, regex = None, ("(" + calls + "|" + out + ")" if tc == "auto" else calls)
+                    output_regex = out if tc == "auto" else None
         if sealed and regex is None and schema is None:  # (no tools: free text, without the tags)
             regex = oai.not_containing(*oai.THINK_TAGS)
         cps = self._checkpoints(tok, msgs, tpl_tools, think_kw, text, prompt) if engine == "locals" and self._needs_checkpoints(engine) else []
