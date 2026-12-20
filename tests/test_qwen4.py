@@ -439,3 +439,41 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_a_prompts_pass_that_waits_is_the_pass(dtype, monkeypatch):
+    """A long pass (qwen4_fast.READ_ROWS rows or more) evaluates each layer's cache with the layer, waits for each
+    half of a layer where memory is short (READ_WAIT), and makes the n-gram layer's gate SLICE tokens at a time:
+    the numbers of the pass made in one piece, bit for bit, in its output and in every cache."""
+    from locals import qwen4_fast
+
+    m = _built(dtype=dtype, fused=True)
+    toks = mx.random.randint(0, 98, (1, 300), key=mx.random.key(11))
+
+    def read(rows, wait, piece):
+        monkeypatch.setattr(qwen4_fast, "READ_ROWS", rows)
+        monkeypatch.setattr(qwen4_fast, "READ_WAIT", wait)
+        monkeypatch.setattr(q.PLE, "SLICE", piece)
+        cache = m.make_cache()
+        out = [m.model(toks[:, :200], cache), m.model(toks[:, 200:], cache)]
+        states = [a for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state]) if isinstance(a, mx.array)]
+        mx.eval(out, states)
+        return out + states
+
+    whole = read(10 ** 9, False, 10 ** 9)
+    for wait in (False, True):
+        got = read(128, wait, 32)
+        assert len(got) == len(whole) and all(mx.array_equal(a, b).item() for a, b in zip(got, whole)), wait
+
+
+def test_a_tokens_state_is_counted_from_the_sizes():
+    """``kv_bytes_per_token`` (the engine's memory guard asks) is what a token adds to the caches in 16 bits: the
+    attention layers' keys and values and their indexers'."""
+    from mlx_lm.models.cache import KVCache
+
+    m = _model()
+    cache = m.make_cache()
+    m(mx.random.randint(0, 98, (1, 12), key=mx.random.key(2)), cache)
+    per = sum(2 * (c.keys.shape[1] * c.keys.shape[3] + c.values.shape[1] * c.values.shape[3]) for c in cache if isinstance(c, KVCache))
+    assert per == m.kv_bytes_per_token > 0

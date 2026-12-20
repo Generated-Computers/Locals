@@ -171,3 +171,16 @@ def test_gemma_keeps_the_thoughts_of_earlier_turns():
     b = srv.prepare({"model": "locals/gemma-4-e4b-it", "messages": nxt, "tools": tools})
     assert b["text"].startswith(a["text"]), (a["text"][-300:], b["text"][len(a["text"]) - 300:len(a["text"]) + 100])
     assert "I should read the file first." in b["text"]
+
+
+def test_a_short_document_that_starts_as_an_earlier_one_is_kept(server):
+    """Two documents under the same heading, each a system message of under 4,096 characters: what they share is
+    too short to keep, so the second is kept whole, as the first was (it was read again for every question)."""
+    def doc(k):
+        return "LOGBOOK OF INSPECTIONS\n" + "\n".join(f"Entry {i:04d}: station {k}{i * 37 % 97}, code {i * 7919 % 9000 + 1000}, crates {i * 31 % 900}." for i in range(70))
+
+    ps = [server.prepare({"model": "locals/qwen3.5-4b", "messages": [{"role": "system", "content": doc(k)}, {"role": "user", "content": "What was the code at entry 12?"}]})
+          for k in ("A", "B")]
+    assert all(len(doc(k)) < 4096 for k in "AB") and all(len(p["prompt"]) > 1200 for p in ps)
+    for p in ps:
+        assert _systems(p) and max(_systems(p)) > 0.9 * len(p["prompt"]), (_systems(p), len(p["prompt"]))

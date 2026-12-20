@@ -841,6 +841,12 @@ class Server:
             return out
         hf = tok._tokenizer
         cands = []
+        # a short prefix is cheaper to prefill again; on Qwenputer, whose questions are short and asked many at a
+        # time, the calc tool's 360 tokens are most of each prompt
+        chars, least = (256, 64) if self.qwenputer else (2048, 1024)
+        own = getattr(self, "_ckpt_least", {}).get("locals")
+        if own:
+            chars, least = min(chars, 2 * own), min(least, own)
         if len(msgs) >= 2 and msgs[0]["role"] == "system":
             # A template may refuse a conversation without a user message (Qwen3.5 does), so the end
             # of the system part is where two renderings with different user messages part: the
@@ -859,7 +865,10 @@ class Server:
                 j = self._session_start(sys_text) if at >= 0 else -1
                 if j > 0:
                     cands.append((text[:at + j], "system"))
-                    if len(end) - (at + j) > 4096:  # far from the end (a long folder-specific part): keep both
+                    # far from the end (a long folder-specific part): keep both. So too where the part before is
+                    # too short to be kept itself (two documents that start with the same heading: the second, of
+                    # under 4,096 characters, was read again for every question about it)
+                    if len(end) - (at + j) > 4096 or at + j < chars:
                         cands.append((end, "system"))
                 else:
                     cands.append((end, "system"))
@@ -898,12 +907,6 @@ class Server:
             cands.append((a[:n], "reply"))
         except Exception:  # noqa: BLE001
             pass
-        # a short prefix is cheaper to prefill again; on Qwenputer, whose questions are short and asked many at a
-        # time, the calc tool's 360 tokens are most of each prompt
-        chars, least = (256, 64) if self.qwenputer else (2048, 1024)
-        own = getattr(self, "_ckpt_least", {}).get("locals")
-        if own:
-            chars, least = min(chars, 2 * own), min(least, own)
         for t, kind in cands:
             if len(t) < chars or not text.startswith(t):
                 continue

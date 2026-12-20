@@ -193,6 +193,15 @@ COMPILE = os.environ.get("LOCALS_QWEN4_COMPILE", "1") != "0"  # FusedLayer._repl
 # (1,845 for 2,085), which was 0.5 ms of a step with almost no work a layer, nothing with a third of Qwen3.8-Flash-Next's,
 # and 0.2 ms more with all of it (an M4 Pro: the slot's arithmetic for the two products').
 SHARED_SLOT = os.environ.get("LOCALS_QWEN4_SHARED_SLOT", "0") == "1"
+# A prompt's pass was handed to the GPU a layer at a time and never waited for, and each layer's cache was left for
+# the pass's end: 1.4 to 1.7 GB over the weights for 1,024 tokens (measured on an M4 Pro, by the context before
+# them), where a 24 GB Mac has 2.5 GB left beside this model, so a 4,000-token document took it to 3% free.
+# A pass of READ_ROWS rows or more now evaluates each layer's cache with the layer (``_held``: 1.0 GB), and where the
+# weights leave little room (``read_waits``) it waits for each half of a layer too: 0.36 to 0.7 GB, for 4.5% of
+# the reading speed (619 tokens a second against 648). The same operations either way, so the same numbers.
+# LOCALS_QWEN4_READ_WAIT=1 or 0 says whether to wait.
+READ_ROWS = 128
+READ_WAIT = os.environ.get("LOCALS_QWEN4_READ_WAIT") == "1"
 FEW_ROWS = 16  # rows whose low-rank gate is ``_DOWN`` and ``_UPMIX`` (more, a prompt: MLX's products, read once for all rows)
 
 _ACT = """
@@ -808,6 +817,16 @@ def fuse_moe(block) -> bool:
     return True
 
 
+def _held(cache) -> list:
+    """The arrays a layer's cache holds (a gated delta or n-gram layer's two, attention's keys and values): a pass
+    that waits evaluates them with the layer. Left for the pass's end, each kept what it was cut from (a gated
+    delta layer's last three inputs: the whole pass's, 14 MB a layer for 1,024 tokens, 0.6 GB by the last layer)."""
+    if cache is None:
+        return []
+    own = cache.cache if isinstance(getattr(cache, "cache", None), list) else [getattr(cache, "keys", None), getattr(cache, "values", None)]
+    return [a for a in own if isinstance(a, mx.array)]
+
+
 class FusedLayer:
     """A decoder layer with the add after its first sublayer in the kernel that norms the streams for its second,
     and its experts and the add after them ``FusedMoe.into`` where that takes the rows."""
@@ -818,15 +837,24 @@ class FusedLayer:
             return super().__call__(streams, tokens, cache, extra)
         if "ple" in self:
             streams = (streams.astype(mx.float32) + self.ple(streams, tokens, extra).astype(mx.float32)).astype(streams.dtype)
+            if READ_WAIT and streams.size // streams.shape[-1] >= READ_ROWS:
+                mx.eval(streams, _held(extra))
         if COMPILE and streams.size // streams.shape[-1] <= FEW_ROWS:
             out = self._replayed(streams, cache, extra)
             if out is not None:
                 return out
+        read = streams.size // streams.shape[-1] >= READ_ROWS  # (a prompt's pass: READ_ROWS)
         x, weights = a(streams)
-        normed, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
+        y = self.mixed(x, cache, extra)
+        if read and READ_WAIT:
+            mx.eval(y, _held(cache), _held(extra))
+        normed, streams = m.norm(streams, (y, weights))
         x, weights = m.read(normed, streams.shape[:-1])
         out = self.mlp.into(x, streams, weights, m.n)
-        return out if out is not None else m.put(streams, self.mlp(x), weights)
+        out = out if out is not None else m.put(streams, self.mlp(x), weights)
+        if read:
+            (mx.eval if READ_WAIT else mx.async_eval)(out, _held(cache), _held(extra))
+        return out
 
     def feed(self, streams: mx.array) -> mx.array:
         hc = self.mlp_hyper_connection
@@ -1051,12 +1079,23 @@ def calibrate(model, force: bool = False):
     return found
 
 
+def read_waits() -> bool:
+    """Whether a prompt's pass waits for each half of a layer (READ_WAIT): where the weights in memory leave under
+    8 GB of what the GPU may use (the line below which service.memory_plan gives MLX a smaller pool)."""
+    env = os.environ.get("LOCALS_QWEN4_READ_WAIT")
+    if env in ("0", "1"):
+        return env == "1"
+    return int(mx.device_info()["max_recommended_working_set_size"]) - mx.get_active_memory() < (8 << 30)
+
+
 def fuse(model) -> int:
     """Fuse a Qwen4 text model in place. Returns the number of layers changed."""
+    global READ_WAIT
     n = sum(fuse_layer(layer) for layer in model.model.layers)
     fuse_hyper(model.model.hyper_connection_mixer)
     model.model.hand_over = True  # (a layer at a time to the GPU: see Body)
     mx.eval(model.parameters())
+    READ_WAIT = read_waits()
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)
     object.__setattr__(model, "draft_token_cost", float(os.environ.get("LOCALS_QWEN4_DRAFT_TOKEN_COST", DRAFT_TOKEN_COST)))
     bind_draft(model)
