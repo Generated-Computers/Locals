@@ -655,7 +655,8 @@ simulation; below 0.22 that model is controlled by weight functions checked in e
 A new section studies sound deduction that remembers three values: it is fast wherever the
 pruned iteration is, and on unsmoothed random block bases the paper proves that a single derived
 truth far below the output is not a bottleneck (under a stated hypothesis), toward a conjectured
-linear lower bound. It is one standalone paper
+linear lower bound, and computer-checked certificates give about half of the exact round counts on
+every test instance. It is one standalone paper
 that merges the Generated Computers manuscripts on random and smoothed Sequential NOR. Its source, the
 programs behind its computer-assisted proofs and the records of automated referees are in
 [`sequential-nor/`](sequential-nor/), and the deterministic lemmas behind its embeddings are

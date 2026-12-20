@@ -29,10 +29,18 @@ The paper is [`../Sequential_NOR_on_Random_and_Smoothed_Instances.pdf`](../Seque
   hypothesis (W) on rare defect gaps (about 0.002 per block for m >= 12). Lemma 265 reduces the
   top of the circuit to two statements about single pebbles, which hold exactly in every run. The
   bottlenecks that the naive cut rule finds are artefacts: the exact value with the cut held
-  equals the empty value on all four instances tested (Table 1). The program is
-  `verification/exploration/deduction/rt4.c`; it also gives certificates R3 >= 9 to 31 on eleven
-  instances. The lower bound itself is open; the remaining gaps are listed at the end of the
-  section.
+  equals the empty value on all four instances tested (Table 1). A **route table of one lie and
+  one held truth** (Definition 266: seven kinds of moves, among them self-cuts, moves up and
+  sideways, two forced lies and short bottlenecks), valued exactly in windows of 13 blocks at the
+  output and 5 at the facts, has per-round deficit 0 on 16 of 17 test instances with noise 0 and
+  T up to 40, which certifies R3 >= 0.9T there, about half of the exact values; the seventeenth
+  has a real deep bottleneck (its exact R3 is only T + 2) and needs a window of 17 blocks, then
+  also deficit 0 (Tables 2 and 3). Subsection 22.8 lists the approaches that fail, with the
+  evidence (more memory, explicit Duplicator strategies, windows and floors, joint propagation,
+  one consistent world, charging the line, structured bases, noise), and Subsection 22.9 what a
+  proof still needs. The programs are `verification/exploration/deduction/rt4.c` and `rt5.c`;
+  `deduction/NOTES.md` holds the research notes of all eighteen passes. The lower bound itself is
+  open.
 - **Fixed-distance bases, counting positions (Theorems 160, 164 and 167).** On the base in which
   every gate reads the gate H positions back, with H large, the relevance-pruned iteration
   finishes in O(log n) rounds at every noise level from 0.22 on. The earlier bound for this

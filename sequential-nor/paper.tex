@@ -82,7 +82,11 @@ in the number of blocks. We reduce a linear lower bound to statements about posi
 pebble, and prove the central one: a single derived truth $h$ blocks below the output is a
 bottleneck of the route depth with probability $O(r(m)^h)$, with $r(12)<0.46$, uniformly in the
 length, under a sparsity hypothesis on rare defect gaps. Exact game values show that the
-bottlenecks of the naive route model are artefacts. The lower bound itself remains open.
+bottlenecks of the naive route model are artefacts. A potential built from a local game of one lie
+and one held truth, valued exactly in windows at the output and at the facts, certifies
+$R_3\ge0.9T$ on $16$ of $17$ instances with $T\le40$, about half of the exact values (the
+seventeenth has a real deep bottleneck and needs a taller window); these certificates hold for the
+instances but are not a proof. The lower bound itself remains open.
 
 None of this says anything about $\mathrm P$ versus $\mathrm{NC}$ in the worst case.
 \end{abstract}
@@ -95,7 +99,8 @@ marked there. All other proofs are complete; several rest on computations in exa
 arithmetic, and Section~\ref{sec:checks} lists them together with the passes of automated
 referees and the deterministic lemmas that are checked in Lean. Section~\ref{sec:deduction} states
 a conjecture and proves partial results toward it; its Theorem~\ref{thm:ded-nobottle} carries an
-explicit hypothesis, and it has not been read by a referee.
+explicit hypothesis, its certificates are computations on fixed instances, and it has not been read
+by a referee.
 
 \section{Introduction}\label{sec:intro}
 
@@ -142,8 +147,10 @@ polynomial speedups. Section~\ref{sec:deduction} turns to a class of algorithms:
 that remembers three values. It gives an upper bound through the pruned depth, reduces a linear
 lower bound on unsmoothed random block bases to statements about single pebbles, and proves that a
 single truth far below the output is not a bottleneck of the route depth (under a stated
-hypothesis); it also shows that the bottlenecks of a naive route model are not real.
-Section~\ref{sec:checks} records the computations and checks.
+hypothesis); it also shows that the bottlenecks of a naive route model are not real, builds a
+potential from a local game of one lie and one held truth that certifies linear lower bounds on
+all seventeen test instances with noise $0$, and lists the approaches that fail and what a proof
+still needs. Section~\ref{sec:checks} records the computations and checks.
 
 \section{Setting}\label{sec:setting}
 
@@ -12238,8 +12245,13 @@ Proposition~\ref{prop:ded-upper}), a reduction of a linear lower bound on unsmoo
 bases to statements about positions with one pebble (Lemma~\ref{lem:ded-top}), and a proof of the
 central one of them, that a single derived truth far below the output is not a bottleneck
 (Theorem~\ref{thm:ded-nobottle}), up to one sparsity hypothesis on rare defect gaps. A complete
-lower bound for this class remains open (Conjecture~\ref{conj:ded}); the computations of
-Section~\ref{sec:ded-data} support it.
+lower bound for this class remains open (Conjecture~\ref{conj:ded}). The computations support it:
+a potential built from a local game of one lie and one held truth
+(Definition~\ref{def:ded-table}), valued exactly near the output and near the facts, certifies
+$R_3\ge0.9T$ on $16$ of $17$ test instances with noise $0$, and the seventeenth, which has a real
+deep bottleneck, with a taller window (Sections~\ref{sec:ded-table}--\ref{sec:ded-cert}).
+Section~\ref{sec:ded-neg} lists the approaches that fail, and Section~\ref{sec:ded-open} what a proof
+still needs.
 
 \subsection{The formula and the game}
 
@@ -12493,37 +12505,26 @@ closed-form core of (H2). With the drop rule and $K=7$, all our runs satisfy (H1
 $V$ on most of them and is within $3$ of it on all. With the naive rule (H2) fails on the instances
 of Table~\ref{tab:ded-takeover}.
 
-\subsection{Computations}\label{sec:ded-data}
+\subsection{Computations with the drop rule}\label{sec:ded-data}
 
-The program \texttt{deduction/rt4.c} of the exploration folder computes the exact game value $W$
-(so $R_3=W(\emptyset)+1$) by a fixpoint over all positions with at most two pebbles, the route
-potential with the drop rule (environment \texttt{DROP=1}), a top window of $K=7$ blocks, and the
-largest per-round deficit $d$ over the positions reachable when Duplicator answers by the
-potential. Random block bases with noise $0$ and $n_0=4$ zero gates:
+The programs \texttt{rt4.c} and \texttt{rt5.c} in the folder \texttt{deduction} of the exploration
+folder compute the exact game value $W$ (so $R_3=W(\emptyset)+1$) by a fixpoint over all positions with at most two
+pebbles, a potential $\Phi$, and the largest per-round deficit $d$ of $\Phi$ over the positions
+reachable when Duplicator answers by $\Phi$; Lemma~\ref{lem:ded-pot} then gives the certificate
+$R_3\ge(\Phi(\emptyset)-d)/(d+1)+1$. Only the measured deficits enter the lemma, so a certificate is
+a lower bound for its instance whatever potential produced it (given the program); better
+potentials give larger certificates. We use seventeen random block bases with noise $0$ and $n_0=4$
+zero gates: $m=12$, $T=20$, seeds $1$--$5$; $m=12$, $T=30$, seeds $2,3$; $m=12$, $T=40$, seeds
+$1,2,9$; $m=16$, $T=20$ and $T=30$, seed $1$; and $m=8$, $T=40$, seeds $1,2,44,71,163$. Seeds $9$,
+$44$, $71$ and $163$ come from the search of Table~\ref{tab:ded-takeover} for instances on which the
+naive cut rule has a deep bottleneck. Table~\ref{tab:ded-cert} in Section~\ref{sec:ded-cert}
+collects all certificates.
 
-\begin{center}
-\begin{tabular}{lrrrrr}
-\toprule
-$m$, $T$, seed & $R_3$ & $\mathrm{rd}(n)$ & $\Phi_K(\emptyset)$ & $d$ & certified $R_3\ge$\\
-\midrule
-12, 20, 1 & 45 & 21 & 21 & 0 & 22\\
-12, 20, 2 & 32 & 21 & 17 & 1 & 9\\
-12, 20, 3 & 42 & 21 & 21 & 0 & 22\\
-12, 30, 3 & 57 & 31 & 30 & 0 & 31\\
-12, 40, 1 & 82 & 41 & 41 & 1 & 21\\
-12, 40, 2 & 74 & 41 & 37 & 1 & 19\\
-16, 20, 1 & 42 & 21 & 20 & 0 & 21\\
-16, 30, 1 & 58 & 31 & 28 & 0 & 29\\
-8, 40, 163 & 79 & 41 & 41 & 1 & 21\\
-\bottomrule
-\end{tabular}
-\end{center}
-
-\noindent Further instances: $m=12$, $T=20$, seeds $4,5$: $d=2,1$; $T=30$, seed $2$: $d=1$;
-$m=8$, $T=40$, seed $1$: $d=2$; on $m=8$, $T=40$, seed $2$ a few positions far below the output have
-$d=22$, so narrow blocks are not covered. The certificates are rigorous for these instances
-(Lemma~\ref{lem:ded-pot}), given the program; the exact values $R_3$ are larger by a factor of
-about $2$.
+With the drop rule and a top window of $K=7$ blocks (the potential $\Phi_K$ above) the deficit is $0$
+on five of the seventeen instances, $1$ on six and $2$ on two, with certificates between $0.3T$ and
+$T+2$; on nine of these instances we also computed $\mathrm{rd}(n)$, and it equals $T+1$ on all of
+them. On the four instances $m=12$, seed $9$ and $m=8$, seeds $2$, $44$, $71$ a few positions far
+below the output keep deficits $22$--$25$, so this potential does not cover them.
 
 \begin{table}[h]
 \centering
@@ -12545,15 +12546,281 @@ positions next to it keep a large deficit $d$ for a different reason (below).}
 \label{tab:ded-takeover}
 \end{table}
 
-\noindent\emph{What is still missing.} The remaining large deficits come from a second gap of the
-route model: a lie at an AND position forces its true-zero input to its true value, which can cut
-its own route. In the instance $m=12$, seed $9$, a lie at position $320=\NOR(319,316)$ fixes
-$y_{316}=0$, and position $317$ is the NOT gate of $316$, so the lie dies in about five rounds,
-while its route depth is $27$. Taking these self-cuts into the recursion, a sparsity estimate for
-the positions excluded by (W), a proof of (H1) and of the remaining part of (H2), and the bulk
-estimate that the deficit stays at most $1$ below the window would together prove
-Conjecture~\ref{conj:ded}. With noise the pointers cross many blocks, and the locality used here
-fails; the conjecture is stated for noise $0$ only.
+\subsection{A route game of one lie and one cut}\label{sec:ded-table}
+
+The large deficits that remain under the drop rule come from lines of play that leave the route of
+the lie. The first is a \emph{self-cut}. A lie at an AND position $i$ claims $y_i=1$, so it forces its
+true-zero input $o$ to its true value, and $o$ may cut the route of $i$. In the instance $m=12$,
+seed $9$, a lie at $320=\NOR(319,316)$ forces $y_{316}=0$, and position $317$ is the NOT gate of
+$316$; so the route through $319,318,317$ dies, and Spoiler refutes the lie in about five rounds
+although its route depth is $27$. The others are of the same kind: an AND lie forces each of its
+readers to $0$, which moves the lie up or hands Spoiler a new truth; a held truth $c$ with $x_c=0$
+and a lie at one of its inputs force its other input to $1$; and two values forced in this way can
+combine. We collect these lines of play in a table indexed by a lie and a held truth.
+
+\begin{definition}[route table]\label{def:ded-table}
+Fix an instance and a \emph{swap charge} $\tau\ge0$. For positions $c$ and $i\ge1$ the entry $E(c,i)$
+stands for the number of rounds Spoiler needs to refute a lie at $i$ while he also holds the truth at
+$c$; $c=0$ means that no truth is held. For an input $u$ of a position $p$ let $c_{pu}$ be $0$ if
+$u=p-1$ and $1$ otherwise. A position $u$ is \emph{dead} for $c$ if $u=0$, $u=c$ or $u$ is
+output-forced, and \emph{blocked} by $c$ if $c\ge1$ and $u\in F_c$; put $E^\circ(c,u)=0$ if $u$ is
+dead or blocked and $E^\circ(c,u)=E(c,u)$ otherwise. The \emph{candidates} for $E(c,i)$ are the
+following values.
+\begin{enumerate}[label=\textup{(\roman*)},leftmargin=2em]
+\item \emph{AND} ($x_i=0$). For each input $u$ of $i$ with $x_u=1$: the value $c_{iu}$ if $u$ is dead
+or blocked, and otherwise $c_{iu}+E(c,u)$ and $c_{iu}+E(0,u)$ (Spoiler may drop $c$); and the
+\emph{self-cut} $c_{iu}+\tau+E^\circ(o,u)$ if the other input $o$ of $i$ has $x_o=0$ and $o\ne0,c$
+($o$ replaces $c$ as the cut). If no input has $x_u=1$, the value $0$.
+\item \emph{OR} ($x_i=1$). If both inputs are dead, $0$. If one input $u$ is not dead:
+$c_{iu}+\min\bigl(E(c,u),E(0,u)\bigr)$, or $0$ if $u$ is blocked. If neither input is dead, for each
+choice of the input $f$ that Spoiler names first, with $o$ the other one, the value $\max(A_f,B_o)$,
+where $A_f=c_{if}+\min\bigl(E(c,f),E(0,f)\bigr)$, and $A_f$ is left out if $f$ is blocked (the answer
+at $f$ is then forced to be truthful); $B_o=c_{io}+E^\circ(f,o)$ ($o$ must lie, and it is followed
+with the truth at $f$ as the cut), and $B_o=0$ if $o$ is dead. (If only $f$ is not dead, the same
+with $B_o=0$.)
+\item \emph{Up} ($x_i=0$). Every reader $p\ne c$ of $i$ is forced to $0$. If $x_p=1$, the lie moves
+up to $p$: the values $c_{pi}+E(c,p)$ and $c_{pi}+E(0,p)$, or $c_{pi}$ if $p$ is output-forced or
+blocked. If $x_p=0$ and $p$ is not output-forced, the cut may move to $p$: $\tau+E^\circ(p,i)$.
+\item \emph{Joint} ($c\ge1$, $x_c=0$, $x_i=1$, $i$ an input of $c$, and $c$ not a NOT gate). The
+other input $s$ of $c$ is forced to $1$; if $s\ne0$ is not output-forced, the value
+$\tau+E^\circ(s,i)$ when $x_s=1$ (the cut moves to $s$), and the values $\tau+E^\circ(c,s)$ and
+$\tau+E^\circ(0,s)$ when $x_s=0$ (the lie moves sideways to $s$).
+\item \emph{Co-input} ($c\ge1$, $x_c=0$, $x_i=1$, and $c$ and $i$ the two inputs of a reader $p$). The
+position $p$ is forced to $1$ and lies: $c_{pi}+E(c,p)$ and $c_{pi}+E(0,p)$, or $c_{pi}$ if $p$ is
+output-forced or blocked.
+\item \emph{Two lies} ($c\ge1$, $x_c=0$, $x_i=1$). For each lie $s$ forced as in (iv) with $x_s=0$, or
+as in (v), that is not output-forced, and each position $w\ne i,c$ that a lie at $s$ forces to its
+true value in one step: $\tau+E^\circ(w,i)$.
+\item \emph{Bottleneck}. For each position $d\ge1$, $d\ne i,c$, not output-forced, at most $8$ blocks
+below $i$ and at most one block above it: $1+\max\bigl(E^\circ(d,i),\min(E^\circ(c,d),E^\circ(0,d))
+\bigr)$. (Spoiler names $d$; he keeps a truth there together with the lie at $i$, and a lie together
+with $c$ or alone.)
+\end{enumerate}
+The \emph{route table} is the largest $E$ with values in $\{0,\dots,250\}$ such that $E(c,c)=0$,
+$E(0,i)=0$ for output-forced $i$, and every $E(c,i)$ is at most each of its candidates. It exists
+because the candidates are monotone in $E$; the program computes it by sweeps from $250$ downward.
+The potential $\Phi_E$ is the route potential $\Phi_B$ of Section~\ref{sec:deduction} with $E(0,\cdot)$
+in place of $\mathrm{rd}$ and, for a held truth $c$, $E(c,\cdot)$ in place of $\mathrm{rd}_c$; held
+lies keep the recursion of the drop rule, and the closures are the same.
+\end{definition}
+
+\noindent Each candidate stands for a short line of play of the real game, but nothing here proves
+that $E$ is close to the exact values; the table is a device for building potentials, and only the
+measured deficits are used. With the self-cut, the clamp $c_{iu}+E(0,u)$ of (i), the refinements of
+(ii) ($B_o=c_{io}+E(0,o)$ and $A_f=c_{if}+E(0,f)$ for blocked $f$ instead) and the moves
+(iii)--(vii) all switched off, the program reproduces the potential of the drop rule and its
+deficits exactly.
+
+Each group of moves removes a mechanism that we found by following the exact winning lines on the
+hard instances (Table~\ref{tab:ded-moves}). The self-cut alone repairs the position
+$\{293\text{ truth},345\text{ lie}\}$ of seed $9$ (there $\Phi$ falls from $29$ to $2$), but at other
+positions the lie then escapes upward or sideways, which (iii)--(v) follow. With
+(i)--(v) seed $9$ keeps deficit $3$ at a real short bottleneck (the held truth $293$ kills the lie
+$345$ four blocks above it), which (vii) handles. On $m=8$, seeds $2$ and $71$, a sideways lie forces a
+truth that cuts the lie's own route, which (vi) handles. With $\tau=0$ the two-lie moves swap cuts
+for free and lower $\Phi(\emptyset)$; the swap charge $\tau=1$ raises $\Phi(\emptyset)$ on every
+instance and is the setting we use.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+$m$, $T$, seed [$R_3$] & drop rule & (i)--(v) & (i)--(v), (vii) & all, $\tau=0$ & all, $\tau=1$\\
+\midrule
+12, 40, 9 [73] & 25 / 1.6 & 3 / 10.5 & 1 / 19.5 & --- & 0 / 39\\
+12, 20, 2 [32] & 1 / 9 & 1 / 8.5 & 1 / 8 & --- & 1 / 9\\
+8, 40, 44 [70] & 23 / 1.7 & 1 / 19 & 0 / 35 & 0 / 34 & 0 / 38\\
+8, 40, 2 [62] & 22 / $<2$ & 25 / 1.5 & 22 / 1.6 & 1 / 18 & 0 / 38\\
+8, 40, 71 [42] & 25 / 1.6 & 25 / 1.5 & 22 / 1.7 & 2 / 6 & 2 / 8.3\\
+\bottomrule
+\end{tabular}
+\caption{The route table on the hard instances, with a top window of $K=7$ blocks: the largest
+deficit $d$ over the reachable positions and the certificate $R_3\ge(\Phi(\emptyset)-d)/(d+1)+1$,
+written $d$\,/\,certificate, for growing sets of moves of Definition~\ref{def:ded-table}. The first
+three move columns use $\tau=0$; the exact $R_3$ is in brackets.}
+\label{tab:ded-moves}
+\end{table}
+
+\subsection{A real bottleneck, and exact windows at both ends}\label{sec:ded-windows}
+
+On the instance $m=8$, $T=40$, seed $71$ the route table leaves deficit $2$, and the certificate is only
+$8.3$. This instance has a real deep bottleneck. Its exact value $R_3=42$ is about $T+2$, against
+$62$--$79$ on the other instances with $m=8$ and $T=40$, and the exact values $W(\{i\text{ lie}\})$
+of single lies show why: they are $41$ for lies in blocks $23$--$26$, between $15$ and $41$ in blocks
+$27$--$30$, $26$--$30$ in block $31$, and then rise by about $1.5$ per block to $38$--$41$ in block
+$39$. The table has the same shape ($23$--$25$ in blocks $23$--$26$, $14$--$16$ in block $31$, then
+$+1$ per block up to $23$ in block $39$), with ratio $W/E$ between $1.6$ and $1.9$ throughout. So
+$\Phi(\emptyset)=24$ is on the usual scale of the potential, about half of $R_3$, and the weak
+certificate comes from the deficit alone.
+
+In all nine pairs of a reachable position and a probe with deficit $2$, Spoiler names position $238$
+(block $29$) while one held lie
+is on the main route of the output's lie (at $265$ or $254$) and the other is in blocks $27$--$30$.
+After a truthful answer Spoiler keeps, for example, $\{238\text{ truth},247\text{ lie}\}$, where the
+table gives $13$ and the exact value is $27$. Following the table's best moves from this cell, with the
+exact value at every step, shows the cause. Under the cut $238$ the route of $247$ runs down the line
+$247,246,245,244,243$, four line edges that are free in the table and along which the exact value
+falls only from $27$ to $25$; it meets the route of $265$ at $245$, which that route reaches over the
+two pointer edges $262\to255\to245$, charged $2$ in the table and free in the exact game. Near a
+bottleneck the exact value of a lie depends on its height above the bottleneck, not on the number of
+edges of its route. No charge per edge follows this: charging a line edge $1/2$, $1/3$ or $1/4$ of a
+round raises $\Phi(\emptyset)$ to $32$, $29.3$ and $28$ rounds but leaves deficits of $4.5$, $3.7$ and
+$3.25$ rounds (certificates $6.0$, $6.5$, $6.8$), because Spoiler crosses a long run of line edges by
+binary search, at logarithmic cost.
+
+What works is to value more of the top exactly. Let $\Phi_{K,B}$ be $\Phi_E$, closed as before under
+forced answers and subsets, with an exact top window of $K$ blocks and an exact bottom window of $B$
+blocks: a position whose held pebbles, positions $0$, $1$ and the readers of $0$ aside, all lie in the
+top $K$ blocks, or all in blocks $0,\dots,B$, gets the minimum of its value and the value of one more
+round of the game continued by the potential, repeated to a fixpoint. On seed $71$ top windows of
+$K=7$, $9$, $11$ blocks leave deficit $2$; $K=13$ and $K=15$ leave deficit $1$ (at $60$ and $5$
+pairs of a position and a probe; certificate $12.5$); $K=17$ and $K=19$ give deficit $0$ and $R_3\ge25$, against the exact
+$42$. A window of $17$ blocks starts at block $24$: it contains every block whose single-lie values
+are below $41$ (blocks $27$--$40$) and three more. Letting the window raise the potential (valuing its
+positions by the game alone, not by the minimum with $\Phi_E$) does not help: $\Phi(\emptyset)$ rises
+only from $24$ to $25$, since inside the window Spoiler can always name a position below it and leave
+at the table's price, and on $8$ of $10$ instances with $T=30,40$ it creates positions with deficit
+$1$ near the output (certificates $15$--$21$ instead of $29$--$41$).
+
+At the other end, the six pairs with deficit $1$ on $m=12$, $T=20$, seed $4$ lie in blocks
+$1$--$4$, next to the facts (a held truth at $26$ or $28$, a held lie at $41$, $42$ or $54$, and the
+probe $27$; there $\Phi=3$ and $W=2$). A bottom window of $B=5$ blocks removes them; $B=3$ leaves
+two.
+
+\subsection{Certificates}\label{sec:ded-cert}
+
+Table~\ref{tab:ded-cert} lists the certificates of the three potentials on the seventeen instances.
+With the route table and the windows $K=13$, $B=5$ the deficit is $0$ on $16$ of them, so the
+certificate is $\Phi(\emptyset)+1$: between $0.9T$ and $1.1T$, which is $49$--$62\%$ of the exact
+$R_3$. The seventeenth, seed $71$, needs the top window of $17$ blocks, and then also has deficit $0$ and
+$R_3\ge25$ ($60\%$ of $42$). At $T=20$ the two windows cover $19$ of the $21$ blocks, so these rows say
+little about the middle of the circuit; the evidence for the middle is in the rows with $T=30$ and
+$T=40$, where the windows cover $19$ of $31$ and $19$ of $41$ blocks. Each run takes $14$ to $215$
+seconds and a few megabytes.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+$m$, $T$, seed & $R_3$ & drop rule, $K=7$ & table, $K=7$ & table, $K=13$, $B=5$ & $\Phi(\emptyset)$\\
+\midrule
+12, 20, 1 & 45 & 0 / 22 & 0 / 22 & 0 / 22 & 21\\
+12, 20, 2 & 32 & 1 / 9 & 1 / 9 & 0 / 18 & 17\\
+12, 20, 3 & 42 & 0 / 22 & 0 / 22 & 0 / 22 & 21\\
+12, 20, 4 & 40 & 2 / 7.3 & 1 / 11 & 0 / 22 & 21\\
+12, 20, 5 & 36 & 1 / 10.5 & 0 / 21 & 0 / 21 & 20\\
+12, 30, 2 & 58 & 1 / 15.5 & 0 / 31 & 0 / 31 & 30\\
+12, 30, 3 & 57 & 0 / 31 & 0 / 30 & 0 / 30 & 29\\
+12, 40, 1 & 82 & 1 / 21 & 0 / 42 & 0 / 42 & 41\\
+12, 40, 2 & 74 & 1 / 19 & 1 / 19 & 0 / 38 & 37\\
+12, 40, 9 & 73 & 25 / 1.6 & 0 / 39 & 0 / 39 & 38\\
+16, 20, 1 & 42 & 0 / 21 & 0 / 21 & 0 / 21 & 20\\
+16, 30, 1 & 58 & 0 / 29 & 0 / 29 & 0 / 29 & 28\\
+8, 40, 1 & 63 & 2 / 13 & 1 / 19.5 & 0 / 39 & 38\\
+8, 40, 2 & 62 & 22 / $<2$ & 0 / 38 & 0 / 38 & 37\\
+8, 40, 44 & 70 & 23 / 1.7 & 0 / 38 & 0 / 38 & 37\\
+8, 40, 71 & 42 & 25 / 1.6 & 2 / 8.3 & 1 / 12.5 & 24\\
+8, 40, 163 & 79 & 1 / 21 & 0 / 41 & 0 / 41 & 40\\
+\bottomrule
+\end{tabular}
+\caption{Certificates $d$\,/\,$R_3\ge(\Phi(\emptyset)-d)/(d+1)+1$ on random block bases with noise $0$
+and $n_0=4$ zero gates, for the drop rule (Section~\ref{sec:ded-data}), the route table with
+$\tau=1$ and all moves, and the route table with exact windows of $13$ blocks at the top and $5$ at
+the bottom; the last column is $\Phi(\emptyset)$ of the last potential. With a top window of $17$
+blocks, seed $71$ gives $0$\,/\,$25$.}
+\label{tab:ded-cert}
+\end{table}
+
+\subsection{What does not work}\label{sec:ded-neg}
+
+We record the approaches that failed, with the evidence, so that they need not be tried again. The
+values are exact game values on random block bases.
+\begin{enumerate}[label=\textup{(\arabic*)},leftmargin=2em]
+\item \emph{More memory.} With four remembered values the game is nearly flat in $T$ at moderate
+width: at noise $0.1$ and $m=12$, $R_4=7$, $7$--$8$, $7$--$8$, $8$ for $T=6,8,10,12$, while
+$R_3=13$--$14$, $16$--$18$, $15$--$23$, $16$--$20$. Spoiler keeps $y_0$ as a permanent context and
+names a position about halfway down; Duplicator must lie there, because the deep explanations of the
+output pass through one or two positions per block, and each probe halves the depth. With three
+values this fails, since walking down from a lie already uses all three. So a linear lower bound for
+every fixed number of values is false at moderate width, and Conjecture~\ref{conj:ded} is about three
+values: the depth of width-$2$ resolution, a class that contains the relevance-pruned iteration
+(Proposition~\ref{prop:ded-upper}).
+\item \emph{Explicit Duplicator strategies.} Against fixed answer rules we computed Spoiler's exact
+best reply ($m=16$, noise $0.1$, where $R_3=12$--$13$ at $T=8$ and $19$--$30$ at $T=12$--$16$).
+Answering greedily by a certification potential lasts $6$--$8$ rounds at $T=8$ and $7$--$12$ at
+$T=12$--$16$; one faulty gate with the trace recomputed above it lasts $5$--$7$ (only $9$--$17$ of
+$152$ gates change the output when faulted); lying wherever the depth is close to that of a held lie
+lasts $3$--$4$. Spoiler wins by certifying the output upward from truths that the rule gives away,
+or through two-sided effects that the depth ignores. The answers that matter are lies at route
+bottlenecks: at noise $0.1$, in $93$--$99.6\%$ of the cases where a truthful answer loses two rounds
+or more, the better lie is not forced by unit propagation; truthful answers lose up to $65$ rounds in
+one probe, answers by unit propagation up to $49$.
+\item \emph{Windows and floors.} At noise $0.1$, a Duplicator who plays the exact game on a window
+reaching from two or three blocks below the held pebbles up to the output, with lies below the window
+valued by $1.5$ times their depth, comes within about $10\%$ of $R_3$ up to $T=30$. But the value of a
+lie is not determined by the blocks below it: on $m=12$, $T=12$, seed $2$ the lies at $134$ and $124$
+have depth $11$--$12$ and exact value $6$ in the downward window game, because a forced lie has
+consequences through gates of the same two blocks and a noise edge. Games in which Spoiler may only
+name positions near the lowest held pebble (a \emph{floor}) localize nothing: Spoiler dives below any
+floor in $h^*=3$--$5$ rounds along noise pointers (a lemma for positions with at most one pebble, proved
+in the notes of the folder), so the floor game has the value of the real game up to the factor $h^*$.
+An apparent exactness of floor games with pair values was an artefact of two escapes ($y_0$ always
+available, floors that never rise).
+\item \emph{Joint propagation.} Letting both held pebbles propagate together is unsound with three
+values: a conflict at distance one may need four pebbles at once. The route potential without the
+two-state cut recursion and without the closures has deficits $11$--$28$ at $T\ge20$.
+\item \emph{One consistent world.} At noise $0$ the deep circuit forgets its input: on most instances
+the lowest block whose values can change the output is block $5$ to $35$ (blocks $33$ and $35$ of
+$40$ for $m=8$). A Duplicator held to one world, exact everywhere except in block $1$, reaches only
+$5$--$6$ against $R_3=20$--$21$. Committing to a world on the top blocks turns its fault into a new lie
+source with its own funnel (on $m=12$, $T=20$, seed $2$ the window value falls from $17$ to $12$--$13$);
+restricting the formula by such a world is valid but gives $1$--$17$ against $R_3=32$--$45$; fixed
+answer policies in the window give $1$--$5$. The length of the game comes from lazy lies, whose
+consequences off the route are never propagated.
+\item \emph{Charging the line.} A full round per line edge overcharges ($\Phi(\emptyset)=33$--$39$
+against $R_3=16$--$20$), and fractional charges fail (Section~\ref{sec:ded-windows}).
+\item \emph{Raising the window} (Section~\ref{sec:ded-windows}): $\Phi(\emptyset)$ rises by at most one,
+and new deficits appear near the output.
+\item \emph{Structure.} Randomness is needed. On the base with noise $0$ in which every gate reads the
+same column one block down (a $4$-cycle at every gate) the route potential fails in the middle of the
+circuit (deficits $4$--$8$), and on a chain of NOT gates Spoiler wins in $O(\log n)$ rounds by binary
+search.
+\item \emph{Noise.} At noise $0.1$ the route potential does not settle as $m$ grows (deficits $1$--$5$
+in the middle of the circuit for $m=12$--$48$), and even at $m=192$, $43\%$ of the gates lie on a cycle
+of length at most $6$, so the base is far from a tree at the sizes that can be solved.
+\end{enumerate}
+
+\noindent Known lower bounds on the rounds of the existential pebble game, and on the propagation
+depth of local consistency, are for constructed instances (see Berkholz~\cite{dd-berkholz} and the
+references there); the potential certificate of Lemma~\ref{lem:ded-pot} is his method of critical
+strategies. We found no technique for random instances.
+
+\subsection{What a proof of the conjecture needs}\label{sec:ded-open}
+
+At noise $0$ the computations suggest a picture with three parts: an exact window at the output,
+whose height is that of the funnel of the deepest bottleneck plus a few blocks; an exact window of
+five blocks at the facts; and in between the route table, with deficit $0$ at every reachable
+position. A proof of Conjecture~\ref{conj:ded} along these lines needs four statements, none of which
+is proved:
+\begin{enumerate}[label=\textup{(\alph*)},leftmargin=2em]
+\item a bulk lemma: outside the windows one round of the game lowers $\Phi_E$ by at most $1+d$ for a
+constant $d$, a case analysis of one round against the cell rule of Definition~\ref{def:ded-table}
+together with a probability bound for the moves that depend on the instance, (vi) and (vii);
+\item a top lemma for a window of random height. Theorem~\ref{thm:ded-nobottle} bounds the probability
+of a damaging cut $h$ blocks below the output by $(C/m)\,r(m)^{h-h_0}$, uniformly in $T$, which
+suggests that the height needed is a tight random variable and does not grow with $T$; but that
+theorem is about the drop rule, not the table, and assumes (W), and the link is not proved;
+\item a bottom lemma: with the exact window of five blocks next to the facts, the deficit stays
+bounded there;
+\item a linear lower bound on $\Phi_{K,B}(\emptyset)$, the analogue of Lemma~\ref{lem:ded-floor} for
+the table (on the seventeen instances it lies between $0.6T$ and $T+1$).
+\end{enumerate}
+Lemma~\ref{lem:ded-pot} would then give $R_3\ge(\Phi_{K,B}(\emptyset)-d)/(d+1)+1$. Even so the bound
+would be about half of the exact value: the remaining factor is the binary search along the line,
+which Spoiler uses and the potential does not see. With noise the exact values grow like the pruned
+depth where it grows (at noise $0.05$ and $m=8$, $R_3=37$--$54$ at $T=32$, where $D=33$) and are flat
+where it is flat ($R_3=10$--$15$ for every $T$ at noise $0.65$--$0.8$), but the locality used here fails
+(items (3) and (9) above), and the conjecture is stated for noise $0$ only.
 
 \section{Computations and checks}\label{sec:checks}
 
@@ -13547,9 +13814,17 @@ probabilistic steps are not.
 \texttt{exploration/deduction/rt4.c} of the verification folder (plain C, usage in its header and in
 the folder's notes) computes the exact game values, the route depths with the naive and the drop
 rule, the windowed potential and its deficits on the reachable positions, and the statistics quoted
-in the section (cut damage, ladder positions, gaps excluded by hypothesis (W), floor rises). The
-table of certificates and Table~\ref{tab:ded-takeover} come from it. These are computations on
-fixed instances; no automated referee has read the section.
+in the section (cut damage, ladder positions, gaps excluded by hypothesis (W), floor rises);
+Table~\ref{tab:ded-takeover} and the first column of Table~\ref{tab:ded-cert} come from it. The
+program \texttt{exploration/deduction/rt5.c} extends it by the route table of
+Definition~\ref{def:ded-table} (environment \texttt{SELF}, \texttt{ETC}), the exact bottom window
+(\texttt{BOTK}), the variants that failed (\texttt{UN}, \texttt{TOPSET}), and traces of the table's
+moves against exact values (\texttt{ETRACE}, \texttt{WDUMP}); Tables~\ref{tab:ded-moves}
+and~\ref{tab:ded-cert} come from it, and the script \texttt{runk.sh} reproduces the last columns.
+The research notes of all passes over this problem, including the approaches of
+Section~\ref{sec:ded-neg} and the programs behind them that were not kept, are in the file
+\texttt{NOTES.md} of the same folder. These are computations on fixed instances; no automated referee
+has read the section.
 
 \medskip\noindent\textbf{Not checked.} No human referee has read any of this paper. Apart from
 the lemmas checked in Lean and the referee passes described above, the proofs have been checked
