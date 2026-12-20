@@ -1,0 +1,29 @@
+mu 0.5: best nu 0.003, bound on reads + mu*energy per token: 5.89   [5s]
+mu 1: best nu 0.006, bound on reads + mu*energy per token: 9.89   [9s]
+mu 1.5: best nu 0.009, bound on reads + mu*energy per token: 13.43   [14s]
+mu 2: best nu 0.012, bound on reads + mu*energy per token: 16.62   [18s]
+mu 2.5: best nu 0.015, bound on reads + mu*energy per token: 19.53   [23s]
+mu 3: best nu 0.018, bound on reads + mu*energy per token: 22.20   [28s]
+mu 4: best nu 0.022, bound on reads + mu*energy per token: 26.86   [32s]
+mu 5: best nu 0.026, bound on reads + mu*energy per token: 30.79   [37s]
+mu 6: best nu 0.029, bound on reads + mu*energy per token: 34.12   [41s]
+mu 7: best nu 0.032, bound on reads + mu*energy per token: 36.96   [46s]
+mu 8: best nu 0.033, bound on reads + mu*energy per token: 39.39   [50s]
+mu 10: best nu 0.036, bound on reads + mu*energy per token: 43.16   [55s]
+mu 12: best nu 0.039, bound on reads + mu*energy per token: 45.72   [60s]
+mu 16: best nu 0.042, bound on reads + mu*energy per token: 48.73   [64s]
+mu 20: best nu 0.044, bound on reads + mu*energy per token: 50.31   [69s]
+mu 30: best nu 0.044, bound on reads + mu*energy per token: 52.00   [73s]
+mu 40: best nu 0.045, bound on reads + mu*energy per token: 52.63   [78s]
+mu 80: best nu 0.045, bound on reads + mu*energy per token: 53.27   [82s]
+mu 1e+09: best nu 0.045, bound on reads + mu*energy per token: 53.57   [87s]
+
+floor: any schedule with room for 1040 experts whose unread contributions have mean energy at most e per cell reads at least
+   e = 0.00:   53.6 reads per token
+   e = 0.02:   36.1 reads per token
+   e = 0.05:   23.4 reads per token
+   e = 0.10:   10.9 reads per token
+   e = 0.15:    4.6 reads per token
+   e = 0.20:    1.9 reads per token
+   e = 0.30:    0.0 reads per token
+   e = 0.50:    0.0 reads per token

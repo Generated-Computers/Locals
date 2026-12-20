@@ -1,0 +1,103 @@
+tokens 8061; texts: legal_license 1024, chat_explain 362, python_stdlib 1024, chat_russian 451, man_tar 1024, chat_code 672, json_config 1024, markdown_readme 1024, chat_json 432, c_code 1024
+
+A. skew of use per layer (all texts together)
+   entropy of the use distribution: mean 7.40 bits of 8.00 (min 7.02, max 7.74)
+   the   8 most used experts of a layer take  14.9% of its activations (min layer 8.3%, max 19.9%)
+   the  16 most used experts of a layer take  24.4% of its activations (min layer 15.6%, max 32.4%)
+   the  32 most used experts of a layer take  38.3% of its activations (min layer 27.0%, max 49.9%)
+   the  64 most used experts of a layer take  58.0% of its activations (min layer 45.0%, max 71.1%)
+   the 128 most used experts of a layer take  83.0% of its activations (min layer 72.4%, max 91.2%)
+   experts never used in 8061 tokens: 136 of 10240
+   mean router weight of the chosen experts, sorted (1st..8th): 0.225 0.156 0.129 0.113 0.103 0.096 0.091 0.087
+
+B. locality in time (same layer)
+   an expert of token t was also used at token t-1: 41.8%
+   an expert of token t was also used at token t-2: 35.6%
+   an expert of token t was also used at token t-4: 30.9%
+   an expert of token t was also used at token t-8: 28.5%
+   an expert of token t was also used at token t-16: 26.0%
+   an expert of token t was also used at token t-64: 24.5%
+   ... used in the previous   1 tokens (any of them): 41.2%   (chance for one token back: 3.1%)
+   ... used in the previous   2 tokens (any of them): 51.5%   (chance for one token back: 3.1%)
+   ... used in the previous   4 tokens (any of them): 61.1%   (chance for one token back: 3.1%)
+   ... used in the previous   8 tokens (any of them): 71.7%   (chance for one token back: 3.1%)
+   ... used in the previous  16 tokens (any of them): 80.1%   (chance for one token back: 3.1%)
+   ... used in the previous  32 tokens (any of them): 87.7%   (chance for one token back: 3.1%)
+   ... used in the previous  64 tokens (any of them): 93.8%   (chance for one token back: 3.1%)
+   ... used in the previous 256 tokens (any of them): 98.4%   (chance for one token back: 3.1%)
+   distinct (layer, expert) pairs touched by the first n tokens of a text (of 10,240; a token touches 320):
+      n=    1: mean     320  (3.1%)  over 10 texts
+      n=    4: mean     832  (8.1%)  over 10 texts
+      n=   16: mean    1815  (17.7%)  over 10 texts
+      n=   64: mean    3816  (37.3%)  over 10 texts
+      n=  256: mean    5932  (57.9%)  over 10 texts
+      n= 1024: mean    7705  (75.2%)  over 6 texts
+   union of experts over a window of w consecutive tokens (one pass of w rows), per layer, as a share of 8w:
+      w= 2: 79.1%
+      w= 3: 68.8%
+      w= 4: 62.1%
+      w= 8: 48.1%
+      w=16: 35.9%
+
+C. caches of C (layer, expert) pairs, texts one after another; miss = share of the 320 requests of a token
+   C     C/10240   LRU     LFU     furthest-next-use(lower bound)   static top-C (other half)   layers/token with a miss (LRU)
+     512    5.0%    53.3%   78.9%   30.2%                            91.4%                       39.2 of 40
+    1024   10.0%    34.8%   66.8%   18.1%                            84.5%                       36.1 of 40
+    2048   20.0%    18.5%   49.2%    8.6%                            71.3%                       28.3 of 40
+    3072   30.0%    10.3%   36.0%    4.5%                            59.4%                       19.9 of 40
+    4096   40.0%     5.6%   25.4%    2.6%                            47.8%                       12.6 of 40
+    5120   50.0%     3.5%   16.9%    1.6%                            37.4%                        8.4 of 40
+    6144   60.0%     2.2%   10.4%    1.1%                            27.6%                        5.6 of 40
+    7168   70.0%     1.4%    5.7%    0.7%                            18.7%                        3.8 of 40
+    8192   80.0%     0.9%    2.5%    0.5%                            11.2%                        2.4 of 40
+    9216   90.0%     0.5%    0.8%    0.4%                             4.2%                        1.3 of 40
+   LRU misses by position in a text (C=4096): tokens 0-16: 23.3%  tokens 16-64: 10.6%  tokens 64-256: 5.0%  tokens 256-1024: 4.9%  
+
+D. how early is a layer's choice known? recall = share of the 8 experts layer l really uses that are in the guess
+   layer l's router applied 1 layer(s) early (to the streams before layer l-1's experts): top-8: 71.0%  top-12: 82.1%  top-16: 87.2%  top-24: 92.0%  top-32: 94.3%
+   layer l's router applied 2 layer(s) early (to the streams before layer l-2's experts): top-8: 58.6%  top-12: 69.2%  top-16: 75.3%  top-24: 82.1%  top-32: 86.0%
+   layer l's router applied 4 layer(s) early (to the streams before layer l-4's experts): top-8: 43.9%  top-12: 53.0%  top-16: 59.1%  top-24: 67.2%  top-32: 72.5%
+   layer l's router applied 8 layer(s) early (to the streams before layer l-8's experts): top-8: 28.9%  top-12: 36.1%  top-16: 41.5%  top-24: 49.7%  top-32: 55.8%
+      whole set of 8 inside the top-8 guess made 1 layer(s) early: 6.9% of (token, layer) rounds
+      whole set of 8 inside the top-16 guess made 1 layer(s) early: 47.8% of (token, layer) rounds
+      whole set of 8 inside the top-32 guess made 1 layer(s) early: 73.8% of (token, layer) rounds
+      whole set of 8 inside the top-8 guess made 2 layer(s) early: 2.6% of (token, layer) rounds
+      whole set of 8 inside the top-16 guess made 2 layer(s) early: 25.3% of (token, layer) rounds
+      whole set of 8 inside the top-32 guess made 2 layer(s) early: 49.6% of (token, layer) rounds
+   same layer, previous token's 8 experts as the guess: 41.8%
+   recall of the top-16 guess one layer early, by layer 1..39: 44 64 75 85 86 69 87 93 90 89 88 87 88 98 93 88 91 94 77 90 92 87 89 85 92 91 97 93 95 95 94 95 96 92 94 87 82 89 81
+
+E. tokens/s from the trace under the measured read costs (demand reads, nothing overlapped with computing)
+   3-bit build (1.38 MB an expert):
+      cache   512 experts =   0.7 GB:  13.0 tok/s  (per token: compute 13 ms, read throughput   57.9 ms, read latency  5.9 ms;  234.6 MB read)
+      cache  1024 experts =   1.4 GB:  17.8 tok/s  (per token: compute 13 ms, read throughput   37.8 ms, read latency  5.4 ms;  153.1 MB read)
+      cache  2048 experts =   2.8 GB:  26.8 tok/s  (per token: compute 13 ms, read throughput   20.1 ms, read latency  4.2 ms;   81.4 MB read)
+      cache  3072 experts =   4.2 GB:  36.8 tok/s  (per token: compute 13 ms, read throughput   11.2 ms, read latency  3.0 ms;   45.4 MB read)
+      cache  4096 experts =   5.6 GB:  47.6 tok/s  (per token: compute 13 ms, read throughput    6.1 ms, read latency  1.9 ms;   24.8 MB read)
+      cache  5120 experts =   7.0 GB:  55.4 tok/s  (per token: compute 13 ms, read throughput    3.8 ms, read latency  1.3 ms;   15.4 MB read)
+      cache  6144 experts =   8.5 GB:  61.5 tok/s  (per token: compute 13 ms, read throughput    2.4 ms, read latency  0.8 ms;    9.8 MB read)
+      cache  7168 experts =   9.9 GB:  66.1 tok/s  (per token: compute 13 ms, read throughput    1.6 ms, read latency  0.6 ms;    6.3 MB read)
+      cache  8192 experts =  11.3 GB:  69.7 tok/s  (per token: compute 13 ms, read throughput    1.0 ms, read latency  0.4 ms;    4.0 MB read)
+      cache  9216 experts =  12.7 GB:  72.6 tok/s  (per token: compute 13 ms, read throughput    0.6 ms, read latency  0.2 ms;    2.3 MB read)
+   8-bit (3.4 MB):
+      cache   512 experts =   1.7 GB:   6.2 tok/s  (per token: compute 13 ms, read throughput  143.1 ms, read latency  5.9 ms;  579.6 MB read)
+      cache  1024 experts =   3.5 GB:   8.9 tok/s  (per token: compute 13 ms, read throughput   93.4 ms, read latency  5.4 ms;  378.3 MB read)
+      cache  2048 experts =   7.0 GB:  14.9 tok/s  (per token: compute 13 ms, read throughput   49.7 ms, read latency  4.2 ms;  201.1 MB read)
+      cache  3072 experts =  10.4 GB:  22.9 tok/s  (per token: compute 13 ms, read throughput   27.7 ms, read latency  3.0 ms;  112.1 MB read)
+      cache  4096 experts =  13.9 GB:  33.3 tok/s  (per token: compute 13 ms, read throughput   15.1 ms, read latency  1.9 ms;   61.2 MB read)
+      cache  5120 experts =  17.4 GB:  42.3 tok/s  (per token: compute 13 ms, read throughput    9.4 ms, read latency  1.3 ms;   37.9 MB read)
+      cache  6144 experts =  20.9 GB:  50.5 tok/s  (per token: compute 13 ms, read throughput    6.0 ms, read latency  0.8 ms;   24.1 MB read)
+      cache  7168 experts =  24.4 GB:  57.4 tok/s  (per token: compute 13 ms, read throughput    3.9 ms, read latency  0.6 ms;   15.6 MB read)
+      cache  8192 experts =  27.9 GB:  63.4 tok/s  (per token: compute 13 ms, read throughput    2.4 ms, read latency  0.4 ms;    9.8 MB read)
+      cache  9216 experts =  31.3 GB:  68.4 tok/s  (per token: compute 13 ms, read throughput    1.4 ms, read latency  0.2 ms;    5.8 MB read)
+   bf16 release (6.3 MB):
+      cache   512 experts =   3.2 GB:   3.5 tok/s  (per token: compute 13 ms, read throughput  264.8 ms, read latency  5.9 ms; 1072.3 MB read)
+      cache  1024 experts =   6.4 GB:   5.2 tok/s  (per token: compute 13 ms, read throughput  172.8 ms, read latency  5.4 ms;  699.9 MB read)
+      cache  2048 experts =  12.9 GB:   9.2 tok/s  (per token: compute 13 ms, read throughput   91.9 ms, read latency  4.2 ms;  372.0 MB read)
+      cache  3072 experts =  19.3 GB:  14.9 tok/s  (per token: compute 13 ms, read throughput   51.2 ms, read latency  3.0 ms;  207.5 MB read)
+      cache  4096 experts =  25.8 GB:  23.3 tok/s  (per token: compute 13 ms, read throughput   27.9 ms, read latency  1.9 ms;  113.1 MB read)
+      cache  5120 experts =  32.2 GB:  31.7 tok/s  (per token: compute 13 ms, read throughput   17.3 ms, read latency  1.3 ms;   70.2 MB read)
+      cache  6144 experts =  38.6 GB:  40.2 tok/s  (per token: compute 13 ms, read throughput   11.0 ms, read latency  0.8 ms;   44.6 MB read)
+      cache  7168 experts =  45.1 GB:  48.3 tok/s  (per token: compute 13 ms, read throughput    7.1 ms, read latency  0.6 ms;   28.9 MB read)
+      cache  8192 experts =  51.5 GB:  56.0 tok/s  (per token: compute 13 ms, read throughput    4.5 ms, read latency  0.4 ms;   18.2 MB read)
+      cache  9216 experts =  58.0 GB:  63.2 tok/s  (per token: compute 13 ms, read throughput    2.6 ms, read latency  0.2 ms;   10.7 MB read)

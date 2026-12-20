@@ -1,0 +1,40 @@
+Theorem (limited activation memory A): certified lower bound on distinct experts of any A positions of a 2A window, against what tiling pays for the window
+   A=  16: any schedule >=     552 - C per window; tiling with chunks of A pays    3766; with C=   1: tiling is within a factor 6.84
+   A=  16: any schedule >=     552 - C per window; tiling with chunks of A pays    3766; with C= 256: tiling is within a factor 12.72
+   A=  16: any schedule >=     552 - C per window; tiling with chunks of A pays    3766; with C=1024: tiling is within a factor 3766.04
+   A=  64: any schedule >=     671 - C per window; tiling with chunks of A pays    7300; with C=   1: tiling is within a factor 10.90
+   A=  64: any schedule >=     671 - C per window; tiling with chunks of A pays    7300; with C= 256: tiling is within a factor 17.60
+   A=  64: any schedule >=     671 - C per window; tiling with chunks of A pays    7300; with C=1024: tiling is within a factor 7299.96
+   A= 256: any schedule >=     779 - C per window; tiling with chunks of A pays   11300; with C=   1: tiling is within a factor 14.52
+   A= 256: any schedule >=     779 - C per window; tiling with chunks of A pays   11300; with C= 256: tiling is within a factor 21.59
+   A= 256: any schedule >=     779 - C per window; tiling with chunks of A pays   11300; with C=1024: tiling is within a factor 11300.00
+   A= 512: any schedule >=     854 - C per window; tiling with chunks of A pays   13440; with C=   1: tiling is within a factor 15.76
+   A= 512: any schedule >=     854 - C per window; tiling with chunks of A pays   13440; with C= 256: tiling is within a factor 22.48
+   A= 512: any schedule >=     854 - C per window; tiling with chunks of A pays   13440; with C=1024: tiling is within a factor 13439.50
+
+trace: tokens 8061, uses 2579520, distinct experts F=10104, gaps G=2569416
+survival P(gap > x): 1: 0.5812, 2: 0.4804, 4: 0.3842, 8: 0.2850, 16: 0.1974, 32: 0.1211, 64: 0.0661, 128: 0.0370, 256: 0.0198, 512: 0.0093, 1024: 0.0038
+local exponent between x and 2x: 1: 0.27, 2: 0.32, 4: 0.43, 8: 0.53, 16: 0.71, 32: 0.87, 64: 0.84, 128: 0.90, 256: 1.09, 512: 1.31
+cache | holding time T (tokens) | misses per token without foresight | with foresight | ratio
+     512 |     2.1 |  154.4 |   91.0 | 1.70
+    1024 |     6.0 |  114.0 |   54.3 | 2.10
+    2048 |    19.4 |   57.9 |   25.1 | 2.30
+    3072 |    44.5 |   31.3 |   12.9 | 2.42
+    4096 |    93.3 |   16.9 |    7.4 | 2.29
+    6144 |   343.0 |    6.1 |    2.9 | 2.14
+
+Theorem 2 on the six 1,024-token texts: blocks of A positions; u = distinct experts of a block (all layers), u' = the same without the last layer
+   A=  16: mean u    1883 ( 117.7 per token), mean u'    1821;  C=1: lower   56.9, tiling  117.7 per token (factor 2.07);  C=256: lower   48.9, tiling  117.7 per token (factor 2.41);  C=1024: lower   24.9, tiling  117.7 per token (factor 4.72);
+   A=  64: mean u    3650 (  57.0 per token), mean u'    3534;  C=1: lower   27.6, tiling   57.0 per token (factor 2.07);  C=256: lower   25.6, tiling   57.0 per token (factor 2.23);  C=1024: lower   19.6, tiling   57.0 per token (factor 2.91);
+   A= 256: mean u    5650 (  22.1 per token), mean u'    5481;  C=1: lower   10.7, tiling   22.1 per token (factor 2.06);  C=256: lower   10.2, tiling   22.1 per token (factor 2.16);  C=1024: lower    8.7, tiling   22.1 per token (factor 2.54);
+   A= 512: mean u    6720 (  13.1 per token), mean u'    6524;  C=1: lower    6.4, tiling   13.1 per token (factor 2.06);  C=256: lower    6.1, tiling   13.1 per token (factor 2.14);  C=1024: lower    5.4, tiling   13.1 per token (factor 2.44);
+
+discrete hazard P(gap = h | gap >= h), h = 1..12: 0.419 0.174 0.119 0.092 0.079 0.071 0.073 0.064 0.055 0.050 0.045 0.045
+first h (up to 59) where the hazard increases: [6, 13, 25, 27, 28, 31, 33, 35, 37, 42]
+points on the hull: 101 of 7504; the hull uses every h up to 5
+C | best blind rule (hull), misses per token | floor of the theorem | ratio | LRU simulated
+     512 |  153.4 (plain interpolation  153.4) |   91.0 | 1.69 | 170.6
+    1024 |  106.1 (plain interpolation  106.2) |   54.3 | 1.95 | 111.4
+    2048 |   57.2 (plain interpolation   57.2) |   25.1 | 2.27 | 59.2
+    3072 |   30.9 (plain interpolation   31.0) |   12.9 | 2.39 | 33.0
+    4096 |   16.8 (plain interpolation   16.8) |    7.4 | 2.28 | 17.9

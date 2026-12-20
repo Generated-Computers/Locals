@@ -1,0 +1,17 @@
+LRU stack distance of a request within its layer (0 = most recent), share of requests and density per position:
+   positions   0-  7:  41.7% of requests, 5.214% per position
+   positions   8- 15:  14.8% of requests, 1.852% per position
+   positions  16- 31:  14.4% of requests, 0.901% per position
+   positions  32- 63:  14.3% of requests, 0.447% per position
+   positions  64-127:  10.7% of requests, 0.167% per position
+   positions 128-255:   4.0% of requests, 0.032% per position
+   density smoothed over 8 positions is decreasing: True
+   correlation between a token's mean stack distance and the next token's (same layer): 0.311
+
+Order of evaluation for a known prompt: a layer at a time over chunks of w tokens; expert reads per token with NO cache
+   w=    1:  320.0 experts per token ( 440.3 MB; read time 108.80 ms a token; I/O alone allows      9 tokens/s)
+   w=    4:  199.1 experts per token ( 274.0 MB; read time  67.71 ms a token; I/O alone allows     15 tokens/s)
+   w=   16:  116.0 experts per token ( 159.6 MB; read time  39.44 ms a token; I/O alone allows     25 tokens/s)
+   w=   64:   56.2 experts per token (  77.3 MB; read time  19.11 ms a token; I/O alone allows     52 tokens/s)
+   w=  256:   22.3 experts per token (  30.7 MB; read time   7.58 ms a token; I/O alone allows    132 tokens/s)
+   w= 1024:    7.5 experts per token (  10.4 MB; read time   2.56 ms a token; I/O alone allows    391 tokens/s)

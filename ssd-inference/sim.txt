@@ -1,0 +1,28 @@
+MLX argpartition output is in score order: True
+
+3-bit build, 1.38 MB an expert: one read = 0.34 ms = 1.05 layer steps
+   cache (experts, GB) | demand LRU | guess 1 layer early, top-8 / top-16 / top-32 | guesses 1+2 early top-16 | true next set known 1 / 2 / 4 steps early | bound
+     512   0.7 GB |  13.1 |  14.3 /  14.2 /  14.2 |  14.2 |  17.1 /  17.1 /  16.9 |  30.4   tok/s   [reads per token: demand 169.9, top-16 guess 172.6 (wasted 1.8), furthest-next-use 96.8]
+    1024   1.4 GB |  17.8 |  20.3 /  20.1 /  20.1 |  19.7 |  25.6 /  26.0 /  26.1 |  50.7   tok/s   [reads per token: demand 111.2, top-16 guess 120.0 (wasted 5.9), furthest-next-use 58.0]
+    2048   2.8 GB |  26.8 |  31.8 /  30.3 /  30.1 |  28.0 |  41.8 /  44.5 /  46.0 |  76.9   tok/s   [reads per token: demand 59.1, top-16 guess 80.6 (wasted 12.9), furthest-next-use 27.4]
+    3072   4.2 GB |  36.8 |  43.7 /  39.8 /  39.0 |  35.7 |  56.4 /  60.7 /  63.4 |  76.9   tok/s   [reads per token: demand 33.0, top-16 guess 62.3 (wasted 16.7), furthest-next-use 14.4]
+    4096   5.6 GB |  47.6 |  54.4 /  49.9 /  47.6 |  44.3 |  66.7 /  70.2 /  72.1 |  76.9   tok/s   [reads per token: demand 18.0, top-16 guess 48.1 (wasted 16.9), furthest-next-use 8.3]
+    6144   8.5 GB |  61.5 |  68.2 /  67.1 /  63.0 |  63.2 |  73.6 /  75.2 /  75.8 |  76.9   tok/s   [reads per token: demand 7.1, top-16 guess 22.7 (wasted 8.9), furthest-next-use 3.4]
+
+8-bit, 3.4 MB: one read = 0.84 ms = 2.58 layer steps
+   cache (experts, GB) | demand LRU | guess 1 layer early, top-8 / top-16 / top-32 | guesses 1+2 early top-16 | true next set known 1 / 2 / 4 steps early | bound
+     512   1.7 GB |   6.2 |   6.4 /   6.4 /   6.4 |   6.4 |   7.0 /   6.9 /   6.9 |  12.3   tok/s   [reads per token: demand 169.9, top-16 guess 170.4 (wasted 0.3), furthest-next-use 96.8]
+    1024   3.5 GB |   8.9 |   9.4 /   9.4 /   9.4 |   9.2 |  10.6 /  10.6 /  10.6 |  20.5   tok/s   [reads per token: demand 111.2, top-16 guess 113.6 (wasted 1.5), furthest-next-use 58.0]
+    2048   7.0 GB |  15.0 |  15.7 /  15.4 /  15.4 |  14.6 |  18.7 /  19.5 /  19.8 |  43.5   tok/s   [reads per token: demand 59.1, top-16 guess 66.8 (wasted 4.4), furthest-next-use 27.4]
+    3072  10.4 GB |  22.9 |  23.8 /  22.5 /  22.4 |  20.6 |  29.2 /  31.5 /  33.4 |  76.9   tok/s   [reads per token: demand 33.0, top-16 guess 45.2 (wasted 6.7), furthest-next-use 14.4]
+    4096  13.9 GB |  33.3 |  33.8 /  30.8 /  30.0 |  27.9 |  41.7 /  45.9 /  49.9 |  76.9   tok/s   [reads per token: demand 18.0, top-16 guess 32.8 (wasted 7.5), furthest-next-use 8.3]
+    6144  20.9 GB |  50.5 |  53.4 /  50.7 /  48.0 |  47.2 |  58.4 /  63.0 /  67.3 |  76.9   tok/s   [reads per token: demand 7.1, top-16 guess 16.7 (wasted 5.2), furthest-next-use 3.4]
+
+bf16, 6.3 MB: one read = 1.55 ms = 4.78 layer steps
+   cache (experts, GB) | demand LRU | guess 1 layer early, top-8 / top-16 / top-32 | guesses 1+2 early top-16 | true next set known 1 / 2 / 4 steps early | bound
+     512   3.2 GB |   3.5 |   3.6 /   3.6 /   3.6 |   3.6 |   3.8 /   3.7 /   3.7 |   6.7   tok/s   [reads per token: demand 169.9, top-16 guess 170.3 (wasted 0.3), furthest-next-use 96.8]
+    1024   6.4 GB |   5.2 |   5.4 /   5.3 /   5.3 |   5.3 |   5.7 /   5.8 /   5.7 |  11.1   tok/s   [reads per token: demand 111.2, top-16 guess 112.9 (wasted 1.1), furthest-next-use 58.0]
+    2048  12.9 GB |   9.2 |   9.3 /   9.2 /   9.1 |   9.1 |  10.5 /  10.7 /  10.8 |  23.5   tok/s   [reads per token: demand 59.1, top-16 guess 64.4 (wasted 3.0), furthest-next-use 27.4]
+    3072  19.3 GB |  14.9 |  14.7 /  14.1 /  14.1 |  13.8 |  17.3 /  18.1 /  18.8 |  44.7   tok/s   [reads per token: demand 33.0, top-16 guess 41.2 (wasted 4.4), furthest-next-use 14.4]
+    4096  25.8 GB |  23.3 |  22.4 /  20.6 /  20.3 |  19.7 |  27.2 /  28.9 /  31.1 |  76.9   tok/s   [reads per token: demand 18.0, top-16 guess 28.0 (wasted 4.9), furthest-next-use 8.3]
+    6144  38.6 GB |  40.2 |  40.8 /  38.3 /  36.8 |  36.3 |  45.1 /  47.8 /  52.3 |  76.9   tok/s   [reads per token: demand 7.1, top-16 guess 13.8 (wasted 3.5), furthest-next-use 3.4]

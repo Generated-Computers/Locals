@@ -1,0 +1,30 @@
+mu 0.5: best nu 0.004, bound on reads + mu*energy per token: 5.79   [4s]
+mu 1: best nu 0.006, bound on reads + mu*energy per token: 9.89   [9s]
+mu 2: best nu 0.011, bound on reads + mu*energy per token: 16.54   [13s]
+mu 3: best nu 0.020, bound on reads + mu*energy per token: 22.10   [18s]
+mu 5: best nu 0.030, bound on reads + mu*energy per token: 30.53   [22s]
+mu 8: best nu 0.030, bound on reads + mu*energy per token: 39.24   [27s]
+mu 12: best nu 0.040, bound on reads + mu*energy per token: 45.71   [31s]
+mu 20: best nu 0.040, bound on reads + mu*energy per token: 50.25   [35s]
+mu 40: best nu 0.040, bound on reads + mu*energy per token: 52.44   [40s]
+mu 1e+09: best nu 0.040, bound on reads + mu*energy per token: 53.30   [44s]
+
+floor: any schedule with room for 1040 experts whose unread contributions have mean energy at most e per cell reads at least
+   e = 0.00:   53.3 reads per token
+   e = 0.02:   36.1 reads per token
+   e = 0.05:   23.2 reads per token
+   e = 0.10:   10.5 reads per token
+   e = 0.15:    4.5 reads per token
+   e = 0.20:    1.9 reads per token
+   e = 0.30:    0.0 reads per token
+   e = 0.50:    0.0 reads per token
+
+the simple rule on the same routing (LRU, 26 a layer; a missing expert is read only if its weight is at least theta)
+   theta 0.00:  107.9 reads per token, energy 0.000 per cell
+   theta 0.09:   80.5 reads per token, energy 0.027 per cell
+   theta 0.10:   64.4 reads per token, energy 0.056 per cell
+   theta 0.11:   45.9 reads per token, energy 0.097 per cell
+   theta 0.12:   28.6 reads per token, energy 0.145 per cell
+   theta 0.14:   13.2 reads per token, energy 0.215 per cell
+   theta 0.17:    7.7 reads per token, energy 0.264 per cell
+   theta 0.25:    6.2 reads per token, energy 0.289 per cell

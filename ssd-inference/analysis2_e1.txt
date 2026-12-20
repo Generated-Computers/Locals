@@ -1,0 +1,5 @@
+
+E1. eviction rules; miss = share of a token's 320 requests; texts one after another
+   C=1024 (10%): LRU: 34.7%; in top-12: 34.0%; in top-16: 33.7%; in top-24: 33.4%; in top-32: 33.5%; mean prob 0.9: 36.0%; mean prob 0.97: 40.6%; mean prob 0.99: 46.3%; use, near-miss top-16 minus 4 tokens: 35.2%; use, near-miss top-32 minus 16 tokens: 42.6%; furthest next use: 18.1%   [79s]
+   C=2048 (20%): LRU: 18.5%; in top-12: 18.0%; in top-16: 17.9%; in top-24: 18.1%; in top-32: 18.5%; mean prob 0.9: 23.1%; mean prob 0.97: 27.0%; mean prob 0.99: 32.4%; use, near-miss top-16 minus 4 tokens: 17.9%; use, near-miss top-32 minus 16 tokens: 18.6%; furthest next use: 8.6%   [66s]
+   C=4096 (40%): LRU: 5.6%; in top-12: 5.6%; in top-16: 5.6%; in top-24: 5.9%; in top-32: 6.2%; mean prob 0.9: 11.3%; mean prob 0.97: 13.4%; mean prob 0.99: 17.4%; use, near-miss top-16 minus 4 tokens: 5.6%; use, near-miss top-32 minus 16 tokens: 6.0%; furthest next use: 2.6%   [33s]

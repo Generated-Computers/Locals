@@ -1,0 +1,4 @@
+[{"name": "ora_mu5_w8", "mu": 5, "nu": 0.03, "w": 8, "pred": "oracle"},
+ {"name": "ora_mu8_w8", "mu": 8, "nu": 0.03, "w": 8, "pred": "oracle"},
+ {"name": "ora_mu12_w8", "mu": 12, "nu": 0.03, "w": 8, "pred": "oracle"},
+ {"name": "ora_mu16_w8", "mu": 16, "nu": 0.03, "w": 8, "pred": "oracle"}]

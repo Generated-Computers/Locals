@@ -1,0 +1,14 @@
+{
+ "man_tar": {
+  "tokens": 1024,
+  "reads_token": 7.4013671875,
+  "distinct_layer": 189.475,
+  "read_ms_token": 4.479616512071516,
+  "ms_expert": 0.6052417612298763,
+  "pairs": 327680,
+  "pairs_differ": 0,
+  "layers_differ": 0,
+  "maxdiff": 0.0,
+  "group": 26
+ }
+}

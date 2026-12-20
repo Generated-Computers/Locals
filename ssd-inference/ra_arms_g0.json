@@ -1,0 +1,4 @@
+[{"name": "exact", "mu": "inf"},
+ {"name": "thr_mu8", "mu": 8, "follow": "exact", "ref": "exact"},
+ {"name": "thr_mu12", "mu": 12, "follow": "exact", "ref": "exact"},
+ {"name": "thr_mu16", "mu": 16, "follow": "exact", "ref": "exact"}]

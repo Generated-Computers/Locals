@@ -1,0 +1,992 @@
+\documentclass[11pt]{amsart}
+\usepackage{amsmath,amssymb,amsthm,booktabs,enumitem}
+\usepackage[margin=1.15in]{geometry}
+\usepackage[colorlinks,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{conjecture}[theorem]{Conjecture}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\PP}{\mathbb{P}}
+\newcommand{\EE}{\mathbb{E}}
+\newcommand{\mix}{\mathrm{mix}}
+\newcommand{\app}{\mathrm{app}}
+\newcommand{\out}{\mathrm{out}}
+
+\title[I/O complexity of mixture-of-experts inference]{The I/O complexity of mixture-of-experts inference}
+\date{Draft note, 11 December 2026. Not reviewed by a person.}
+
+\setlength{\emergencystretch}{2.5em}
+\begin{document}
+
+\begin{abstract}
+A mixture-of-experts language model applies, at every layer and every token, a few experts chosen
+by a router from a large set. When the experts do not fit in memory they are read from an SSD,
+and the cost of inference is the number of expert reads. We study that number in a two-level
+memory model in the manner of the red--blue pebble game.
+(1) For a text whose tokens are known, the optimal number of reads is the number of distinct
+experts used, attained by evaluating a layer at a time with room for one expert; with room for
+only $A$ positions' activations, evaluating in blocks of $A$ positions is optimal up to a factor
+close to two when the cache is small.
+(2) For generation the order of evaluation is forced, and the reads are bounded below by a
+functional of the gaps between successive uses of an expert; on a measured trace the bound is
+6 to 11 percent below what the rule of evicting the furthest next use attains.
+(3) In an averaged model the best rule with foresight is a threshold on the gap, and so is the
+best rule without it when hazard rates decrease; for gaps with a power-law tail of exponent
+$\alpha$ a constant holding time misses exactly $\alpha^{\alpha/(\alpha-1)}$ times more often
+than the best rule with foresight, a factor below $e$ exactly when $\alpha<1$.
+(4) Guessing future tokens and confirming them changes the order of evaluation; if the next
+token is a random function of the prefix, $R$ passes of $B$ rows confirm at most $R(1+B/V)$
+tokens in expectation.
+(5) If the router may prefer experts already in memory, or skip experts that are not,
+exactness is given up and reads fall. We define the least number of reads at a given loss of
+quality, the \emph{I/O rate--distortion function} of the model, and measure rules for it on the
+model: with a tenth of the experts in memory, $1.8$ times fewer reads for $0.010$ nats of
+log-loss and $3.2$ times for $0.027$. We measure that the outputs of different experts are
+orthogonal, so that a missing expert cannot be replaced by others, and that the divergence from
+the exact output sits where the model is unsure. We prove a floor for schedules that skip
+experts, and show on the model that a schedule planned with foresight needs half the reads of
+the rules without it at equal loss and comes within a factor $1.3$ of the floor in combined
+cost.
+All statements are elementary. The measurements are from one model on one computer: a trace of
+8{,}061 tokens for Sections 3 to 7 and passes through the model on up to 21{,}842 tokens for
+Section 8; they are labelled as such.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+
+FlashAttention~\cite{flash} observed that attention on a GPU is limited by traffic between a slow
+and a fast memory, reordered the computation so that every block is loaded once, and bounded the
+traffic from below; Saha and Ye~\cite{sahaye} made the analysis tight in the red--blue pebble
+game of Hong and Kung~\cite{hk}. This note does the same for a different computation: a
+mixture-of-experts model whose experts are on an SSD.
+
+The setting is concrete. In the model we measured, a token passes $L=40$ layers, each layer has
+$E=256$ experts of about $1.4$~MB, and the layer's router picks $k=8$ of them. A token therefore
+uses $320$ of $10{,}240$ experts, $0.46$~GB (an expert is $1.38$ or $1.51$~MB by layer, $1.44$
+on average), and the SSD delivers $4.3$~GB per second at any queue depth. Reading is limited by bytes, not by latency, so the number of experts fetched is
+the cost.
+
+What is proved here is modest and exact. For known text the problem is solved
+(Theorems~\ref{thm:read} and~\ref{thm:tile}). For generation the order of evaluation is forced
+(Lemma~\ref{lem:forced}), which turns the problem into paging, and a counting bound
+(Theorem~\ref{thm:area}) fixes the floor to within about a tenth on our trace. The difference between
+the usual rule and the floor is explained by one distribution
+(Proposition~\ref{prop:thresholds}, Theorem~\ref{thm:pareto}). Section~\ref{sec:guess} treats
+guessing. Section~\ref{sec:data} gives the measurements, Section~\ref{sec:rd} the trade of reads
+against quality, which is where we place the target, and Section~\ref{sec:open} what is open.
+
+What is not claimed: nothing here makes freely generated text cheap. The floor of
+Theorem~\ref{thm:area} is a floor for every exact method that evaluates positions with their
+true inputs, and Theorem~\ref{thm:oracle} says that escaping it by guessing is a property of the
+model's predictability, not of an algorithm.
+
+\section{The model}\label{sec:model}
+
+\subsection{The computation}
+There are $T$ \emph{positions} $t=1,\dots,T$ and $L$ \emph{layers} $\ell=1,\dots,L$. Each layer
+has $E$ \emph{experts}; the pairs $(\ell,e)$, $e\in[E]$, are the \emph{items}, $LE$ in all. The
+\emph{cell} $(t,\ell)$ consists of
+\begin{itemize}[leftmargin=2em]
+\item a mixing step $\mix(t,\ell)$, which uses only weights held in fast memory, and which
+determines a set $B(t,\ell)$ of $k$ experts of layer $\ell$;
+\item $k$ applications $\app(t,\ell,e)$, $e\in B(t,\ell)$, each of which needs item $(\ell,e)$
+in fast memory, in any order;
+\end{itemize}
+after which the cell's output $\out(t,\ell)$ exists. The dependencies are
+\begin{itemize}[leftmargin=2em]
+\item[(D1)] $\mix(t,\ell)$ needs $\out(t,\ell-1)$ for $\ell\ge2$;
+\item[(D2)] $\mix(t,\ell)$ needs $\mix(t-1,\ell)$ for $t\ge2$;
+\item[(D3)] $\app(t,\ell,e)$ needs $\mix(t,\ell)$.
+\end{itemize}
+(D2) is the layer's state: a recurrent layer advances its state position by position, and an
+attention layer needs the keys of the earlier positions. In a real model the output of the
+experts is a weighted sum $\sum_{e\in B}w_e\,f_e(x)$ of functions of the same input, which is
+why the applications are independent of one another and may be made one at a time.
+
+We consider two modes. In \emph{reading} the tokens are given (a prompt) and (D1)--(D3) are all
+the constraints. In \emph{generation} the token at position $t+1$ is computed from the last
+layer at position $t$:
+\begin{itemize}[leftmargin=2em]
+\item[(D4)] $\mix(t+1,1)$ needs $\out(t,L)$.
+\end{itemize}
+
+\subsection{Schedules and cost}
+A \emph{schedule} is a sequence of operations, each a $\mix$, an $\app$, a \emph{fetch} of an item
+into fast memory or an \emph{eviction} of one, such that every $\mix$ and $\app$ occurs exactly
+once and after what it needs, an $\app$ occurs while its item is in fast memory, and fast memory
+never holds more than $C$ items. Fast memory is empty at the start. The cost $Q$ of a schedule is
+its number of fetches. Items are never written, so there is no cost of eviction.
+
+Every operation of the computation occurs once: this is the one-shot pebble game. Recomputing a
+cell would need its experts again, so it cannot save fetches by itself; we do not study schedules
+that recompute.
+
+A position is \emph{started} once $\mix(t,1)$ has occurred and \emph{finished} once $\out(t,L)$
+exists; by (D2) the started positions are always $1,\dots,s$ for some $s$. A position that is
+started and not finished is \emph{in flight} and holds a bounded number of activation vectors.
+The \emph{activation memory} of a schedule is the largest number of positions in flight at any
+moment.
+
+\begin{remark}\label{rem:bundle}
+An implementation that gathers a cell's $k$ experts in one kernel needs them in fast memory
+together, a stronger requirement than ours. Every lower bound below holds for it as well, and
+the upper bounds that use the rule LRU hold for it when $C\ge k$ (Proposition~\ref{prop:lru}).
+\end{remark}
+
+\subsection{Time}
+Time is considered only for generation, where cells are evaluated one after another. Let a cell
+whose items are all in memory take time $\tau$ and a fetch occupy the one read channel for time
+$\varphi$; let $\lambda$ be the extra delay of a fetch that starts on an idle channel.
+
+\begin{lemma}\label{lem:time}
+A schedule with $Q$ fetches over $N$ cells evaluated one after another takes time at least
+$\max(N\tau,\,Q\varphi)$. If $C\ge k$ and every cell, when it is reached, issues the fetches of
+its missing items as one queue and waits for them, the time is at most
+$N\tau+Q\varphi+R\lambda$, where $R$ is the number of cells with a fetch.
+\end{lemma}
+
+\begin{proof}
+The cells are evaluated one after another and the channel carries one fetch at a time, which
+gives the lower bound. In the other case no two of the three activities overlap, and the
+channel is idle only at the start of a cell's queue.
+\end{proof}
+
+So a rule that only counts fetches is within the factor $2+\lambda/\max(\tau,\varphi)$ of the
+truth in time (about $2.4$ with the constants of Section~\ref{sec:data}), and the factor is how
+much of the reading overlaps the computing.
+
+\section{Reading known text}\label{sec:read}
+
+For a set $P$ of positions let $U_\ell(P)=\bigcup_{t\in P}B(t,\ell)$ and
+\[
+u(P)=\sum_{\ell=1}^{L}|U_\ell(P)|,\qquad u'(P)=\sum_{\ell=1}^{L-1}|U_\ell(P)| .
+\]
+
+\begin{theorem}[a layer at a time]\label{thm:read}
+In reading, every schedule makes at least $u([T])$ fetches, and for every $C\ge1$ there is a
+schedule with exactly $u([T])$ fetches and activation memory $T$.
+\end{theorem}
+
+\begin{proof}
+Every item of $\bigcup_\ell U_\ell([T])$ is needed by some application and fast memory is
+empty at the start. Conversely, for $\ell=1,\dots,L$ in turn: make $\mix(t,\ell)$ for
+$t=1,\dots,T$, which is allowed by (D1) because layer $\ell-1$ is complete and by (D2) because
+of the order; then for each $e\in U_\ell([T])$ fetch $(\ell,e)$, make $\app(t,\ell,e)$ for every
+$t$ with $e\in B(t,\ell)$, and evict it. Fast memory holds one item at a time.
+\end{proof}
+
+The schedule keeps all $T$ positions in flight. With less activation memory the text must be
+cut into blocks, and each block pays for its own experts. Let $b_i=\{iA+1,\dots,(i+1)A\}\cap[T]$
+for $i\ge0$.
+
+\begin{theorem}[blocks]\label{thm:tile}
+In reading, every schedule with activation memory at most $A$ and room for $C$ items makes at
+least
+\[
+\frac12\sum_{i\ge0}\bigl(u'(b_i)-C\bigr)^{+}
+\]
+fetches, and for every $C\ge1$ there is such a schedule with at most $\sum_{i\ge0}u(b_i)$.
+\end{theorem}
+
+\begin{proof}
+\emph{Upper bound.} Apply the schedule of Theorem~\ref{thm:read} to $b_0$, then to $b_1$, and so
+on. When block $b_i$ begins, the earlier positions are finished, so (D1) and (D2) hold, and at
+most $A$ positions are in flight.
+
+\emph{Lower bound.} Write $c(t)$ for the number of layers $\ell$ such that $\out(t,\ell)$ exists.
+If $c(t)\ge\ell\ge1$ then $\mix(t,\ell)$ has occurred, hence by (D2) $\mix(t',\ell)$ for every
+$t'<t$, hence by (D1) $\out(t',\ell-1)$ exists: $c(t')\ge\ell-1$ for all $t'<t$.
+
+Fix $j\ge0$ with $2jA<T$. Let $\sigma_1$ be the moment just before position $2jA+1$ is started
+and $\sigma_2$ the moment just before position $2(j+1)A+1$ is started, or the end of the schedule
+if there is no such position. At $\sigma_1$ no position of $b_{2j}$ is started. At $\sigma_2$, in
+the first case, $2(j+1)A$ positions are started and at most $A$ are in flight, so at least
+$(2j+1)A$ are finished; they are among $1,\dots,2(j+1)A$, so the largest finished position $m$
+satisfies $m\ge(2j+1)A$. By the first paragraph $c(t')\ge L-1$ for every $t'<m$, and $c(m)=L$;
+so every position of $b_{2j}$ has its layers $1,\dots,L-1$ complete. In the second case every
+position is finished. Either way all applications $\app(t,\ell,e)$ with $t\in b_{2j}$ and
+$\ell\le L-1$ occur between $\sigma_1$ and $\sigma_2$. They need $u'(b_{2j})$ distinct items, of
+which at most $C$ are in fast memory at $\sigma_1$, so at least $(u'(b_{2j})-C)^{+}$ fetches
+occur between $\sigma_1$ and $\sigma_2$. The intervals for different $j$ do not overlap, so
+$Q\ge\sum_{j}(u'(b_{2j})-C)^{+}$.
+
+The same argument with $\sigma_1$ just before position $(2j+1)A+1$ is started and $\sigma_2$
+just before position $(2j+3)A+1$ is started gives $Q\ge\sum_j(u'(b_{2j+1})-C)^{+}$. The larger
+of the two sums is at least half their total.
+\end{proof}
+
+\begin{remark}
+(i) $u$ is subadditive, $u(P\cup P')\le u(P)+u(P')$, so the cost $\sum_iu(b_i)$ of the block
+schedule does not increase when $A$ is replaced by a multiple of $A$. It is not monotone in $A$
+in general (on our data it rises slightly from $A=54$ to $A=55$); the optimum over schedules is.
+What the block schedule pays beyond $u([T])$ is the experts that several blocks use.
+(ii) The two bounds differ by the factor $2\sum u(b_i)/\sum(u'(b_i)-C)^{+}$, which is close to
+$2L/(L-1)$ when $C$ is small next to $u'(b_i)$; Table~\ref{tab:read} gives it on data. The
+factor $\frac12$ cannot be removed: there are instances with optimum $21$ for which the sum
+without it is $22$.
+(iii) When $C\ge u'(b_i)$ for every $i$ the lower bound is empty, and the bound $u([T])$ of
+Theorem~\ref{thm:read} is the one that remains; a cache that holds a block's experts carries
+them to the next block.
+\end{remark}
+
+\section{Generation}\label{sec:gen}
+
+\begin{lemma}[the order is forced]\label{lem:forced}
+In generation, in every schedule, all operations of position $t$ occur before all operations of
+position $t+1$, and within a position the layers occur in increasing order.
+\end{lemma}
+
+\begin{proof}
+Every operation of position $t+1$ needs $\mix(t+1,1)$, directly or through (D1) and (D3), and
+$\mix(t+1,1)$ needs $\out(t,L)$ by (D4), which exists only after every operation of position
+$t$. Within a position, (D1) and (D3) order the layers.
+\end{proof}
+
+So in generation a schedule may choose only the order of the $k$ applications inside a cell and
+what to evict. Number the cells $n=1,\dots,N$, $N=TL$, in the forced order. For an item $x$
+used in cells $n_1<n_2<\dots<n_r$ the numbers $g_i=n_{i+1}-n_i$ are its \emph{gaps}. Let $F$ be
+the number of items used at least once, $G$ the total number of gaps, and for $S\ge0$ let
+$K(S)$ be the largest number of gaps whose lengths sum to at most $S$, that is, the number of
+shortest gaps that fit in $S$.
+
+\begin{theorem}[the floor]\label{thm:area}
+In generation every schedule with room for $C$ items makes at least
+\[
+F+G-K(CN)
+\]
+fetches.
+\end{theorem}
+
+\begin{proof}
+Call a gap $(n_i,n_{i+1})$ of an item $x$ \emph{kept} if $x$ is in fast memory at every moment
+between its application in cell $n_i$ and its application in cell $n_{i+1}$. If a gap is not
+kept, $x$ is fetched between those two applications; these fetches are different for different
+gaps, and different from the first fetch of each of the $F$ items. Hence
+$Q\ge F+G-(\text{number of kept gaps})$.
+
+For $n=2,\dots,N$ let $\theta_n$ be the moment just before the first application of cell $n$. By
+Lemma~\ref{lem:forced} every application of an earlier cell precedes $\theta_n$ and every
+application of cell $n$ follows it. So during a kept gap $(n_i,n_{i+1})$ the item $x$ is in fast
+memory at the $g_i$ moments $\theta_{n_i+1},\dots,\theta_{n_{i+1}}$. Two kept gaps of the same
+item cover disjoint sets of moments, and at each moment at most $C$ items are present. Summing
+over the moments, the lengths of the kept gaps add up to at most $C(N-1)$. So the number of kept
+gaps is at most $K(CN)$.
+\end{proof}
+
+In a layered model every gap is a multiple of $L$; writing gaps in tokens, $\gamma=g/L$, the
+kept gaps satisfy $\sum\gamma\le CT$.
+
+For the upper side, LRU needs nothing but the past: at each cell it first applies the items of
+the cell that are in memory, then fetches and applies the others one by one, evicting for each
+the item applied longest ago.
+
+\begin{proposition}\label{prop:lru}
+Let $C\ge k$. LRU never evicts an item of the cell being evaluated, so it is also a rule for
+implementations that need a cell's experts together. For every $h\ge1$ with $h+k-1\le C$ its
+number of fetches is at most
+\[
+\frac{C}{C-h-k+2}\;Q^{*}_{h}+C ,
+\]
+where $Q^{*}_h$ is the least number of fetches of any schedule with room for $h$ items.
+\end{proposition}
+
+\begin{proof}
+When LRU fetches an item of a cell, the items of the cell that are in memory have all been
+applied in this cell, so they are the most recently used ones, and there are at most
+$k-1\le C-1$ of them; the item applied longest ago is not among them.
+
+Let $\rho$ be the sequence of applications in the order in which LRU makes them; LRU with room
+for $C$ is ordinary LRU paging on $\rho$. Take a schedule with $Q^{*}_h$ fetches and room for
+$h$; its applications may come in another order inside each cell. Give it $k-1$ further places
+and let it keep every item it has applied in the current cell until the cell is complete, in
+those places if it would have evicted the item. This costs no fetch, and now all $k$ items of a
+cell are in memory together when the cell completes, so the same fetches and evictions serve the
+cell's applications in the order of $\rho$. Hence ordinary paging on $\rho$ with room for
+$h'=h+k-1$ needs at most $Q^{*}_h$ fetches, and by Sleator and Tarjan~\cite{st} LRU with room for
+$C\ge h'$ makes at most $\frac{C}{C-h'+1}$ times as many, up to an additive term at most $C$.
+\end{proof}
+
+\begin{corollary}\label{cor:time}
+In generation, with room for $C$ items, every schedule takes time at least
+$\max\bigl(N\tau,\ \varphi\,(F+G-K(CN))\bigr)$.
+\end{corollary}
+
+\section{What foresight is worth}\label{sec:foresight}
+
+Theorem~\ref{thm:area} keeps the shortest gaps, which requires knowing each gap when it begins.
+A rule without foresight must decide how long to hold an expert before knowing when it returns.
+The following averaged model makes the comparison exact.
+
+\begin{definition}[averaged model]\label{def:avg}
+A use of an expert is followed by a gap $\gamma>0$ with distribution function $1-S$,
+$S(x)=\PP(\gamma>x)$. A \emph{rule} assigns to each use a holding time $H\in[0,\infty]$; the
+expert stays in memory for time $\min(\gamma,H)$ and the next use is a \emph{miss} if
+$\gamma>H$. Its \emph{occupancy} is $\EE\min(\gamma,H)$ and its \emph{miss rate}
+$\PP(\gamma>H)$. A rule is \emph{blind} if $H$ is independent of $\gamma$, and
+\emph{foresighted} if $H$ may depend on $\gamma$.
+\end{definition}
+
+Occupancy is memory averaged over time in place of a capacity that holds at every moment. For
+foresighted rules this is the relaxation already used in Theorem~\ref{thm:area}. For blind
+rules it is an assumption, compared with a simulation of LRU in Section~\ref{sec:data}.
+
+Let $o(h)=\int_0^hS(x)\,dx$ and $m(h)=S(h)$ be the occupancy and miss rate of the constant
+holding time $h$, and $r(x)=-S'(x)/S(x)$ the hazard rate where $S$ is differentiable.
+
+\begin{proposition}[thresholds]\label{prop:thresholds}
+\begin{enumerate}[label=\textup{(\alph*)},leftmargin=2em]
+\item Among foresighted rules with occupancy at most $c$, the miss rate is least for the rule
+that holds exactly the gaps $\gamma\le\theta$ (and a fraction of those equal to $\theta$), with
+$\EE[\gamma;\gamma\le\theta]=c$; if $c\ge\EE\gamma$ it holds every gap.
+\item Let $a\ge0$ and let $S$ be positive and differentiable on $(a,\infty)$ with nonincreasing
+hazard rate there. Then among blind rules with $H\ge a$ and occupancy at most $c$, where $o(a)\le c<o(\infty)$, the
+miss rate is least for the constant holding time $h\ge a$ with $o(h)=c$.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(a) A foresighted rule has no reason to hold an expert for part of a gap, so it is a choice of
+which gaps to hold; holding a gap $\gamma$ costs occupancy $\gamma$ and saves one miss, and the
+best ratio is that of the shortest gaps.
+
+(b) Such a rule is a probability measure $\mu$ on holding times in $[a,\infty]$, with occupancy
+$\int o\,d\mu$ and miss rate $\int m\,d\mu$, a point of the convex hull of the curve
+$\{(o(h),m(h)):h\ge a\}$. Along the curve $dm/do=S'(h)/S(h)=-r(h)$, which is nondecreasing in
+$h$, hence in $o$, when $r$ is nonincreasing. So on the curve $m$ is a convex nonincreasing
+function of $o$, and by Jensen's inequality no point of the hull with first coordinate at most
+$c$ lies below $m(h)$, $o(h)=c$.
+\end{proof}
+
+Without the restriction $H\ge a$ the best blind rule is the lower convex hull of the whole curve
+and may mix two holding times; this happens when short holding times are useless, as in the next
+theorem, where no gap is shorter than one.
+
+A constant holding time is what LRU does in effect: an expert is evicted when its age exceeds
+that of the oldest one kept. Part (b) therefore says that when hazard rates decrease, which is
+the case of heavy tails, no blind rule beats it. If something is known at the
+time of use and every conditional hazard rate is nonincreasing, the same proof applies
+conditionally: the best rule holds an expert while the conditional hazard rate of its gap
+exceeds a common price.
+
+\begin{definition}
+The \emph{price of foresight} at occupancy $c$ is the ratio of the least miss rate of a blind
+rule to the least miss rate of a foresighted rule, both with occupancy at most $c$.
+\end{definition}
+
+\begin{theorem}[power-law gaps]\label{thm:pareto}
+Let $S(x)=x^{-\alpha}$ for $x\ge1$ and $S(x)=1$ for $x<1$, with $\alpha>0$, and put
+\[
+\pi(\alpha)=\alpha^{\alpha/(\alpha-1)}\quad(\alpha\ne1),\qquad \pi(1)=e .
+\]
+\begin{enumerate}[label=\textup{(\alph*)},leftmargin=2em]
+\item For every $h\ge1$, the constant holding time $h$ misses exactly $\pi(\alpha)$ times as
+often as the best foresighted rule of the same occupancy.
+\item Among blind rules that hold every expert for time at least $1$, the constant holding time
+is the best; so for these rules the price of foresight is $\pi(\alpha)$ at every occupancy
+$c\ge1$ that a constant holding time attains. For all blind rules it is at most $\pi(\alpha)$.
+\item $\pi$ is increasing, $\pi(\alpha)\to1$ as $\alpha\to0$, and $\pi(\alpha)<e$ exactly when
+$\alpha<1$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(b) follows from (a) and Proposition~\ref{prop:thresholds}(b) with $a=1$, since the hazard rate
+$\alpha/x$ decreases on $(1,\infty)$; the last sentence of (b) holds because the constant
+holding time is itself a blind rule. For (a), by Proposition~\ref{prop:thresholds}(a) the best
+foresighted rule is a threshold $\theta$. For $\alpha\ne1$ and $h,\theta\ge1$,
+\[
+o(h)=1+\frac{h^{1-\alpha}-1}{1-\alpha},\qquad
+\EE[\gamma;\gamma\le\theta]=\int_1^\theta x\,\alpha x^{-\alpha-1}dx=\frac{\alpha(\theta^{1-\alpha}-1)}{1-\alpha}.
+\]
+Equating them and multiplying by $1-\alpha$ gives $h^{1-\alpha}-\alpha=\alpha\theta^{1-\alpha}-\alpha$,
+that is $\theta=h\,\alpha^{1/(\alpha-1)}$, and the ratio of miss rates is
+$S(h)/S(\theta)=(\theta/h)^{\alpha}=\alpha^{\alpha/(\alpha-1)}$. For $\alpha=1$,
+$o(h)=1+\ln h$ and $\EE[\gamma;\gamma\le\theta]=\ln\theta$, so $\theta=eh$ and the ratio is $e$.
+(c) $\ln\pi=\alpha\ln\alpha/(\alpha-1)$ has derivative
+$(\alpha-1-\ln\alpha)/(\alpha-1)^2\ge0$ and tends to $0$ at $0$ and to $1$ at $1$.
+\end{proof}
+
+So with heavy-tailed gaps, $\alpha<1$, a rule that knew the future would miss between one and
+$e$ times less often than a constant holding time, whatever the size of the memory; the lighter
+the tail, the more foresight is worth, without bound.
+
+\begin{remark}\label{rem:mix}
+The restriction in (b) matters at small occupancies. A blind rule may drop some experts at once
+and hold the others for a time $h^{*}$, and this beats every constant holding time of occupancy
+below $o(h^{*})$, where $h^{*}$ is the point at which the line from $(0,1)$ touches the curve;
+for $\alpha\le1$, $h^{*}$ is about $3$ and $o(h^{*})$ between $2.2$ and $2.6$. Above $o(h^{*})$
+the constant holding time is the best blind rule of all.
+\end{remark} For exponential gaps, for instance, $o(h)=1-e^{-h}$, and at occupancy
+$1-\varepsilon$ the blind miss rate is $\varepsilon$ while the foresighted one is of order
+$\varepsilon/\ln(1/\varepsilon)$.
+
+\section{Guessing}\label{sec:guess}
+
+Lemma~\ref{lem:forced} holds for schedules that evaluate each position with its true token. A
+method may instead evaluate positions with guessed tokens and keep what turns out right. One
+\emph{pass} takes the last confirmed token and $w-1$ guesses for the tokens after it, evaluates
+these $w$ rows a layer at a time as in Theorem~\ref{thm:read}, and confirms the model's output at
+the first row and at every further row whose guessed prefix was right. The output is the same as
+that of sequential decoding~\cite{santilli}.
+
+\begin{proposition}\label{prop:pass}
+If each guess is right independently with probability $p$, a pass of $w$ rows confirms
+$(1-p^{w})/(1-p)$ tokens in expectation. If it costs $\rho(w)$ fetches per row, the cost per
+confirmed token is
+\[
+\frac{w\,\rho(w)\,(1-p)}{1-p^{w}},
+\]
+which tends to $\rho(w)$ as $p\to1$.
+\end{proposition}
+
+\begin{proof}
+The number confirmed is one plus the number of leading right guesses among $w-1$, of
+expectation $\sum_{j=0}^{w-1}p^{j}$; over many passes the cost per confirmed token is the ratio
+of the two expectations. This is the count of speculative decoding~\cite{leviathan}.
+Table~\ref{tab:spec} evaluates it with measured costs.
+\end{proof}
+
+The next statement says that $p$ cannot be supplied by an algorithm. It is the elementary case of
+the sequentiality of iterated hashing~\cite{cp}.
+
+\begin{theorem}\label{thm:oracle}
+Let $\Phi$ be a uniformly random function from the finite sequences over $[V]$ to $[V]$, and let
+$a_1=\Phi(\,)$, $a_{j+1}=\Phi(a_1,\dots,a_j)$. An algorithm proceeds in passes; in each pass it
+names at most $B$ sequences, as a function of the answers of earlier passes only, and receives
+$\Phi$ on them. Say $a_j$ is \emph{determined} once $\Phi$ has been asked on
+$(a_1,\dots,a_i)$ for every $i<j$. After $R$ passes the expected number of determined tokens is
+at most $R\,(1+B/V)$.
+\end{theorem}
+
+\begin{proof}
+Call a query $(q_1,\dots,q_m)$, $m\ge1$, made in pass $r$ \emph{lucky} if it equals
+$(a_1,\dots,a_m)$ and $a_m$ was not determined after pass $r-1$.
+
+Let $D$ be the number of determined tokens after $R$ passes, and for $0\le m<D$ let $r(m)$ be
+the pass in which $(a_1,\dots,a_m)$ was first asked and $M(m)=\max_{i\le m}r(i)$, the pass after
+which $a_{m+1}$ is determined. If the query of length $m\ge1$ is not lucky, $a_m$ was determined
+before pass $r(m)$, that is $M(m-1)<r(m)$, so $M(m)\ge M(m-1)+1$. Since $M(0)\ge1$ and
+$M(D-1)\le R$, at most $R-1$ of the lengths $1,\dots,D-1$ are not lucky, and $D\le R+X$ with
+$X$ the number of lucky queries.
+
+Consider a query $q$ of pass $r$ and condition on everything seen in passes before $r$. Let $j$
+be the number of tokens determined then. The sequence $(a_1,\dots,a_j)$ has not been asked, so
+$a_{j+1}=\Phi(a_1,\dots,a_j)$ is uniform on $[V]$ and independent of what was seen, hence of
+$q$. If $q$ is lucky its length is at least $j+1$ and $q_{j+1}=a_{j+1}$, which has probability
+at most $1/V$. There are at most $RB$ queries, so $\EE X\le RB/V$.
+\end{proof}
+
+With a vocabulary of $V=248{,}320$ tokens the bound is one token per pass for every practical
+$B$. More than one token per pass is therefore a statement about the model: that something
+cheaper than the model predicts it. Table~\ref{tab:guess} lists what we measured.
+
+\begin{remark}[dense models are different]\label{rem:dense}
+For a dense model a pass reads all weights whatever the number of rows, so wide trees of guesses
+cost almost nothing extra and large gains are reported for dense models with offloaded weights.
+For a mixture of experts each row brings its own experts. In our model a pass that touched every
+expert would read $14.8$~GB against $0.25$~GB for one token in the forced order with a small
+cache, and would have to confirm $59$ tokens to pay. The sparsity of the model has already
+taken the saving.
+\end{remark}
+
+\section{Measurements}\label{sec:data}
+
+All numbers in this section are from one computer (Apple M4 Pro, 24~GB, internal SSD) and one
+trace: the router choices of Qwen4-35B-A3B in a 3-bit build ($L=40$, $E=256$, $k=8$) on
+$8{,}061$ tokens of ten texts read with their true tokens (a licence, a manual page, Python, C,
+JSON, Markdown, and four chat exchanges). The rows marked simulated apply a rule to that trace.
+Nothing here was run end to end from the SSD. The trace stores the routers' scores in 16-bit
+floats, and in about a third of the cells the eighth and ninth scores are equal; we take the
+eight largest as NumPy orders them, which may differ from the model's own choice in one expert of
+such a cell. Recomputing with another tie rule moves the entries below by at most $0.2$.
+
+\emph{Constants.} An expert is $1.38$~MB in most layers; a fetch of one takes $\varphi=0.34$~ms; a cell takes
+$\tau=0.325$~ms with everything in memory; $\lambda\approx0.15$~ms. So $\varphi/\tau\approx1$:
+the channel brings one expert in the time of one cell, and a cell uses eight.
+
+\begin{table}[h]
+\caption{Reading. Expert fetches per token for blocks of $A$ positions, six texts of $1{,}024$
+tokens. Upper bound and lower bound of Theorem~\ref{thm:tile}; token order with LRU for
+comparison (simulated). Theorem~\ref{thm:read} adds the lower bound $7.5$ for every $A$, which
+is the larger one at $A=512$ and makes the factor there $1.74$.}\label{tab:read}
+\begin{tabular}{rrrrr}
+\toprule
+$A$ & blocks, any $C\ge1$ & lower bound, $C=1$ & lower bound, $C=256$ & factor at $C=256$\\
+\midrule
+16 & 117.7 & 56.9 & 48.9 & 2.41\\
+64 & 57.0 & 27.6 & 25.6 & 2.23\\
+256 & 22.1 & 10.7 & 10.2 & 2.16\\
+512 & 13.1 & 6.4 & 6.1 & 2.14\\
+1{,}024 & 7.5 & & & \\
+\midrule
+\multicolumn{5}{l}{token order with LRU: 320 at $C=256$, 174 at $C=512$, 114 at $C=1{,}024$, 61 at $C=2{,}048$}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{Generation order. Fetches per token; the trace has $F=10{,}104$ and
+$G=2{,}569{,}416$. The floor is Theorem~\ref{thm:area}; the next two columns are simulated
+rules with a hard capacity, on the applications in a fixed order inside each cell; the last is
+the best blind rule of the averaged model for the trace's gaps (the lower convex hull over
+whole-token holding times, an expert's last use held like any other).}\label{tab:gen}
+\begin{tabular}{rrrrrr}
+\toprule
+$C$ & share of experts & floor & furthest next use & LRU & best blind rule\\
+\midrule
+512 & 5\% & 91.0 & 96.8 & 170.0 & 153.7\\
+1{,}024 & 10\% & 54.3 & 58.0 & 111.2 & 106.6\\
+2{,}048 & 20\% & 25.1 & 27.4 & 59.1 & 57.8\\
+3{,}072 & 30\% & 12.9 & 14.4 & 33.0 & 31.7\\
+4{,}096 & 40\% & 7.4 & 8.3 & 18.0 & 17.5\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:gen} shows three things. The floor is 6 to 11\% below the rule of evicting the
+furthest next use, which for a fixed order inside cells is the best eviction; a free order can
+only lower that column, and on the trace it moves it by less than $0.01$. The averaged model's
+best blind rule is 2 to 10\% below simulated LRU. The trace's hazard rate is not monotone (one
+text repeats with a period of 58 tokens), but the hull differs from mixing two neighbouring
+whole-token holding times by less than $0.1$ fetches per token. And the ratio of the last column
+to the floor, $1.69$, $1.96$, $2.30$, $2.45$, $2.37$, is of the size Theorem~\ref{thm:pareto}
+gives for the exponents the trace has (the smallest cache lies in the range of
+Remark~\ref{rem:mix}):
+\begin{center}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+gap $x$ (tokens) & 1 & 2 & 4 & 8 & 16 & 32 & 64 & 128 & 256 & 512\\
+\midrule
+$\PP(\gamma>x)$ & .581 & .480 & .384 & .285 & .197 & .121 & .066 & .037 & .020 & .009\\
+exponent from $x$ to $2x$ & .27 & .32 & .43 & .53 & .71 & .87 & .84 & .90 & 1.09 & 1.31\\
+\bottomrule
+\end{tabular}
+\end{center}
+with $\pi(0.3)=1.67$, $\pi(0.5)=2$, $\pi(0.7)=2.30$, $\pi(0.9)=2.58$. The gaps are not a power
+law, so this is an explanation of the size of the ratio and not a fit.
+
+\begin{table}[h]
+\caption{Guessing. Cost per confirmed token by Proposition~\ref{prop:pass} with the measured
+$\rho(w)=320$, $199$, $155$, $116$, $56$, $22.3$, $7.5$ for $w=1$, $4$, $8$, $16$, $64$, $256$,
+$1{,}024$ and no cache, at the best $w$. Here $\rho$ is from all ten texts, incomplete blocks
+dropped, except $w=1{,}024$, which only the six long texts allow.}\label{tab:spec}
+\begin{tabular}{rrrl}
+\toprule
+$p$ & best $w$ & fetches per token & against 174 (token order, LRU, $C=512$)\\
+\midrule
+0.8 & 4 & 270 & worse\\
+0.9 & 8 & 216 & worse\\
+0.95 & 16 & 166 & equal\\
+0.99 & 256 & 62 & 2.8 times fewer\\
+0.999 & 1{,}024 & 12 & 15 times fewer\\
+1 & 1{,}024 & 7.5 & 23 times fewer\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\caption{Guessers on this model. The first two rows and the copy row were measured for this
+note; the draft head was measured earlier on the same computer.}\label{tab:guess}
+\begin{tabular}{p{0.47\textwidth}p{0.42\textwidth}}
+\toprule
+guess from & result\\
+\midrule
+nothing: iterate from a blank window of 48 tokens, six prompts & 1.0 to 1.3 tokens per pass\\
+the output layer applied after layer 20, 30, 38, 39 of 40 & agrees with the model 2\%, 10\%, 66\%, 79\% of the time\\
+the model's trained draft head & 2.3 (prose) to 3.1 (code) tokens per pass\\
+text copied from the prompt, one case & 48 of 48 in one pass\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Reads against quality: the target}\label{sec:rd}
+
+Sections~\ref{sec:gen} and~\ref{sec:foresight} fix what exact generation costs. The cost falls
+further only if the computation changes. The change studied here keeps the weights and lets the
+choice of experts depend on what is in memory.
+
+\subsection{Soft schedules and the function to be found}
+
+At a cell the router gives every expert $e$ of the layer a probability $g_e$; the exact model
+applies the $k$ most probable, with weights $w_e=g_e/\sum g_{e'}$, the sum over those $k$.
+
+\begin{definition}[soft schedule]
+A \emph{soft schedule} is a schedule in the sense of Section~\ref{sec:model}, in the order of
+generation, except that each cell applies any set of at most $k$ experts of its layer, each at
+most once, with nonnegative weights that are functions of the router's probabilities at the
+cell; these probabilities are computed from the states the schedule itself has produced. It is
+\emph{replacing} if it applies $k$ experts with their probabilities renormalised over the set,
+and \emph{skipping} if it applies a subset of the exact model's $k$ experts with the exact
+weights. It is \emph{non-anticipating} if what it does at a cell depends only on the tokens and
+states up to that cell; otherwise it has \emph{foresight}.
+\end{definition}
+
+\begin{definition}[I/O rate--distortion function]\label{def:rd}
+Fix a distribution of texts, read with their true tokens, memory being empty at the start of
+each text. For a soft schedule let $\Delta$ be the expected total increase of its log-loss over
+that of the exact model, divided by the expected number of tokens, and $\bar Q$ its expected
+number of fetches divided by the expected number of tokens. For $\delta\ge0$ let $R_C(\delta)$ be
+the infimum of $\bar Q$ over non-anticipating soft schedules with room for $C$ items and
+$\Delta\le\delta$, and $\bar R_C(\delta)$ the same infimum over all soft schedules.
+\end{definition}
+
+\begin{proposition}\label{prop:rd}
+\begin{enumerate}[label=\textup{(\alph*)},leftmargin=2em]
+\item $R_C$ and $\bar R_C$ are nonincreasing in $\delta$ and in $C$, and $\bar R_C\le R_C$.
+$R_C(0)$ is at most the fetches of exact generation with LRU and $\bar R_C(0)$ at most the exact
+optimum, which is at least the floor of Theorem~\ref{thm:area}.
+\item If the schedule may be drawn at random, independently of the text, the two functions so
+defined are convex in $\delta$; they are the lower convex envelopes of $R_C$ and $\bar R_C$.
+\item \emph{(the myopic rule)} Let $g$ be the router's probabilities at a cell, $Z$ the experts
+of its layer in memory when the cell is reached, and $\beta>0$. Among all sets $B$ of $k$
+experts, a set of the $k$ largest values of $\log g_e+\beta\,[e\in Z]$ minimises
+\[
+\#(B\setminus Z)\;+\;\frac1\beta\Bigl(\max_{|B'|=k}\sum_{e\in B'}\log g_e-\sum_{e\in B}\log g_e\Bigr),
+\]
+the least number of fetches the cell needs plus $1/\beta$ times its regret in log-probability.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(a) More room, a larger allowance and foresight only add schedules; exact generation with LRU
+is a non-anticipating soft schedule with $\Delta=0$, and an optimal exact schedule a soft
+schedule with $\Delta=0$. (b) $\Delta$ and $\bar Q$ are ratios of expectations over texts with
+the same denominator; drawing one schedule with probability $q$ and another otherwise gives the
+corresponding mixture of both. (c) $\#(B\setminus Z)=k-|B\cap Z|$, so the expression is a
+constant minus $\frac1\beta\sum_{e\in B}(\log g_e+\beta[e\in Z])$.
+\end{proof}
+
+Two cautions. A schedule with $\Delta\le0$ need not be exact, so $R_C(0)$ may lie below the cost
+of exact generation. And the regret of (c) is a surrogate: it is not the $\Delta$ of
+Definition~\ref{def:rd}.
+
+\subsection{One rule's curve}
+
+The rule of Proposition~\ref{prop:rd}(c) with LRU eviction is one line of code: add $\beta$ to
+the scores of the experts in memory. It is the training-free cache-aware routing
+of~\cite{skliar}, read here as the one-step-optimal rule of a Lagrangian. It is replacing and
+non-anticipating, so Table~\ref{tab:rd} is an upper bound for $R_C$.
+
+\begin{table}[h]
+\caption{The rule of Proposition~\ref{prop:rd}(c) with LRU, 26 experts kept per layer (a tenth;
+a restriction of room for $1{,}040$). 44 texts read with their true tokens, 512 tokens each at
+most, 21{,}842 in all (source code, manual pages, documentation, four chat exchanges); every pass
+through the real model, a layer at a time. Fetches are per token and include the 320 of each
+text's first token. The log-loss column is the increase over the exact model's $1.301$ nats per
+token, with one standard error computed over the 44 texts. KL is the divergence of the exact
+output from the changed one; it and the next column leave out the first 16 positions of each
+text. Experts changed is per cell, of 8. The last column is $13$~ms of computing plus $0.34$~ms
+per fetch; it is computed, not run, and omits the delay $\lambda$ of Lemma~\ref{lem:time},
+which would lower it by about a tenth.}\label{tab:rd}
+\begin{tabular}{rrrrrrr}
+\toprule
+$\beta$ & fetches & log-loss & KL & same top token & changed & tokens/s\\
+\midrule
+0 & 108.2 & 0 & 0 & 100\% & 0 & 20\\
+0.25 & 59.6 & $+0.010\pm0.004$ & 0.087 & 91.4\% & 1.3 & 30\\
+0.5 & 34.0 & $+0.027\pm0.005$ & 0.142 & 89.3\% & 2.1 & 41\\
+0.75 & 20.2 & $+0.072\pm0.009$ & 0.215 & 86.6\% & 2.7 & 50\\
+1.0 & 12.0 & $+0.160\pm0.016$ & 0.337 & 82.5\% & 3.3 & 59\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three remarks on the table. The divergence from the exact output is several times the loss of
+quality: the changed model is a different predictor of nearly the same quality, not a noisy copy
+of the exact one. Small samples mislead: on five texts ($1{,}900$ tokens) the same rule at
+$\beta=0.25$ gave $+0.005$, $+0.007$ and $+0.045$ in three runs that differed only in how ties
+are broken. And the last column is $77$ with everything in memory. On five of the texts, with
+13 experts per layer the four biases give $100$, $64$, $41$, $26$ fetches, and with 51 they
+give $27$, $14$, $9$, $6$.
+
+\subsection{A missing expert cannot be replaced}
+
+\begin{lemma}\label{lem:orth}
+Let $f$ be the output of an expert on an input and $f_1,\dots,f_m$ the outputs of other experts on
+the same input, and let $\rho^2$ be the share of $\|f\|^2$ that lies in their span. Then
+$\|f-\sum_jc_jf_j\|\ge\sqrt{1-\rho^2}\,\|f\|$ for all coefficients. Consequently, if the exact
+routed output is $wf+\sum_jw_jf_j$ and a schedule produces $\sum_jc_jf_j$ in its place, the
+routed output is wrong by at least $w\sqrt{1-\rho^2}\,\|f\|$, whatever the $c_j$.
+\end{lemma}
+
+\begin{proof}
+The distance from $f$ to the span is $\sqrt{1-\rho^2}\,\|f\|$, and the error is
+$wf-\sum_j(c_j-w_j)f_j$.
+\end{proof}
+
+\emph{Measured} (three texts of 256 tokens, every third layer, the 32 most probable experts of
+each cell; means over positions). The cosine between the outputs of two of a cell's eight
+experts averages $0.022$ beyond the first layer and $0.16$ in the first. Regressed on the 24
+experts ranked 9 to 32, a chosen expert's output has $\rho^2$ between $0.012$ and $0.037$
+($0.04$ to $0.11$ in the first layer); regressed on all 31 others examined, the other seven
+chosen ones included, between $0.016$ and $0.074$ ($0.07$ to $0.37$ in the first layer). For
+scale, 24 or 31 random directions in dimension $2{,}048$ explain $0.012$ or $0.015$. The norms
+are not equal: the eighth expert's output has $0.63$ of the norm of the first. Giving the eighth
+expert's weight to the ninth changes the layer's routed output by $0.204$ of its norm, omitting
+the eighth by $0.145$; the ratio $1.41$ is that of orthogonal outputs of equal norm.
+
+So beyond the first layer the routed output cannot be repaired from other experts: an expert
+that is not read is absent from it. This is a statement about the routed output. The saving of
+soft schedules does not come from experts resembling one another; it comes from the network,
+which loses little when a sizeable part of every routed output is wrong.
+
+\subsection{Where the divergence sits}
+
+At the $39\%$ of positions where the exact model gives its top token probability at least $0.99$,
+the divergence is $0.003$, $0.007$, $0.017$, $0.058$ for the four biases of Table~\ref{tab:rd},
+between $1$ and $7\%$ of the total. The changed model's own output shows it: the positions where
+\emph{its} top probability is at least $0.99$ are $34$ to $39\%$ of all and carry $2$ to $5\%$ of the
+divergence; at least $0.9$, $52$ to $56\%$ of all and $13$ to $17\%$. So the changed model's
+confidence is a usable sign that its output agrees with the exact one, though not a proof (at
+$\beta=1$, one in a hundred of the positions where the exact model is that sure has a divergence
+above one nat), and the divergence sits at the positions where the model is unsure, half to two
+thirds of all here. This is the counterpart for free text of forced tokens under a grammar,
+which need no pass at all. A rule that re-reads where the pass is unsure was not run; since the
+unsure positions are so many, we expect little from it.
+
+\subsection{A floor for schedules that skip}
+
+Fix an instance: the cells in the order of generation and, for each, the exact model's $k$
+experts and weights. Give every use, an expert $e$ of a cell $n$, a penalty $p_{n,e}\ge0$. A
+skipping schedule for the instance applies a subset of each cell's experts; its penalty $P$ is
+the sum over the uses it skips. With $p_{n,e}=w_e^2/\sum_{e'}w_{e'}^2$, the weights of the cell,
+$P$ is the summed relative squared change of the routed outputs if experts' outputs are
+orthogonal of equal norm; we call it the \emph{energy} skipped. The outputs are orthogonal but
+not of equal norm, so the energy is a measure of what is skipped and not the measured change.
+
+For an item $x$ with uses $1,\dots,r$, penalties $p_1,\dots,p_r$ and gaps $g_1,\dots,g_{r-1}$ (in
+cells), and $\nu,\mu\ge0$, let
+\[
+a_1=1,\quad b_1=\mu p_1,\qquad
+a_i=\min\bigl(a_{i-1}+\min(\nu g_{i-1},1),\ b_{i-1}+1\bigr),\quad
+b_i=\min(a_{i-1},b_{i-1})+\mu p_i ,
+\]
+and $V_x(\nu,\mu)=\min(a_r,b_r)$.
+
+\begin{theorem}[floor with skipping]\label{thm:softfloor}
+Every skipping schedule for the instance with room for $C$ items satisfies, for all
+$\nu,\mu\ge0$,
+\[
+Q+\mu P\ \ge\ \sum_xV_x(\nu,\mu)-\nu\,C\,(N-1).
+\]
+\end{theorem}
+
+\begin{proof}
+Let $\theta_n$, $n\ge2$, be the moment just after $\mix(n)$; every application of an earlier cell
+precedes it and every application of cell $n$ follows it. If a schedule skips an expert that is
+in memory at some moment while its cell is evaluated, applying it there changes neither the
+fetches nor what is in memory, and does not raise the penalty; so assume the schedule skips only
+experts that are absent throughout their cell.
+
+Fix an item $x$ and say use $i$ is in state $a$ if $x$ is applied there and in state $b$ if it
+is skipped. Charge the schedule, for $x$: one for each fetch of $x$; $\mu p_i$ for each skipped
+use; and $\nu$ for each moment $\theta_n$ at which $x$ is in memory. The first use costs at
+least $1$ in state $a$ and $\mu p_1$ in state $b$. Between uses $i-1$ and $i$: from $a$ to $a$,
+either $x$ stays in memory throughout, which contains the $g_{i-1}$ moments between the two
+cells, or it is fetched again, so the charge is at least $\min(\nu g_{i-1},1)$; from $b$ to $a$,
+$x$ was absent throughout cell $i-1$ and is applied in cell $i$, so it is fetched in between;
+into $b$ the charge is $\mu p_i$. The fetches and moments charged to different transitions lie
+in disjoint intervals of the schedule. So the total charge for $x$ is at least the cost of a
+path through the states with the costs of the recursion, that is, at least $V_x(\nu,\mu)$.
+Summing over $x$: the charges add up to $Q+\mu P+\nu\,(\text{pairs of an item and a moment at
+which it is in memory})$, and there are at most $C(N-1)$ such pairs.
+\end{proof}
+
+If every penalty is positive, letting $\mu\to\infty$ gives $F+\sum_{\text{gaps}}\min(\nu g,1)-\nu
+C(N-1)$, the Lagrangian form of Theorem~\ref{thm:area}, equal to it up to the rounding of the
+knapsack. Maximising the right side over $\nu$ and $\mu$ bounds the fetches of any skipping
+schedule of given energy. The theorem is about a fixed instance. On the model the routing
+changes with what is skipped, so applied to the exact model's routing it is a floor for that
+routing and not for the model.
+
+On the trace of Section~\ref{sec:data}, with room for $1{,}040$ experts:
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+mean energy skipped per cell & 0 & 0.02 & 0.05 & 0.10 & 0.15\\
+\midrule
+floor, fetches per token & 53.6 & 36.1 & 23.4 & 10.9 & 4.6\\
+skip an absent expert of weight below a threshold, LRU & 107.9 & 88 & 68 & 45 & 28\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The second row is interpolated from the measured points $(80.5,0.027)$, $(64.4,0.056)$,
+$(45.9,0.097)$, $(28.6,0.145)$, $(13.2,0.215)$. The threshold rule is $2.4$ to $6$ times above
+the floor at equal energy. In combined cost it is closer: at $\mu=5$ per unit of energy the floor
+is $30.8$ per token, the best threshold gives $56.1$, and ski rental (read an absent expert once
+the energy of its skipped uses reaches a constant) gives $63.6$, or $55.0$ if the count is
+forgotten after four tokens without a request. Over $\mu$ from $1$ to $20$ the best of these
+rules is $1.6$ to $2.0$ times the floor. The floor uses the future; on a single buy-or-rent
+decision the best deterministic rule that sees only the past loses a factor of two.
+
+\subsection{A schedule with foresight, on the model}
+
+The minimising paths of Theorem~\ref{thm:softfloor} say, for each expert, which uses to apply
+and across which gaps to hold it. We computed them from the exact model's routing of each whole
+text, for three prices $\mu$, and enforced room for 26 experts per layer by evicting the held
+expert that is needed latest. The resulting memory, token by token, was then imposed on the
+model: at each cell the model's current $k$ experts that are in the planned memory are applied
+with their weights and the others are skipped. The fetches are those of the plan. The routing
+drifts from the plan as experts are skipped, so the energy skipped in the run exceeds the
+planned one.
+
+\begin{table}[h]
+\caption{Skipping schedules on the model: 21 texts read with their true tokens, 512 tokens each
+at most, 10{,}541 in all. The first three rows are planned with foresight; the others are
+non-anticipating rules run on the same texts. The floor is that of Theorem~\ref{thm:softfloor}
+for the exact routing of the same texts, at the planned energy. Standard errors are over the 21
+texts.}\label{tab:plan}
+\begin{tabular}{lrrrrr}
+\toprule
+schedule & fetches & energy, planned / run & floor & log-loss & KL\\
+\midrule
+planned, $\mu=8$ & 31.9 & 0.051 / 0.066 & 21.4 & $+0.010\pm0.006$ & 0.089\\
+planned, $\mu=5$ & 19.3 & 0.098 / 0.112 & 10.7 & $+0.035\pm0.007$ & 0.149\\
+planned, $\mu=3$ & 12.5 & 0.135 / 0.152 & 6.3 & $+0.057\pm0.013$ & 0.222\\
+\midrule
+skip below weight $0.11$ & 40.5 & 0.099 & & $+0.028\pm0.008$ & 0.143\\
+skip below weight $0.12$ & 28.2 & 0.137 & & $+0.054\pm0.010$ & 0.191\\
+skip below weight $0.14$ & 15.4 & 0.199 & & $+0.114\pm0.014$ & 0.286\\
+replace, $\beta=0.5$ & 32.7 & & & $+0.029\pm0.009$ & 0.164\\
+replace, $\beta=1.0$ & 11.7 & & & $+0.179\pm0.030$ & 0.383\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three things can be read from Table~\ref{tab:plan}.
+\begin{enumerate}[leftmargin=2em]
+\item \emph{Foresight is worth about a factor of two in reads at equal loss.} At a loss near
+$0.03$ the plan needs $19$ fetches and the rules $33$ to $41$; near $0.055$, $12.5$ against $28$;
+at $0.010$, $32$ against the $60$ of Table~\ref{tab:rd}.
+\item \emph{The floor is nearly attained.} In combined cost $Q+\mu P$ per token the plans are at
+$48.2$, $38.9$, $28.7$ for $\mu=8,5,3$ and the floor for the same texts at $37.7$, $29.9$,
+$22.2$: a factor $1.3$, which includes the room being per layer and not shared.
+\item \emph{For skipping schedules the loss follows the energy skipped in the run}, with or
+without foresight: energies $0.066$, $0.099$, $0.112$, $0.137$, $0.152$, $0.199$ go with losses
+$0.010$, $0.028$, $0.035$, $0.054$, $0.057$, $0.114$. Replacing schedules do not lie on this
+relation.
+\end{enumerate}
+
+\subsection{What did not lower the curve of the rules without foresight}
+Run on the model, on about $1{,}900$ tokens each, where a log-loss difference has a standard
+error near $0.02$:
+(i) a bias that grows with depth. Biasing one layer alone gives divergence $0.067$ for the first
+layer, $0.043$ on average over the first ten and $0.013$ over the last ten, but schedules that
+rise from $0.25$ to $1.5$ are worse than the uniform bias with the same reads ($21.5$ fetches,
+divergence $0.34$, against $19.5$, $0.245$): the loss is convex in the bias.
+(ii) A bias in probability in place of log-probability: not distinguishable.
+(iii) A larger bias after tokens the exact model expected: worse than uniform.
+(iv) Using what is in memory now and reading the true experts for later tokens: $73\%$ same top
+token.
+(v) Skipping in place of replacing: the curves cross (at divergence $0.145$ replacing needs
+$31.9$ fetches and skipping $40.7$; at $0.26$ skipping needs $14.9$ and replacing about $20$)
+and do not differ in log-loss at this size; Table~\ref{tab:plan} agrees. Skipping with
+renormalised weights is clearly worse ($28.7$ fetches at divergence $0.34$).
+Not run on the model: ski rental, and re-reading on doubt.
+
+\subsection{The target, and what is known about it}
+With a tenth of the experts in memory, $12$ fetches per token is $4$~ms of reading against
+$13$~ms of computing: the SSD no longer limits speed.
+\begin{quote}
+\emph{Target.} $R_C(\delta)\le10$ fetches per token at $\delta\le0.01$ nats, for $C$ a tenth of
+the experts.
+\end{quote}
+What the measurements and the floor say, on technical text read with its true tokens:
+\begin{itemize}[leftmargin=2em]
+\item Rules without foresight: $60$ fetches at $0.010$ nats, $34$ at $0.027$, $12$ at $0.16$.
+\item A skipping schedule with foresight: $32$ at $0.010$, $19$ at $0.035$, $12.5$ at $0.057$.
+\item For skipping schedules, the floor and the relation of item~3 above: a loss of $0.010$
+goes with an energy of about $0.066$ per cell, at which the floor is $17$ fetches; $10$ fetches
+need an energy of at least $0.10$, which goes with a loss near $0.03$.
+\end{itemize}
+So for skipping schedules the target as stated is excluded, conditionally on the relation
+between energy and loss, which is measured and not proved, and on the floor being computed for
+the exact routing. A weaker target is not excluded: \emph{$10$ fetches per token at $0.03$ nats},
+a fortieth of the log-loss. A schedule with foresight is within a factor of two of it, and the
+rules without foresight within a factor of four. No floor is known for replacing schedules.
+
+What separates the rules from the floor is foresight: knowing, when an expert is absent, whether
+it is about to be used again and again. That is the problem this section leaves.
+
+A soft schedule is also noise in the model's pointers: at $\beta=0.25$ the rule replaces $16\%$
+of the model's choices of experts, at $\beta=1$, $41\%$. How much pointer noise a computation
+can be built to tolerate is a question about its design; a model that tolerated more would
+move every curve above.
+
+\section{What is open}\label{sec:open}
+
+\begin{enumerate}[leftmargin=2em]
+\item \emph{The averaged model for blind rules.} Prove that with a hard capacity LRU's miss
+rate converges to that of the constant holding time as the number of items grows, for request
+processes of the kind above. For independent requests this is the approximation of Che, Tung
+and Wang~\cite{che}; here the requests of one layer arrive $k$ at a time and are strongly
+dependent in time.
+\item \emph{Side information.} Show that holding an expert while the conditional hazard rate of
+its gap exceeds a price is asymptotically optimal among rules that see the past. In the averaged
+model it is optimal by the proof of Proposition~\ref{prop:thresholds}; with a hard capacity the
+problem is a restless bandit and the averaged model is Whittle's relaxation~\cite{whittle}.
+\item \emph{How predictable gaps are.} By the previous item the worth of any predictor is
+computable from the conditional distributions of the gap. On the trace, the number of uses in
+the last 64 tokens removes about a tenth of LRU's misses at small caches and the router's
+ranking of the expert nothing more.
+\item \emph{Overlap.} Lemma~\ref{lem:time} leaves a factor two between reading that waits and
+reading that overlaps computing (a little more with $\lambda$). The router's choice is known one cell ahead at best, and one
+fetch takes one cell: the offline problem with a fetch time is that of integrated prefetching
+and caching; we do not know its complexity when a cell needs several items.
+\item \emph{Reading less than an expert.} Whether a quantised matrix can be applied to a vector
+while reading asymptotically less than all of it is open; for Boolean matrices it can, with
+$O(n^{7/4}/\sqrt w)$ probes~\cite{lw}, and the known lower bounds for small alphabets are near
+the size of the output~\cite{cgl}. On this model the practical shortcuts fail: keeping half of an
+expert's hidden rows changes the layer's output by a tenth.
+\item \emph{Foresight for soft schedules.} A non-anticipating rule that tells which absent
+experts are about to be used repeatedly. On the model it is worth a factor of two in reads at
+equal loss (Section~\ref{sec:rd}); the rules we tried have none of it.
+\item \emph{Energy and loss.} For skipping schedules the loss follows the energy skipped; prove
+a bound of the loss by the energy, give a floor for replacing schedules, and a floor that holds
+when the routing changes with the schedule.
+\item \emph{Long contexts.} A model with sparse attention picks, at every attention layer and
+token, a few hundred groups of keys out of the whole context. This is a second store of the same
+kind, with its own gaps; we did not measure it.
+\end{enumerate}
+
+\begin{thebibliography}{99}
+\bibitem{che} H. Che, Y. Tung, Z. Wang, Hierarchical web caching systems: modeling, design and
+experimental results, \emph{IEEE J. Sel. Areas Commun.} 20 (2002), 1305--1314. (Cited from memory.)
+\bibitem{cgl} R. Clifford, A. Gr{\o}nlund, K. G. Larsen, New unconditional hardness results for
+dynamic and online problems, FOCS 2015, arXiv:1504.01836.
+\bibitem{cp} B. Cohen, K. Pietrzak, Simple proofs of sequential work, EUROCRYPT 2018. (Statement
+read in a later paper's restatement.)
+\bibitem{evt} L. Epstein, R. van Stee, T. Tamir, Paging with request sets, \emph{Theory Comput.
+Syst.} 44 (2009), 67--81. (Statement read in a survey's summary.)
+\bibitem{flash} T. Dao, D. Fu, S. Ermon, A. Rudra, C. R\'e, FlashAttention: fast and
+memory-efficient exact attention with IO-awareness, NeurIPS 2022, arXiv:2205.14135.
+\bibitem{hk} J.-W. Hong, H. T. Kung, I/O complexity: the red-blue pebble game, STOC 1981.
+(Cited from memory.)
+\bibitem{lw} K. G. Larsen, R. Williams, Faster online matrix-vector multiplication, SODA 2017,
+arXiv:1605.01695.
+\bibitem{leviathan} Y. Leviathan, M. Kalman, Y. Matias, Fast inference from transformers via
+speculative decoding, ICML 2023, arXiv:2211.17192.
+\bibitem{sahaye} B. Saha, C. Ye, I/O complexity of attention, or how optimal is FlashAttention?,
+ICML 2024, arXiv:2402.07443.
+\bibitem{santilli} A. Santilli et al., Accelerating transformer inference for translation via
+parallel decoding, ACL 2023, arXiv:2305.10427.
+\bibitem{skliar} A. Skliar et al., Mixture of cache-conditional experts for efficient mobile
+device inference, arXiv:2412.00099.
+\bibitem{st} D. D. Sleator, R. E. Tarjan, Amortized efficiency of list update and paging rules,
+\emph{Commun. ACM} 28 (1985), 202--208. (Cited from memory.)
+\bibitem{whittle} P. Whittle, Restless bandits: activity allocation in a changing world,
+\emph{J. Appl. Probab.} 25A (1988), 287--298. (Cited from memory.)
+\end{thebibliography}
+
+\end{document}

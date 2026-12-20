@@ -1,0 +1,160 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,enumitem,booktabs}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\setlength{\parskip}{3pt}\setlength{\parindent}{0pt}
+\setlist{itemsep=1pt,topsep=2pt}
+\theoremstyle{definition}
+\newtheorem{problem}{Problem}
+\newtheorem{conjecture}{Conjecture}
+\newtheorem{fact}{Fact}
+\newtheorem{lemma}{Lemma}
+\newcommand{\M}{\textsf{[measured]}}
+\newcommand{\Pv}{\textsf{[proved]}}
+\title{\vspace{-1.2cm}Inference from an SSD: open problems and conjectures}
+\author{Working note, 2026-12-13. Companion to \texttt{REPORT.md} (sections cited as \S) and \texttt{moe-io.pdf}}
+\date{}
+\begin{document}
+\maketitle
+\vspace{-1.1cm}
+
+\section{Setting}
+A mixture-of-experts model has $L$ layers of $E$ experts. At token $t$ and layer $\ell$ (a \emph{cell}) the router,
+which needs the output of layer $\ell-1$, names $k$ experts with weights $w_1,\dots,w_k$, $\sum w_j=1$;
+$p_j=w_j^2/\sum_i w_i^2$ is the \emph{energy share} of expert $j$. Memory holds $C=cE$ experts per layer; the others
+are on a store that can only be read. An expert has $s$ bytes. A read of $q$ experts issued together takes
+$\lambda+q\,s/\Theta$; the computation of a layer takes $\tau$. Time per token is $L\tau$ plus the time the token waits for reads.
+
+\begin{center}\small
+\begin{tabular}{ll}\toprule
+\multicolumn{2}{l}{Qwen4-35B-A3B, M4 Pro, internal SSD \M}\\ \midrule
+$L=40$, $E=256$, $k=8$ & $s=1.44$ MB (512 rows of 2.7 KB)\\
+$\tau=0.325$ ms (77 tokens/s in memory) & $\Theta=4.3$ GB/s, $\lambda=0.15$ to $0.35$ ms\\
+a lone expert read: 0.70 to 0.85 ms & reads under 31 KB: 140{,}000 per second\\
+LRU misses at $c=0.1,\,0.2,\,0.4$: 35\%, 18\%, 5.6\% & exact from the store at $c=0.1$: 14 to 19 tokens/s\\ \bottomrule
+\end{tabular}\end{center}
+
+\textbf{Ceiling.} With $c=0.1$ nothing can gain more than $77/14\approx 5.6$ for this model. The measured rules already
+take a factor $1.4$ to $2$ of it for $1$ to $3\%$ of log-loss. For a dense model every token reads every layer, and the same
+problems carry a factor of $4$ to $10$.
+
+\section{Problem A: space against probes for one expert (first priority)}
+An expert is $f(x)=\sum_{j=1}^{n} a_j(x)\,d_j$ with $a_j(x)=\mathrm{silu}(\langle g_j,x\rangle)\langle u_j,x\rangle$,
+$g_j,u_j,d_j\in\mathbb{R}^d$ ($n=512$, $d=2048$). For an input $x$ let $H_\varepsilon(x)$ be a smallest set of rows with
+$\|\sum_{j\notin H}a_j(x)d_j\|^2\le\varepsilon\|f(x)\|^2$.
+
+\begin{fact}[\M, \S15.4]\label{f:heavy} For $x$ from the model's own inputs, $|H_{0.01}|\approx n/2$, $|H_{0.06}|\approx n/4$,
+$|H_{0.2}|\approx n/10$. No fixed set of $n/4$ rows, nor the set of the expert's previous use, loses less than $40\%$.\end{fact}
+
+\begin{problem}[block probes]\label{p:A} A \emph{structure} is an index of $m$ bits in memory and a family of $S$ blocks
+on the store, each a set of at most $b$ rows (rows may repeat; $Sb\le\sigma n$). On input $x$ the algorithm sees the index
+and $x$, reads blocks one after another (it knows the rows it has read), and must return rows covering some
+$H_\varepsilon(x)$. Let $t(m,\sigma,\varepsilon)$ be the least expected number of blocks read. Determine $t$ for
+$b=12$, $m\le 0.02\cdot 8s$, $\sigma\le 10$.\end{problem}
+Trivially $|H_\varepsilon|/b\le t\le n/b$: between $11$ and $43$ blocks at $\varepsilon=0.06$. The target is $t\le 15$.
+
+\begin{conjecture}[naming]\label{c:name} There is a sketch of $O(\log n/\gamma^2)$ bits per row, $\gamma$ the typical cosine
+between $x$ and the $g_j,u_j$ of its heavy rows, from which a set of $n/4$ rows containing an $H_{2\varepsilon}(x)$ can be
+computed from $x$ alone. (One-way communication: heavy hitters of a gated matrix-vector product. $\gamma$ is not yet measured.)\end{conjecture}
+
+\begin{lemma}[\Pv, weak]\label{l:cover} If $H(x)$ is a uniformly random set of $n/4$ rows, then with probability at least
+$\tfrac12$ every one of $S$ fixed blocks meets it in at most $b/4+\sqrt{b\ln(2S)/2}$ rows, so
+$t\ge \tfrac12\cdot\frac{n/4}{\,b/4+\sqrt{b\ln(2S)/2}\,}$. (Hoeffding for sampling without replacement, and a union bound.)\end{lemma}
+For $b=12$ the lemma says almost nothing; the truth for random sets should be much higher.
+\begin{conjecture}[covering]\label{c:cover} For uniformly random heavy sets and $S\le 10\,n/b$: $t\ge n/(2b)$.
+More generally $t$ is governed by a covering number of the map $x\mapsto H_\varepsilon(x)$ under the input distribution,
+and for this model that number grows exponentially in the intrinsic dimension of the inputs.\end{conjecture}
+A structure with $t\le 15$ halves the reading of this model at almost no loss and divides it by four for dense models
+(on a store that serves single rows fast, Conjecture~\ref{c:name} alone suffices). A proof of Conjecture~\ref{c:cover}
+for the measured sets shows that only a model trained to route inside its experts can do better.
+
+\section{Problem B: reads against loss}
+A \emph{schedule} decides at each cell which named experts are applied; an absent one must be read first. Let $R_c(\delta)$
+be the least number of reads per token of any schedule whose expected log-loss exceeds the exact model's by at most $\delta$.
+
+\begin{fact}[\S12] \M\ At $c=0.1$: $R\le 60$ at $\delta=0.010$, $34$ at $0.027$; with the whole future known, $32$ at $0.010$
+and $19$ at $0.035$. For schedules that skip experts the loss follows the energy skipped. \Pv\ For a fixed routing sequence,
+$\min(\text{reads}+\mu\cdot\text{energy skipped})$ splits into one two-state shortest path per expert.\end{fact}
+
+\begin{problem}[converse]\label{p:B} Prove a lower bound on $R_c(\delta)$ for $\delta>0$ that holds for schedules which may
+\emph{replace} a named expert by another, not only skip it.\end{problem}
+\begin{conjecture}\label{c:energy} There is a convex increasing $\phi$ with $\delta\ge\phi(\text{energy changed per cell})$ for
+every schedule, and hence $R_{0.1}(0.01)\ge 17$. (Measured for skipping schedules; nothing is known for replacing ones.)\end{conjecture}
+
+\section{Problem C: the gap law of paging}
+Let $g$ be the number of tokens between two uses of an expert.
+\begin{fact}[\S7.3] \M\ $P(g>x)\approx x^{-\alpha}$ with local exponent $0.4$ to $0.9$. \Pv\ When memory holds $C$ experts
+only on average, a rule that keeps an expert $T$ tokens misses with probability $P(g>T)$ at occupancy
+$\mathbb{E}\min(g,T)$; the best rule with foresight keeps it iff $g\le\theta$; at equal occupancy the ratio of misses is
+$\alpha^{-\alpha/(1-\alpha)}\le e$.\end{fact}
+\begin{conjecture}[mean field]\label{c:mf} For bundles of $k$ requests and a hard capacity, the miss rates of LRU and of
+furthest-next-use converge to these two formulas as $E\to\infty$. (They agree within $1.5$ points on the trace.)\end{conjecture}
+This fixes what eviction can give: a factor below $e$, about $2$ here, and only with foresight.
+
+\section{Problem D: wait, late, or skip}
+An absent expert may be \emph{waited for} (the cell stalls), read \emph{behind the computation} and its output added
+$r$ layers late at loss $g_r(p)$, or \emph{skipped} at loss $h(p)$.
+\begin{fact}[\S15] \Pv\ Up to the last $r$ layers of a token, tolerance of $r$ layers of lateness gives the elapsed time of
+knowing each bundle $r$ steps early. \M\ $g_1\approx 0.3$ to $0.5\,h$ for $p\le 1/8$ and $0.24\,h$ overall; a waited read that
+meets a running one loses $0.2$ to $0.35$ ms; the best simple rule gains $1.1$ to $1.25$.\end{fact}
+\begin{problem}\label{p:D} With one channel, fetch time $\varphi$, step $\tau$ and the interference above, find the online
+rule minimising elapsed time under a loss budget, and its ratio to the offline optimum.\end{problem}
+\begin{conjecture}\label{c:ratio} The gain of any such rule over waiting is at most $1+c_0\,\tau/\varphi$ for a constant
+$c_0$: it is set by the ratio of the layer step to a lone read ($0.4$ on this machine).\end{conjecture}
+
+\section{Problem E: tolerance against capacity (for building models)}
+Call a model \emph{$\rho$-tolerant} if answering a fraction $\rho$ of its named experts by experts already in memory changes
+its output by at most $\delta$. If $\rho$ exceeds the miss rate at memory $c$, the model runs from the store with no reads.
+\begin{fact}[\S11, \S12] \M\ Qwen4 tolerates $16\%$ for no measurable loss and $42\%$ for $0.15$ nats; different experts'
+outputs on one input are orthogonal (cosine $0.02$).\end{fact}
+\begin{problem}\label{p:E} Is there a family of models that is $\rho$-tolerant for a constant $\rho$ above its miss rate at
+$c=0.1$ and yet is not approximated within $\delta$ by any model whose experts fit in a fraction $c'<1$ of the store?\end{problem}
+\begin{conjecture}\label{c:tol} Tolerance beyond the low-weight slack forces duplication: a $\rho$-tolerant model is
+$\delta'$-approximated by one that at any time uses only the experts in memory and changes that set at a rate proportional
+to $1-\rho$. So the only models that run at memory speed from a store are those whose routing is hierarchical in time.\end{conjecture}
+
+\section{Problem F: the need function (a quantity to learn)}
+For an expert $e$ of a layer at token $t$ let $F_t(e)=\sum_{u=1}^{W}p_{t+u}(e)$, the energy it will carry at the next $W$
+tokens ($p=0$ where it is not named).
+\begin{fact}[\S16] \textsf{[simulated on recorded routing]} With $W=8$ the rule ``read an absent expert iff $\mu(p+F)>1$; evict the
+held expert of least $F$'' attains the cost of the schedule planned from the true future, at $\mu=5,8,12$. A network of
+$5{,}121$ parameters on the router's scores and the expert's history estimates $F$ with correlation $0.67$ and attains
+$32$ to $52\%$ of that gain. A flag for fragile \emph{positions} gives nothing even when exact \M.\end{fact}
+\begin{problem}\label{p:F} (i) Prove that the index rule with the true $F$ is within a constant of the optimal schedule
+(it is Whittle's index for the relaxed problem of Problem~C). (ii) Bound the cost of the rule run with an estimate
+$\hat F$: is it at most $\mathrm{OPT}+c\,\mathbb{E}|\hat F-F|$ per cell?\end{problem}
+\begin{conjecture}\label{c:F} (ii) holds with $c=O(\mu)$, so every gain in the estimate is a gain in reads; and no estimate
+computed from the past of the token stream alone exceeds a correlation bounded away from $1$ (the gaps that matter are
+the long ones).\end{conjecture}
+
+\section{Related theorems to build on}
+{\small Recalled or seen in search results; statements to be checked in the sources.
+\begin{itemize}
+\item \emph{Paging with predictions} (Lykouris--Vassilvitskii 2018; Rohatgi 2020): competitive ratio $2+O(\min(\sqrt{\eta/\mathrm{OPT}},\log k))$
+for prediction error $\eta$. Problem~F asks for the analogue with bundles, a skip option and an energy cost.
+\item \emph{Restless bandits} (Whittle 1988; Weber--Weiss 1990): index rules are asymptotically optimal under the average-occupancy
+relaxation, which is the model of Problem~C.
+\item \emph{Paging} (Belady; Sleator--Tarjan 1985) and \emph{red-blue pebbling} (Hong--Kung 1981): the frame; prompts read a
+layer at a time attain the pebbling bound (\S7.2).
+\item \emph{Online matrix-vector multiplication in the cell-probe model} (Larsen--Williams 2017): truly subquadratic probes exist
+asymptotically, so no cell-probe bound forbids Problem~A; at 43 blocks per expert the asymptotics do not bite.
+\item \emph{Near-neighbour time-space trade-offs} (Andoni et al.\ 2017): tight only in restricted models; unconditional cell-probe
+bounds are polylogarithmic. \emph{Contextual sparsity} (Deja Vu 2023; LLM in a Flash 2024): Conjecture~1 for ReLU models, by a learned predictor.
+\end{itemize}}
+
+\textbf{The FlashAttention view.} FlashAttention changed no arithmetic; it chose an order of evaluation in which the large
+intermediate never leaves fast memory. Here the order is free only where tokens are known (prompts: 43 times fewer bytes,
+\S7.2). In generation the one free choice is what stays in memory, and by Problem~F that is the function $F$: the tiling is
+in time, and it is learned, not derived.
+
+\section{Order of attack}
+\begin{enumerate}
+\item Problem~\ref{p:F}: the only one with a measured gain already in hand; better estimates of $F$ convert directly into reads.
+\item Conjecture~\ref{c:name}, after measuring $\gamma$: an afternoon of measurement decides whether an index exists.
+\item Conjecture~\ref{c:cover} on the measured heavy sets: either a layout with $t\le 15$ or a proof that none exists.
+\item Problem~\ref{p:B}: without a converse no rule can be called near-optimal.
+\item Conjecture~\ref{c:mf}, Problem~\ref{p:D}: they bound what remains (factors $2$ and $1.25$).
+\item Problem~\ref{p:E}: decides what a model built for a store must look like.
+\end{enumerate}
+\end{document}

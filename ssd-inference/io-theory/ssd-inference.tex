@@ -1,0 +1,411 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,enumitem,booktabs}
+\usepackage[T1]{fontenc}\usepackage{microtype}
+\setlength{\parskip}{3pt}\setlength{\parindent}{0pt}\setlist{itemsep=1pt,topsep=2pt}
+\newtheorem{theorem}{Theorem}\newtheorem{lemma}[theorem]{Lemma}\newtheorem{proposition}[theorem]{Proposition}\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}\newtheorem{definition}[theorem]{Definition}\newtheorem{conjecture}{Conjecture}\newtheorem{remark}[theorem]{Remark}
+\newtheorem{problem}{Problem}\newtheorem{fact}{Fact}
+\newcommand{\M}{\textsf{[measured]}}\newcommand{\Pv}{\textsf{[proved]}}
+\title{\vspace{-1.2cm}Inference from an SSD: results, proofs, open problems, and what to train}
+\author{\small 2026-12-13. Measurements are in \texttt{REPORT.md} (cited as \S).\\ \small Part II was refereed once by an independent agent; its corrections are applied.}\date{}
+\begin{document}\maketitle\vspace{-1cm}
+\tableofcontents
+\part*{Part 0. Where things stand}
+\begin{center}\small\begin{tabular}{p{5.2cm}p{10.3cm}}\toprule
+Approach & Result on Qwen4-35B-A3B, a tenth of the experts in memory\\ \midrule
+Exact generation from the store & 14 to 19 tokens/s; 77 in memory \M\\
+One record per expert on disk, exact (\S16.6) & reads 1.4 times faster on real records \M; exact generation 13.5 to 18.1 tokens/s\\
+Reading wanted experts behind the computation (\S16.5) & lowers every rule's loss; about 1.1 times at equal loss \M\\
+Router prefers / skips absent experts (\S11, \S12) & 1.8 times fewer reads for $+0.010$ nats, 3.2 times for $+0.027$ \M\\
+Perfect foresight (\S12.5, \S14) & half the reads at equal loss; 1.25 to 1.55 times in speed \M\\
+Running the model ahead (\S14) & 1.1 times under real timing \M\\
+Late delivery of low-energy experts (\S15) & 1.1 to 1.25 times with read times measured on this SSD \M\\
+Parts of an expert as pages (\S15.4) & closed: the rows that matter change with every input \M\\
+Flag for fragile positions (\S16.1) & closed even with a perfect flag \M\\
+Need index (Part II; \S16.3) & exact optimal rule for priced memory \Pv; with the whole future, 22 to 24\% beyond the 8-token plan in simulation (caveats in Part II)\\
+Ceiling for any choice of reads and evictions (Part II) & at most 1.9 times in cost on this routing \Pv, computed on held-out texts\\
+Learned estimate of the need (\S16.2) & a third to a half of the foresight gain with 5{,}121 parameters, simulated; training is handed over (Part III)\\ \bottomrule
+\end{tabular}\end{center}
+\part*{Part I. Setting and open problems}
+
+
+
+\section{Setting}
+A mixture-of-experts model has $L$ layers of $E$ experts. At token $t$ and layer $\ell$ (a \emph{cell}) the router,
+which needs the output of layer $\ell-1$, names $k$ experts with weights $w_1,\dots,w_k$, $\sum w_j=1$;
+$p_j=w_j^2/\sum_i w_i^2$ is the \emph{energy share} of expert $j$. Memory holds $C=cE$ experts per layer; the others
+are on a store that can only be read. An expert has $s$ bytes. A read of $q$ experts issued together takes
+$\lambda+q\,s/\Theta$; the computation of a layer takes $\tau$. Time per token is $L\tau$ plus the time the token waits for reads.
+
+\begin{center}\small
+\begin{tabular}{ll}\toprule
+\multicolumn{2}{l}{Qwen4-35B-A3B, M4 Pro, internal SSD \M}\\ \midrule
+$L=40$, $E=256$, $k=8$ & $s=1.44$ MB (512 rows of 2.7 KB)\\
+$\tau=0.325$ ms (77 tokens/s in memory) & $\Theta=4.3$ GB/s, $\lambda=0.15$ to $0.35$ ms\\
+a lone expert read: 0.70 to 0.85 ms & reads under 31 KB: 140{,}000 per second\\
+LRU misses at $c=0.1,\,0.2,\,0.4$: 35\%, 18\%, 5.6\% & exact from the store at $c=0.1$: 14 to 19 tokens/s\\ \bottomrule
+\end{tabular}\end{center}
+
+\textbf{Ceiling.} With $c=0.1$ nothing can gain more than $77/14\approx 5.6$ for this model. The measured rules already
+take a factor $1.4$ to $2$ of it for $1$ to $3\%$ of log-loss. For a dense model every token reads every layer, and the same
+problems carry a factor of $4$ to $10$.
+
+\section{Problem A: space against probes for one expert (first priority)}
+An expert is $f(x)=\sum_{j=1}^{n} a_j(x)\,d_j$ with $a_j(x)=\mathrm{silu}(\langle g_j,x\rangle)\langle u_j,x\rangle$,
+$g_j,u_j,d_j\in\mathbb{R}^d$ ($n=512$, $d=2048$). For an input $x$ let $H_\varepsilon(x)$ be a smallest set of rows with
+$\|\sum_{j\notin H}a_j(x)d_j\|^2\le\varepsilon\|f(x)\|^2$.
+
+\begin{fact}[\M, \S15.4]\label{f:heavy} For $x$ from the model's own inputs, $|H_{0.01}|\approx n/2$, $|H_{0.06}|\approx n/4$,
+$|H_{0.2}|\approx n/10$. No fixed set of $n/4$ rows, nor the set of the expert's previous use, loses less than $40\%$.\end{fact}
+
+\begin{problem}[block probes]\label{p:A} A \emph{structure} is an index of $m$ bits in memory and a family of $S$ blocks
+on the store, each a set of at most $b$ rows (rows may repeat; $Sb\le\sigma n$). On input $x$ the algorithm sees the index
+and $x$, reads blocks one after another (it knows the rows it has read), and must return rows covering some
+$H_\varepsilon(x)$. Let $t(m,\sigma,\varepsilon)$ be the least expected number of blocks read. Determine $t$ for
+$b=12$, $m\le 0.02\cdot 8s$, $\sigma\le 10$.\end{problem}
+Trivially $|H_\varepsilon|/b\le t\le n/b$: between $11$ and $43$ blocks at $\varepsilon=0.06$. The target is $t\le 15$.
+
+\begin{conjecture}[naming]\label{c:name} There is a sketch of $O(\log n/\gamma^2)$ bits per row, $\gamma$ the typical cosine
+between $x$ and the $g_j,u_j$ of its heavy rows, from which a set of $n/4$ rows containing an $H_{2\varepsilon}(x)$ can be
+computed from $x$ alone. (One-way communication: heavy hitters of a gated matrix-vector product. $\gamma$ is not yet measured.)\end{conjecture}
+
+\begin{lemma}[\Pv, weak]\label{l:cover} If $H(x)$ is a uniformly random set of $n/4$ rows, then with probability at least
+$\tfrac12$ every one of $S$ fixed blocks meets it in at most $b/4+\sqrt{b\ln(2S)/2}$ rows, so
+$t\ge \tfrac12\cdot\frac{n/4}{\,b/4+\sqrt{b\ln(2S)/2}\,}$. (Hoeffding for sampling without replacement, and a union bound.)\end{lemma}
+For $b=12$ the lemma says almost nothing; the truth for random sets should be much higher.
+\begin{conjecture}[covering]\label{c:cover} For uniformly random heavy sets and $S\le 10\,n/b$: $t\ge n/(2b)$.
+More generally $t$ is governed by a covering number of the map $x\mapsto H_\varepsilon(x)$ under the input distribution,
+and for this model that number grows exponentially in the intrinsic dimension of the inputs.\end{conjecture}
+A structure with $t\le 15$ halves the reading of this model at almost no loss and divides it by four for dense models
+(on a store that serves single rows fast, Conjecture~\ref{c:name} alone suffices). A proof of Conjecture~\ref{c:cover}
+for the measured sets shows that only a model trained to route inside its experts can do better.
+
+\section{Problem B: reads against loss}
+A \emph{schedule} decides at each cell which named experts are applied; an absent one must be read first. Let $R_c(\delta)$
+be the least number of reads per token of any schedule whose expected log-loss exceeds the exact model's by at most $\delta$.
+
+\begin{fact}[\S12] \M\ At $c=0.1$: $R\le 60$ at $\delta=0.010$, $34$ at $0.027$; with the whole future known, $32$ at $0.010$
+and $19$ at $0.035$. For schedules that skip experts the loss follows the energy skipped. \Pv\ For a fixed routing sequence,
+$\min(\text{reads}+\mu\cdot\text{energy skipped})$ splits into one two-state shortest path per expert.\end{fact}
+
+\begin{problem}[converse]\label{p:B} Prove a lower bound on $R_c(\delta)$ for $\delta>0$ that holds for schedules which may
+\emph{replace} a named expert by another, not only skip it.\end{problem}
+\begin{conjecture}\label{c:energy} There is a convex increasing $\phi$ with $\delta\ge\phi(\text{energy changed per cell})$ for
+every schedule, and hence $R_{0.1}(0.01)\ge 17$. (Measured for skipping schedules; nothing is known for replacing ones.)\end{conjecture}
+
+\section{Problem C: the gap law of paging}
+Let $g$ be the number of tokens between two uses of an expert.
+\begin{fact}[\S7.3] \M\ $P(g>x)\approx x^{-\alpha}$ with local exponent $0.4$ to $0.9$. \Pv\ When memory holds $C$ experts
+only on average, a rule that keeps an expert $T$ tokens misses with probability $P(g>T)$ at occupancy
+$\mathbb{E}\min(g,T)$; the best rule with foresight keeps it iff $g\le\theta$; at equal occupancy the ratio of misses is
+$\alpha^{-\alpha/(1-\alpha)}\le e$.\end{fact}
+\begin{conjecture}[mean field]\label{c:mf} For bundles of $k$ requests and a hard capacity, the miss rates of LRU and of
+furthest-next-use converge to these two formulas as $E\to\infty$. (They agree within $1.5$ points on the trace.)\end{conjecture}
+This fixes what eviction can give: a factor below $e$, about $2$ here, and only with foresight.
+
+\section{Problem D: wait, late, or skip}
+An absent expert may be \emph{waited for} (the cell stalls), read \emph{behind the computation} and its output added
+$r$ layers late at loss $g_r(p)$, or \emph{skipped} at loss $h(p)$.
+\begin{fact}[\S15] \Pv\ Up to the last $r$ layers of a token, tolerance of $r$ layers of lateness gives the elapsed time of
+knowing each bundle $r$ steps early. \M\ $g_1\approx 0.3$ to $0.5\,h$ for $p\le 1/8$ and $0.24\,h$ overall; a waited read that
+meets a running one loses $0.2$ to $0.35$ ms; the best simple rule gains $1.1$ to $1.25$.\end{fact}
+\begin{problem}\label{p:D} With one channel, fetch time $\varphi$, step $\tau$ and the interference above, find the online
+rule minimising elapsed time under a loss budget, and its ratio to the offline optimum.\end{problem}
+\begin{conjecture}\label{c:ratio} The gain of any such rule over waiting is at most $1+c_0\,\tau/\varphi$ for a constant
+$c_0$: it is set by the ratio of the layer step to a lone read ($0.4$ on this machine).\end{conjecture}
+
+\section{Problem E: tolerance against capacity (for building models)}
+Call a model \emph{$\rho$-tolerant} if answering a fraction $\rho$ of its named experts by experts already in memory changes
+its output by at most $\delta$. If $\rho$ exceeds the miss rate at memory $c$, the model runs from the store with no reads.
+\begin{fact}[\S11, \S12] \M\ Qwen4 tolerates $16\%$ for no measurable loss and $42\%$ for $0.15$ nats; different experts'
+outputs on one input are orthogonal (cosine $0.02$).\end{fact}
+\begin{problem}\label{p:E} Is there a family of models that is $\rho$-tolerant for a constant $\rho$ above its miss rate at
+$c=0.1$ and yet is not approximated within $\delta$ by any model whose experts fit in a fraction $c'<1$ of the store?\end{problem}
+\begin{conjecture}\label{c:tol} Tolerance beyond the low-weight slack forces duplication: a $\rho$-tolerant model is
+$\delta'$-approximated by one that at any time uses only the experts in memory and changes that set at a rate proportional
+to $1-\rho$. So the only models that run at memory speed from a store are those whose routing is hierarchical in time.\end{conjecture}
+
+\section{Problem F: the need function (a quantity to learn)}
+For an expert $e$ of a layer at token $t$ let $F_t(e)=\sum_{u=1}^{W}p_{t+u}(e)$, the energy it will carry at the next $W$
+tokens ($p=0$ where it is not named).
+\begin{fact}[\S16] \textsf{[simulated on recorded routing]} With $W=8$ the rule ``read an absent expert iff $\mu(p+F)>1$; evict the
+held expert of least $F$'' attains the cost of the schedule planned from the true future, at $\mu=5,8,12$. A network of
+$5{,}121$ parameters on the router's scores and the expert's history estimates $F$ with correlation $0.67$ and attains
+$32$ to $52\%$ of that gain. A flag for fragile \emph{positions} gives nothing even when exact \M.\end{fact}
+\begin{problem}\label{p:F} \emph{(Settled in Part II for priced memory: Theorems~\ref{t:index} and~\ref{t:regret}; open for memory of fixed size.)} (i) Prove that the index rule with the true $F$ is within a constant of the optimal schedule
+(it is Whittle's index for the relaxed problem of Problem~C). (ii) Bound the cost of the rule run with an estimate
+$\hat F$: is it at most $\mathrm{OPT}+c\,\mathbb{E}|\hat F-F|$ per cell?\end{problem}
+\begin{conjecture}\label{c:F} (ii) holds with $c=O(\mu)$, so every gain in the estimate is a gain in reads; and no estimate
+computed from the past of the token stream alone exceeds a correlation bounded away from $1$ (the gaps that matter are
+the long ones).\end{conjecture}
+
+\section{Related theorems to build on}
+{\small Recalled or seen in search results; statements to be checked in the sources.
+\begin{itemize}
+\item \emph{Paging with predictions} (Lykouris--Vassilvitskii 2018; Rohatgi 2020): competitive ratio $2+O(\min(\sqrt{\eta/\mathrm{OPT}},\log k))$
+for prediction error $\eta$. Problem~F asks for the analogue with bundles, a skip option and an energy cost.
+\item \emph{Restless bandits} (Whittle 1988; Weber--Weiss 1990): index rules are asymptotically optimal under the average-occupancy
+relaxation, which is the model of Problem~C.
+\item \emph{Paging} (Belady; Sleator--Tarjan 1985) and \emph{red-blue pebbling} (Hong--Kung 1981): the frame; prompts read a
+layer at a time attain the pebbling bound (\S7.2).
+\item \emph{Online matrix-vector multiplication in the cell-probe model} (Larsen--Williams 2017): truly subquadratic probes exist
+asymptotically, so no cell-probe bound forbids Problem~A; at 43 blocks per expert the asymptotics do not bite.
+\item \emph{Near-neighbour time-space trade-offs} (Andoni et al.\ 2017): tight only in restricted models; unconditional cell-probe
+bounds are polylogarithmic. \emph{Contextual sparsity} (Deja Vu 2023; LLM in a Flash 2024): Conjecture~1 for ReLU models, by a learned predictor.
+\end{itemize}}
+
+\textbf{The FlashAttention view.} FlashAttention changed no arithmetic; it chose an order of evaluation in which the large
+intermediate never leaves fast memory. Here the order is free only where tokens are known (prompts: 43 times fewer bytes,
+\S7.2). In generation the one free choice is what stays in memory, and by Problem~F that is the function $F$: the tiling is
+in time, and it is learned, not derived.
+
+\section{Order of attack}\label{s:order}
+\begin{enumerate}
+\item Problem~\ref{p:F}: the only one with a measured gain already in hand; better estimates of $F$ convert directly into reads.
+\item Conjecture~\ref{c:name}, after measuring $\gamma$: an afternoon of measurement decides whether an index exists.
+\item Conjecture~\ref{c:cover} on the measured heavy sets: either a layout with $t\le 15$ or a proof that none exists.
+\item Problem~\ref{p:B}: without a converse no rule can be called near-optimal.
+\item Conjecture~\ref{c:mf}, Problem~\ref{p:D}: they bound what remains (factors $2$ and $1.25$).
+\item Problem~\ref{p:E}: decides what a model built for a store must look like.
+\end{enumerate}
+
+\part*{Part II. The need index: proofs}
+
+
+\section{The priced problem for one expert}
+Fix one expert of one layer and tokens $1,\dots,T$. At some tokens the expert is \emph{named}, with energy share $p_t$;
+write $q_t=\mu p_t$. After each token the expert is \emph{held} or \emph{absent}. At a named token an absent expert is
+either read (cost $1$, it is then held) or skipped (cost $q_t$). Holding it from one token to the next costs $\nu\ge 0$;
+dropping is free. The expert is absent before token $1$, holding is charged on each of the $T-1$ steps between tokens, and reading and
+dropping at once is allowed. Reads at tokens where the expert is not named are excluded; allowing them changes nothing,
+because such a read helps only if $D_t>1$, and $D_t\le1$ always (Proposition~\ref{p:prop}(a)). Let $Z_t$ and $U_t$ be the least cost of tokens $t+1,\dots,T$ when the expert is absent, respectively
+held, after token $t$; $Z_T=U_T=0$.
+
+\begin{definition} The \emph{need} of the expert after token $t$ is $D_t=Z_t-U_t$, the worth of having it in memory.\end{definition}
+
+\begin{theorem}[the index]\label{t:index} $D_T=0$ and, for $t<T$,
+\[ D_t=\max\bigl(0,\;m_{t+1}-\nu\bigr),\qquad m_{t+1}=\begin{cases}\min(q_{t+1}+D_{t+1},\,1)&\text{if named at }t+1,\\ D_{t+1}&\text{otherwise.}\end{cases}\]
+An optimal schedule is: at a named token where the expert is absent, read iff $q_t+D_t>1$; after any token, keep a held
+expert iff $m_{t+1}-\nu>0$ (that is, iff $D_t>0$). At equality either action is optimal.\end{theorem}
+\begin{proof} A held expert is kept or dropped: $U_t=\min(Z_t,\ \nu+U_{t+1})$, because a held expert meets token $t+1$ at no
+cost whether named or not. An absent one: $Z_t=Z_{t+1}$ if not named at $t+1$, and
+$Z_t=\min(q_{t+1}+Z_{t+1},\,1+U_{t+1})$ if named. Hence $Z_t-U_{t+1}=m_{t+1}$ in both cases, and
+$D_t=Z_t-\min(Z_t,\nu+U_{t+1})=\max(0,m_{t+1}-\nu)$. Reading at $t$ is better than skipping iff $1+U_t<q_t+Z_t$, that is
+$q_t+D_t>1$; keeping after $t$ is better than dropping iff $\nu+U_{t+1}<Z_t$, that is $m_{t+1}-\nu>0$.\end{proof}
+
+\begin{proposition}[properties]\label{p:prop} (a) $0\le D_t\le\max(0,1-\nu g_t)$, $g_t$ the number of tokens to the next
+naming ($D_t=0$ if there is none). (b) $D_t\le\mu\sum_{u>t}p_u$ (with $p_u=0$ where not named): the need is at most $\mu$ times the future energy.
+(c) $D_t$ is nondecreasing in every $q_u$, nonincreasing and continuous in $\nu$, and $1$-Lipschitz in $D_{t+1}$.\end{proposition}
+\begin{proof} All by backward induction on the recursion. (a): across $g_t-1$ unnamed tokens the value loses $\nu$ each, and
+$m\le1$ at the naming. (b): $D_t\le q_{t+1}\mathbf 1[\text{named}]+D_{t+1}$. (c): the map $x\mapsto\max(0,\min(q+x,1)-\nu)$ is nondecreasing and $1$-Lipschitz in $x$, nondecreasing in $q$, and
+nonincreasing and continuous in $\nu$; $D_t$ is a composition of such maps.\end{proof}
+\begin{corollary}[indexable]\label{c:whittle} Write $k_t(\nu)=m_{t+1}(\nu)-\nu$; it is continuous and strictly decreasing in $\nu$.
+(i) For a held expert after token $t$, keeping is strictly better than dropping exactly for $\nu\in[0,w_t)$, where $w_t$ is the
+root of $k_t$ ($w_t=0$ if $k_t(0)\le0$). (ii) For an absent expert at a named token $t$, reading and keeping is strictly
+better than both skipping and reading-and-dropping exactly when $k_t(\nu)>\max(0,1-q_t)$, that is for $\nu\in[0,w'_t)$ with
+$w'_t\le w_t$ the root of $k_t(\nu)=\max(0,1-q_t)$. In both kinds of state the set of prices at which memory is used shrinks
+monotonically as $\nu$ grows, so the priced problem is indexable, with Whittle indices $w_t$ and $w'_t$.\end{corollary}
+\begin{proof} $m_{t+1}$ is nonincreasing and continuous in $\nu$ by Proposition~\ref{p:prop}(c), so $k_t$ is continuous and strictly
+decreasing. (i) is Theorem~\ref{t:index}. (ii): reading and keeping costs $1+\nu+U_{t+1}$, skipping $q_t+Z_t$, reading and dropping
+$1+Z_t$; subtract and use $Z_t-U_{t+1}=m_{t+1}$.\end{proof}
+
+\section{Memory of fixed size}
+Now take all $E$ experts of a layer, with memory empty before token $1$, and require that at most $C$ are held between any two tokens. Cost is reads plus $\mu$
+times the energy skipped.
+\begin{lemma}[floor]\label{l:floor} For every $\nu\ge0$, every such schedule costs at least $\sum_e Z^{(e)}_0(\nu)-\nu C(T-1)$.\end{lemma}
+\begin{proof} Charge the schedule $\nu$ per expert held per step between tokens: at most $\nu C(T-1)$ more. The priced cost separates over
+experts, and expert $e$ alone cannot pay less than $Z^{(e)}_0(\nu)$.\end{proof}
+A \emph{fixed-price rule} for fixed memory: choose $\nu$; read an absent named expert iff $q_t+D_t(\nu)>1$; when over capacity,
+evict the held expert of least $D_t(\nu)$. This is a heuristic. Whittle's rule proper would keep the $C$ experts of largest
+index ($w_t$, and $w'_t$ for absent named ones) and needs no choice of $\nu$; it was not simulated.
+\begin{conjecture} Under a stationary stochastic model of the namings (yet to be fixed; the gap law of Problem~C is the
+candidate), as $E$ and $C$ grow in proportion the cost per token of Whittle's rule tends to the best floor of
+Lemma~\ref{l:floor}. (Weber and Weiss prove such a statement for identical stationary arms under a condition on the fluid
+limit; recalled, not checked.)\end{conjecture}
+
+\section{Acting on an estimate}
+Let $a_t=q_t+D_t-1$ (the advantage of reading at an absent named token) and $k_t=m_{t+1}-\nu$ (the advantage of keeping
+after token $t$; $D_t=\max(0,k_t)$). The decisions are: read or skip at (absent, named token $t$); keep or drop at (held, after token $t<T$). A rule is given
+estimates $\hat a_t,\hat k_t$ and takes the first action iff the estimate is positive.
+\begin{theorem}[what an error costs]\label{t:regret} In the priced problem the rule's cost equals the first expression and is at most the second, the sums running over the
+decisions on the rule's own path:
+\[ Z_0\;+\!\!\sum_{\text{decisions it meets with the wrong sign}}\!\!|\text{true advantage}|\;\le\; Z_0+\sum_{\text{decisions it meets}}|\text{estimate}-\text{true advantage}| \]
+(hence at most $Z_0+\sum_t|\hat a_t-a_t|+|\hat k_t-k_t|$ over all $t$).\end{theorem}
+\begin{proof} Let $s_0,s_1,\dots,s_n$ be the states the rule passes (a state is a token with held or absent, at a decision),
+$c_j$ the cost it pays at step $j$, and $V$ the optimal cost-to-go ($Z$ or $U$), $V(s_n)=0$. Then
+$\text{cost}-V(s_0)=\sum_j\bigl(c_j+V(s_{j+1})-V(s_j)\bigr)$. The $j$-th term is the cost of the rule's action followed by
+optimal play, minus optimal play: $0$ if the action is optimal at $s_j$, and the absolute advantage otherwise. An action is
+not optimal only if the estimate has the wrong sign, and then $|\text{advantage}|\le|\text{estimate}-\text{advantage}|$.\end{proof}
+\begin{remark} (i) Only errors that flip a sign cost anything, and each costs at most its own size: no margin assumption is
+needed and the constant is $1$. (ii) The quantity to estimate is the signed advantage, hence $D$ (and $k$ below zero), not
+the raw future energy $F$ of \S16.2; by Proposition~\ref{p:prop}(b) $\mu F$ only bounds $D$ from above. $D$ depends on $(\mu,\nu)$,
+so the target changes with the working point. (iii) Summing over
+experts gives the same bound for the whole priced layer; for fixed memory the statement is open, because an error on one
+expert can force an eviction of another; nor does it cover the simulated rule below, which also reads one expert whenever a
+cell would otherwise apply none.\end{remark}
+
+\section{Check on recorded routing (simulation, no training)}
+\texttt{need\_index.py}, held-out texts of \S16.2, 26 experts held per layer, cost $=$ reads $+\mu\,\cdot$ energy skipped per token:
+\begin{center}\small\begin{tabular}{lrrr}\toprule
+Rule & $\mu=5$ & $8$ & $12$\\ \midrule
+No foresight (read iff $q>1$, LRU) & 62.0 & 77.9 & 93.4\\
+Planned from the true next 8 tokens (\S14); also the rule with $F$ (\S16.2) & 43.2 & 55.5 & 65.8\\
+Index rule, $D$ from the next 8 tokens only & 45.6 & 58.3 & 68.4\\
+Index rule, $D$ from the whole future, $\nu=0.02$ & 38.6 & 50.5 & 59.3\\ \bottomrule\end{tabular}\end{center}
+Read this table with care. (1) The simulated system is not the priced problem: memory is capped at 26, nothing is charged for
+holding, and a cell that would apply no expert reads its strongest one; Theorem~\ref{t:index} is not a statement about it.
+(2) $\nu=0.02$ was the best of four values \emph{on these same texts}. (3) Like for like at 8 tokens, the fixed-price rule is
+\emph{worse} than the plan. (4) The last row differs from the one above in two ways: it sees the whole future, and it also
+drops an expert whose need is zero. So the further $22$ to $24\%$ of the gain over the 8-token plan shows that foresight
+beyond 8 tokens has value, not how much of it is due to the index. Eviction was by least $D$ at one price (ties by order
+of reading), not by Whittle's index.
+
+\section{How much any foresight can give: a proved ceiling}
+\begin{proposition}[no foresight, worst case]\label{p:ski} For one expert with $\nu=0$, no deterministic rule that sees only the past
+has cost within a factor less than $2$ of $Z_0$ on all inputs, and no randomised one within less than $e/(e-1)\approx1.58$.\end{proposition}
+\begin{proof} Namings of small equal cost $q$ are the days of ski rental: skipping is renting at $q$, reading is buying at $1$, and
+the adversary stops naming the expert after the read. The classical bounds apply (Karlin et al.; recalled, not checked).\end{proof}
+\textbf{On the data} (\texttt{floor\_need.py}; the floor of Lemma~\ref{l:floor} maximised over eleven prices, held-out texts, memory of 26):
+\begin{center}\small\begin{tabular}{lrrr}\toprule
+Cost per token & $\mu=5$ & $8$ & $12$\\ \midrule
+Floor: no schedule can pay less \Pv & 32.7 & 41.8 & 48.8\\
+Fixed-price rule seeing the whole future & 38.6 & 50.5 & 59.3\\
+Simple rule, no foresight & 62.0 & 77.9 & 93.4\\ \bottomrule\end{tabular}\end{center}
+So the simple rule is within a factor $1.86$ to $1.91$ of the floor, and a rule with the whole future within $1.18$ to $1.22$.
+\textbf{Every method that only chooses which experts to read and keep, whatever it predicts or learns, is worth at most a
+factor $1.9$ in this cost on this routing.} The floor holds for a given sequence of requests. What is left is to change the
+sequence, and the router makes the sequence: Part III, second setup.
+
+\section{The hardware law and the factor of ten}
+\textbf{Law} \M. A token takes $T=L\tau+\sum_{\text{cells that read}}(a+b\,n_c)$, $n_c$ the experts the cell waits for;
+$L\tau=13$ ms, $(a,b)=(0.31,0.49)$ ms as the build stores an expert, $(0.27,0.32)$ ms as one record (\S16.6).
+\begin{theorem}[ceiling]\label{t:ceil} For every method, $T\ge L\tau$; its gain over a baseline of time $T_B$ is at most $T_B/L\tau$.\end{theorem}
+\begin{corollary}\label{c:ten} (i) Over exact generation with a tenth of the experts in memory ($T_B=74$ ms) no method gains more than
+$5.7$; ten times would need the computation itself to fall to $7.4$ ms. (ii) Over streaming the experts with no cache
+($T_B=182$ ms, $5.5$ tokens/s) the bound is $14$, and ten times holds iff $a\,m+b\,R\le5.2$ ms, $m$ the cells that read and $R$ the reads of a token.\end{corollary}
+\begin{center}\small\begin{tabular}{lrrrr}\toprule
+A fifth of the experts in memory, one record, closed-form rules (\S16.7) & reads & log-loss $+$ & tokens/s & over no cache\\ \midrule
+Exact (LRU) & 61.6 & 0 & 25.0 & 4.5\\
+Replace, $\beta=0.25$ & 27.2 & $0.000\pm0.004$ & 38.7 & 7.0\\
+Replace, $\beta=0.5$ & 14.8 & $0.028$ & 49.5 & 9.0\\
+Replace $\beta=0.75$, reading behind & 9.2 & $0.060$ & 56.9 & 10.3\\ \bottomrule\end{tabular}\end{center}
+Losses measured on the model, times from the law. The factor of ten exists against streaming without a cache and is reached
+by closed-form means; against a cached exact run the ceiling is $5.7$ and the present rules stand at $2$ to $4$.
+
+\section{The exact problem: same quality, only speed}
+\textbf{Goal fixed by the user:} the output must be the exact model's. Rules that skip or replace experts are outside it.
+\begin{proposition}[what is free]\label{p:free} In an exact run the output depends only on the experts the routers name. Which experts are
+kept in memory and which are read early can be chosen freely: a wrong choice costs time, never quality.\end{proposition}
+\begin{theorem}[exact ceiling]\label{t:exact} With memory for $C$ experts per layer every exact method has $T\ge\max\bigl(L\tau,\;b\,m^*(C)\bigr)$,
+$m^*(C)$ the reads per token of the best eviction (furthest next use).\end{theorem}
+\begin{proof} The computation takes $L\tau$. Each read occupies the channel for at least $b$ and no eviction rule makes fewer than
+$m^*(C)$ reads; prefetching never lowers the number of reads below demand paging's optimum.\end{proof}
+\begin{center}\small\begin{tabular}{lrrrr}\toprule
+Exact tokens/s; experts in memory & as stored, waiting & one record & $+$ speculative routing & ceiling\\ \midrule
+a tenth & 13.5 & 18.0 & 19.4 & 54\\ a fifth & 19.4 & 25.0 & 28.1 & 77\\ three tenths & 26.2 & 32.4 & 36.7 & 77\\ four tenths & 32.6 & 39.1 & 43.8 & 77\\ \bottomrule
+\end{tabular}\end{center}
+\emph{Speculative routing} (\S16.8, measured on the model): while a layer waits for its absent experts, the next layer's router is run
+on the stream without them and what it names is prefetched; the guess names $93$ to $97\%$ of the true experts. It gains only
+$1.08$ to $1.13$ because the guess leads the true router by $0.16$ ms and a read takes $0.6$ ms.
+\emph{Two engineering steps, measured (\S17.5).} (i) Read threads that never sleep give nothing: a record takes $0.57$ to $0.60$ ms and eight
+take $3.0$ ms with any thread arrangement. A read alone costs $0.21$ ms $+\,0.26$ ms per MB, and a read of $16$ KB already $0.14$ ms: the
+constant $a$ of the law is the device's answer time. (ii) Computing a cell's present experts during its read saves $0.03$ to $0.07$ ms a
+reading cell, not $0.16$: an expert is $0.019$ ms of GPU work, and the second GPU call the split needs costs as much as it saves.
+(iii) Several requests on different texts sharing one memory read more per token ($54.9\to126.6$ at a fifth for $1\to8$ requests) and
+the total speed does not rise. So $a$ and $b$ are constants of the device, and the reads per token $m$ is the only exact handle.
+\begin{remark}[a cost the law leaves out, measured on the model] In memory the engine hands layers to the GPU without waiting:
+$14.25$ ms a token. An exact run from the SSD must see each router's result before reading. With the CPU waiting for every router the
+same engine, everything in memory, takes $23.45$ ms: $9.3$ ms a token, $0.23$ ms a layer (one round of 120 tokens). So for such an
+engine $L\tau$ is $23$ ms, not $13$, and the exact speeds of the table become $15.4$, $20.3$, $24.9$, $28.7$ tokens/s (one record,
+waiting). Building the next layer before the wait does not help ($23.6$ against $23.1$ ms, three rounds): the cost is the round trip, about $0.25$ ms each. \emph{Conjecture:} only a layer that misses needs the wait; a miss signalled by the GPU would cost $0.23$ ms a reading cell
+($3.1$ ms a token at four tenths in memory).\end{remark}
+\begin{proposition}[known tokens pay each expert once]\label{p:prompt} Let $W$ tokens be known before the model runs (a prompt), and
+let $U_i(W)$ be the set of experts they name at layer $i$. With memory for any $C\ge1$ experts per layer the exact pass reads
+$\sum_i|U_i(W)|\le L\,E$ experts: at most $LE/W$ a token, independent of $C$.\end{proposition}
+\begin{proof} Take the layers in order, all $W$ tokens at once. At layer $i$ read the experts of $U_i(W)$ in groups of $C$; apply a group
+to every token that names one of its experts and keep each (token, expert) output; then form each token's weighted sum in its fixed order.
+Each output is a function of its token's input and its expert only, so the sum is the one the ungrouped pass forms.\end{proof}
+\emph{Measured (\S17.6).} On the model, groups of $26$ and $51$ give bit-identical outputs ($0$ of $327{,}680$ pair outputs differ over
+$1{,}024$ tokens). $|U_i|$ is $189$ to $212$ at $W=1{,}024$: $7.4$ to $8.3$ reads a token against $54.5$ for a token at a time with a
+fifth in memory. Whole layers come at $4.5$ GB/s ($0.32$ ms an expert). A prompt token then costs about $4$ ms against $47$: about
+eleven times, growing with $W$. Generated tokens gain nothing: $W=1$.
+\begin{theorem}[floor for generated tokens]\label{t:gen} Let an eviction rule make $m$ reads per generated token with memory for $C$
+experts per layer. Every exact generation with that rule has $T\ge\max(L\tau,\,b\,m)$, and equality needs every read issued at least its
+own queueing time before its layer, with no wait at any layer.\end{theorem}
+\begin{proof} A token's routers are fixed by the exact streams, so its $m$ absent experts must each be read whole before their layer
+computes; the channel moves one expert in $b$. No request of a later token exists before this token ends, so reads of different tokens
+do not overlap in demand. The computation takes $L\tau$ and can run under the reads only if they were issued early.\end{proof}
+\emph{Numbers (\S17.7).} With $b=0.32$ ms and the closed-form eviction rule: $32$, $57$, $77$, $77$ tokens/s at a tenth to four tenths in
+memory, against $15.4$, $20.3$, $24.9$, $28.7$ now: room of $2.1$ to $3.1$, never ten. A \emph{shadow pass} (the token run on the
+experts in memory only, to name the reads early) names $63$ to $84\%$ of the true experts over a whole token and gains $1.04$ to $1.19$;
+with perfect guesses it gains at most $1.65$, since it costs a second $L\tau$: \emph{foresight bought by computing is bounded by the
+computation it costs.}
+\begin{proposition}[the price of seeing the routers]\label{p:dry} Let the GPU cost $w$ each time it runs out of handed-over work and is
+started again (a \emph{dry run}). An exact generation in which the CPU waits for every router before it hands the experts over has $L$
+dry runs a token. If the experts of layer $l$ and the whole of layer $l+1$ are handed over on the assumption that nothing is absent,
+and the CPU reads layer $l$'s router while they compute, the output is unchanged and the dry runs are the layers that miss, $\mu(C)\le L$:
+\[T_{\rm wait}=L\tau+Lw+R,\qquad T_{\rm spec}=L\tau+\epsilon+\mu(C)\,w+R,\]
+$R$ the time of the reads and $\epsilon$ the cost of looking.\end{proposition}
+\begin{proof} A layer with no absent expert was computed with the experts its router named, so what was handed over is the exact layer and
+nothing waits. At a miss the work handed over is discarded: the absent experts are read, layer $l$'s experts are computed again from
+the same inputs, the caches of layer $l+1$ are put back to their state before it, and layer $l+1$ is computed again; every array that
+survives is a function of exact inputs. Only then was the GPU without work.\end{proof}
+\emph{Numbers (\S17.9, measured on the engine with real cold reads; the misses replayed from recorded routing).} $L\tau=13.3$ ms. With
+nothing absent the CPU sees every router for $\epsilon=0.8$ ms a token ($14.1$ ms) against $Lw=11$ to $17$ ms when it waits. Fitted,
+$w=0.29$ ms a miss ($0.42$ if the second hand-over is built after the read and not during it) and $0.26$ ms a layer when waiting:
+one constant. With $\mu=14.0,19.1,26.2,34.7$ layers at four tenths to a tenth in memory a token takes $30.1,36.9,47.4,61.2$ ms against
+$36.2,40.5,48.4,62.1$ waiting: gains of $1.20,1.10,1.02,1.02$. The gain is $L-\mu(C)$ dry runs, so it is largest where reads are fewest.
+A block of $W$ known tokens (a prompt, drafted tokens) has $\mu$ falling as $1/W$ while its reads barely fall ($54.5$ to $52.0$ a token
+at $W=4$, a fifth in memory): the published gain of exact drafts on an SSD is dry runs and shared computation, not reads.
+
+\emph{Published tricks of the architecture (\S17.8; read by survey agents, measured on other hardware).} One read an expert; the prompt
+grouped by expert; one GPU graph that the host answers through flags; the next router applied a layer early to order reads; lossless
+coding of the codes; exact checking of drafted tokens. On generated tokens the sources report $1.03$ to $1.10$ for early reads (a
+perfect predictor $+10.7\%$), $1.04$ for computing during reads and $1.6$ to $1.7$ for drafts; none reports a large exact factor, in
+agreement with Theorem~\ref{t:gen}. This build's stored codes carry $0.854$ of their size (measured), so lossless coding moves $b$ and
+$C$ by about $15\%$.
+
+\begin{problem}[exact lead]\label{p:lead} Find a guess of the requests $r\ge2$ layers ahead whose cost in computation fits in the
+waiting time, and bound the elapsed time as a function of its recall at each $r$.\end{problem}
+\begin{problem}[exact eviction]\label{p:evict} LRU makes about twice $m^*(C)$ reads. By Proposition~\ref{p:free} any estimate of the need
+(Theorem~\ref{t:index}) may drive eviction at no risk to quality. Find a closed-form estimate that beats LRU, or bound what any
+estimate from the past can reach.\end{problem}
+
+\section{What follows}
+\begin{itemize}
+\item The target for a learned estimate is $D_t$ at the working $(\mu,\nu)$, or better the signed $k_t$ and $a_t$; the loss that
+matters is the error at decisions whose sign flips (Theorem~\ref{t:regret}). \texttt{train\_need/} now exports these targets.
+\item Open: the fixed-memory version of Theorem~\ref{t:regret}; the conjecture above; the floor of Lemma~\ref{l:floor}
+maximised over $\nu$ was not computed for these texts.
+\end{itemize}
+
+\part*{Part III. What to train (not done on this machine)}
+\section{The need estimator}
+\textbf{Task.} Regress the signed advantage of keeping, $k_t$ (the need is $D_t=\max(0,k_t)$), for a named expert at a token,
+at $\mu=8$, $\nu=0.02$. By Theorem~\ref{t:regret} the figure of merit is the mean of $|k_t|$ over held-out examples whose sign
+the estimate gets wrong.
+
+\textbf{Inputs (13).} The router's log-score of the expert now and 1, 2, 4 tokens ago; its rank; its energy share now; its
+uses in the last 4, 16, 64 tokens; tokens since its last use; its energy over the last 8 tokens; the layer and its square.
+Not included, and the likeliest improvement: the model's hidden state at the cell.
+
+\textbf{Data.} \texttt{train\_need/need\_data.npz}: $1{,}243{,}200$ rows to fit, $1{,}336{,}320$ to judge (five texts each), targets
+\texttt{k} and the cruder future energy \texttt{y}. Made by \texttt{train\_need/export\_need\_data.py} from recorded router scores.
+
+\textbf{Run, elsewhere.} \texttt{pip install torch numpy; python train\_need.py need\_data.npz 64 k}. The script was not run
+here. Baseline to beat: correlation $0.67$ on the cruder target with $5{,}121$ parameters.
+
+\textbf{Then.} The file \texttt{need\_net.npz} it writes can be run in the simulation and on the model (inference only).
+
+\section{A router that holds its experts (the one with room for a breakthrough)}
+\textbf{Why.} By the ceiling of Part II, choosing reads and evictions better is worth at most $1.9$. Changing the requests is not
+bounded by it: untrained, a bias toward experts in memory already gives $3.2$ times fewer reads for $+0.027$ nats (\S12.1).
+
+\textbf{What.} Train only the 40 router matrices ($256\times2048$ each, 21 million parameters, 22 MB), everything else frozen, with
+loss $=\mathrm{KL}(\text{original model}\,\|\,\text{model with new routers})+\lambda\cdot(\text{experts entering the top 8 that were not used recently})$,
+on unlabelled text. $\lambda$ traces reads against loss.
+
+\textbf{Needs} a machine that holds the model with room for backpropagation (48 GB or more). \textbf{Success:} 10 reads a token at
+the loss where the present rules need 33 to 46. Full design: \texttt{train\_router/SETUP.md}. Nothing of it has been run.
+\end{document}
