@@ -24,6 +24,7 @@ and settings involved.
 | [Team of agents](agents/README.md) | `locals run`: planning, versions of each part, the check after every write, combining and repairing, the sandbox |
 | [Benchmarks](benchmarks/README.md) | Every result measured so far, in one place: speed by requests, Mac and model, other servers, agents end to end, long conversations, quality, sampling and reliability |
 | [Measurements](measurements/README.md) | Every benchmark behind the numbers in the README, what else was measured, and how to repeat it |
+| [Speed and quality against other engines](measurements/engine-quality/README.md) | Inkling 2 Mini and Qwen4-35B-A3B on a 24 GB Mac in Locals, stock MLX, oMLX, MTPLX, llama.cpp, Magnitude, Strata and TensorFold: tokens per second against fidelity to the release, long documents, tool calls, the method fixed beforehand, charts |
 
 The [tests](../tests/README.md) and [examples](../examples/README.md) folders
 have their own pages.

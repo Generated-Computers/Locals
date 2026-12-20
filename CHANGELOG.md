@@ -2,6 +2,13 @@
 
 ## 0.2.3 (unreleased)
 
+- A speed-and-quality comparison with other Mac engines on Inkling 2 Mini and Qwen4-35B-A3B (a 24 GB M4 Pro, 16
+  to 19 December 2026): `docs/measurements/engine-quality/` holds the report, the method written before the
+  engines were compared, every command, the charts and the scripts; a summary is section 18 of
+  `docs/benchmarks/README.md`. On Qwen4-35B-A3B Locals is the fastest (68 tokens/s for one request, oMLX 56) and
+  its converter's build mid-field on fidelity to the release (91.3%; the best builds 93 to 94%). On Inkling 2
+  Mini for one request oMLX and MTPLX are faster (41 and 43 tokens/s against 33) with their memory guards
+  relaxed, and Locals leads with two at once.
 - Qwen4-35B-A3B reads long texts on a 24 GB Mac: documents of up to 31,500 tokens are read and answered, where a
   4,000-token one took the Mac to 3% of its memory free. The output is the same bit for bit.
   - A prompt's pass held 1.4 to 1.7 GB over the weights for 1,024 tokens, where that Mac has 2.5 GB beside this

@@ -1043,6 +1043,59 @@ request (15.7 tokens/s against 16.0). Four questions were asked of both builds, 
 changes on these 4-bit weights is not shown here; it was made from the bfloat16 weights, and its own files were
 not run.
 
+## 18. Speed and quality against other engines (M4 Pro, 24 GB)
+
+Inkling 2 Mini and Qwen4-35B-A3B on one MacBook Pro (M4 Pro, 24 GB), 16 to 19 December 2026, each engine on the
+build its own documentation recommends that fits. Speed is tokens per second end to end on 256-token replies;
+quality is the share of a reply's tokens that are the release's own first choice (24 prompts, temperature 0, the
+release computed in float32). The method was fixed before the engines were compared. The whole report, with
+every engine that could not run, every command, the limits and the scripts:
+[Speed and quality of Mac inference engines](../measurements/engine-quality/README.md).
+
+<img alt="Qwen4-35B-A3B, one request: Locals 68 tokens/s at 93.4%, oMLX 56 at 90.0%, Strata 42 at 86.7%, Magnitude 41 at 94.0% (sampled), stock MLX 30 at 92.3%, TensorFold 13 at 93.7%." src="../measurements/engine-quality/charts/quad-qwen4-1.svg#gh-light-mode-only" width="100%">
+<img alt="Qwen4-35B-A3B, one request: Locals 68 tokens/s at 93.4%, oMLX 56 at 90.0%, Strata 42 at 86.7%, Magnitude 41 at 94.0% (sampled), stock MLX 30 at 92.3%, TensorFold 13 at 93.7%." src="../measurements/engine-quality/charts/quad-qwen4-1-dark.svg#gh-dark-mode-only" width="100%">
+
+**Qwen4-35B-A3B** (Locals with its drafting head off; its build of 17 December was rounded against calibration
+text after the comparison, and that converter change is not in this repository yet):
+
+| Engine | Release's first choice (95% interval) | Tokens/s, 1 request | Tokens/s, 2 at once |
+|---|---|---|---|
+| Locals, build of 17 December | 93.4% (91.3 to 95.2) | 68.0 | 103.6 |
+| Locals, the converter's build | 91.3% (89.4 to 93.3) | 68.1 | 105.7 |
+| Stock MLX, same weights | 92.3% (89.9 to 94.4) | 30.3 | 54.9 |
+| oMLX 0.8.5 (`--memory-guard aggressive`) | 90.0% (87.4 to 92.5) | 55.7 | 74.9 |
+| Magnitude 0.3.34 (samples at temperature 0) | 94.0% (92.2 to 95.6) | 40.7 | 56.3 |
+| Strata 0.1.83, Compact pack | 86.7% (82.3 to 90.7) | 41.6 | 42.5 |
+| TensorFold 1.4.4, TFQ-2.50 | 93.7% (92.0 to 95.6) | 12.5 | 12.6 |
+| llama.cpp b12977, UD-IQ2_M | 93.1% (91.1 to 95.0), 17 replies | stopped by memory | stopped by memory |
+
+Locals is the fastest; on quality the top four are inside each other's intervals, and Locals is not the highest.
+
+<img alt="Inkling 2 Mini, one request: MTPLX 43 tokens/s at 97.4%, oMLX 42 at 99.1%, Locals 33 at 98.9%, llama.cpp 18 at 98.3%, stock MLX 17 at 98.7%." src="../measurements/engine-quality/charts/quad-inkling-1.svg#gh-light-mode-only" width="100%">
+<img alt="Inkling 2 Mini, one request: MTPLX 43 tokens/s at 97.4%, oMLX 42 at 99.1%, Locals 33 at 98.9%, llama.cpp 18 at 98.3%, stock MLX 17 at 98.7%." src="../measurements/engine-quality/charts/quad-inkling-1-dark.svg#gh-dark-mode-only" width="100%">
+
+**Inkling 2 Mini**:
+
+| Engine | Release's first choice (95% interval) | Tokens/s, 1 request | Tokens/s, 2 at once |
+|---|---|---|---|
+| Locals | 98.9% (98.4 to 99.3) | 32.8 | 50.3 |
+| Stock MLX, same weights | 98.7% (98.2 to 99.2) | 16.9 | 30.3 |
+| oMLX 0.8.5 (`--memory-guard aggressive`) | 99.1% (98.6 to 99.5) | 41.5 | failed |
+| MTPLX 3.1.0 (`--allow-swap`) | 97.4% (96.3 to 98.4) | 43.2 | 41.4 |
+| llama.cpp b12977, Q4_K | 98.3% (97.8 to 98.8) | 17.9 | 22.9 |
+
+For one request Locals is not the fastest here: oMLX and MTPLX are faster once the memory guard that refuses the
+model on this Mac is relaxed. With two at once Locals leads.
+
+**Long documents and tool calls** (Locals, stock MLX on the same weights, llama.cpp on Inkling): Inkling 2 Mini
+documents up to 14,600 tokens finished only on Locals (43 of 48 answers right, read at 300 tokens/s, a follow-up's
+first token after 0.5 s); Qwen4-35B-A3B's documents up to 31,500 tokens (95 of 96 right, read at 438 to 612 tokens/s, a follow-up's first
+token after 0.19 to 0.33 s) are in the report and the [changelog](../../CHANGELOG.md); 32 of 32 tool calls right on every engine, Locals about twice as
+fast a call as stock MLX.
+
+One Mac at its memory limit, one run of each set, small sets: differences under a point of fidelity are not
+established.
+
 ## How the measurements were made
 
 - **Decode speed**: n requests at once, 256 tokens each with the end-of-text token
