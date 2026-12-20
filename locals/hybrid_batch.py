@@ -721,6 +721,9 @@ class HybridBatchEngine(BatchEngine):
                     per = max(per, int(k.weight.shape[0]) + int(v.weight.shape[0]))
             self._kv_layers = max(1, n_kv + n_q)
             self._kv_tok = max(1, n_kv) * per * 2 if not n_q else n_kv * per * 2 + n_q * (per + per * 4 // 64)
+            own = getattr(self.lm, "kv_bytes_per_token", None)  # (a model that counts its own: Qwen4, qwen4_moe.py)
+            if own:
+                self._kv_tok = int(own)
         return self._kv_tok
 
     def _row_state(self) -> int:

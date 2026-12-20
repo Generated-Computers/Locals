@@ -2,6 +2,43 @@
 
 ## 0.2.3 (unreleased)
 
+- Qwen4-35B-A3B reads long texts on a 24 GB Mac: documents of up to 31,500 tokens are read and answered, where a
+  4,000-token one took the Mac to 3% of its memory free. The output is the same bit for bit.
+  - A prompt's pass held 1.4 to 1.7 GB over the weights for 1,024 tokens, where that Mac has 2.5 GB beside this
+    model and a token's own state is 25.6 KB. Each layer's cache was left for the pass's end, and kept what it was
+    cut from (14 MB a layer, 0.6 GB by the last); and the layers were handed to the GPU without waiting, so every
+    layer's buffers were held at once. A pass of 128 tokens or more now evaluates a layer's cache with the layer
+    (`qwen4_fast._held`), and where the weights leave under 8 GB it waits for each half of a layer
+    (`qwen4_fast.read_waits`; `LOCALS_QWEN4_READ_WAIT=1` or `0`): 0.36 to 0.7 GB, for 4.5% of the reading speed
+    in process (619 tokens/s against 648). The n-gram layer's gate, 0.66 GB at once, is made 128 tokens at a time
+    from the two projections of the whole pass (`PLE.SLICE`).
+  - The server kept no prefix for this model's follow-up questions. Its guard counted 41 KB a token (now the
+    model's own count, `kv_bytes_per_token`) and the room of a 2,048-token read whatever was left to read
+    (`read_room_by_size`), and a prefix under 1,024 tokens was not kept (`checkpoint_tokens` = 256). The first
+    token of a question about a document already read: 0.19 s after 930 tokens where it was 1.49, 0.20 s after
+    2,863 where it was 4.47.
+  - For every model: a system message under 4,096 characters that starts as an earlier, different one was read
+    again for every question about it. What the two share is too short to keep, so the whole message is kept.
+  - Measured through the server on an M4 Pro with 24 GB, four documents a size, three questions each, a number
+    to find or add up from the text (one run a size):
+
+    | Document, tokens | Right | Read, tokens/s | A follow-up's first token | Written, tokens/s |
+    |---|---|---|---|---|
+    | 930 | 12 of 12 | 506 | 0.19 s | 71.9 |
+    | 1,939 | 12 of 12 | 579 | 0.20 s | 69.7 |
+    | 2,863 | 12 of 12 | 612 | 0.20 s | 68.8 |
+    | 3,860 | 12 of 12 | 585 | 0.21 s | 68.0 |
+    | 7,708 | 12 of 12 | 581 | 0.23 s | 68.2 |
+    | 15,373 | 12 of 12 | 535 | 0.28 s | 67.5 |
+    | 23,099 | 11 of 12 | 489 | 0.33 s | 66.6 |
+    | 31,497 | 12 of 12 | 438 | 0.4 s, or 71 s read again | 65.6 |
+
+    The Mac's memory was 5% free at the lowest, at 31,497 tokens (8 to 9% at 23,099 in earlier runs). Before, the
+    first three sizes ran (36 of 36 right) and the fourth was stopped at 3% free.
+  - Not done: at 31,497 tokens one follow-up in two is read again, since no second copy of a 0.8 GB state fits
+    (a kept prefix shared with the running request, not copied, is the next thing to try); a 40,000-token
+    document took the Mac to 4% free and was stopped; reading slows with the context, 612 tokens/s to 438.
+    Nothing here was run on a Mac with more memory, where the pass does not wait.
 - Meta's Muse Glimmer 1.5 runs in Locals: `--model muse-glimmer` (`meta-models/Muse-Glimmer-1.5-30B`, released
   2026-12-18; `convert_muse.py`, `muse_fast.py`; mlx-lm 0.32.2 has the architecture), and with AtomicChat's
   uncensored adapter `--model muse-glimmer-uncensored` (`models/muse_glimmer.py`). A dense model of 29.6B parameters

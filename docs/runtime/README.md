@@ -946,6 +946,24 @@ no head (prompt states saved on the SSD are kept apart, `@nodraft`); `LOCALS_QWE
 `LOCALS_QWEN4_DRAFT_DEPTH`, `LOCALS_QWEN4_DRAFT_TOKEN_COST` and `LOCALS_QWEN4_DRAFT_MODEL_COST` set what the engine
 weighs a draft by. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
+**A prompt's pass** (`FusedLayer.__call__` for `READ_ROWS` = 128 rows or more). The state a token leaves is small
+(keys and values of two heads in ten attention layers and the indexer's: 25.6 KB, `kv_bytes_per_token`), and what
+limited the context on a 24 GB Mac was the pass itself: 1.4 to 1.7 GB over the weights for 1,024 tokens, with 2.5 GB
+beside the model. Two things held it. A layer's cache was evaluated at the pass's end, and until then each kept what
+it was cut from (a gated delta layer's last inputs: the whole pass's, 14 MB a layer); and a layer was handed to the
+GPU without waiting for the one before, so the buffers of all forty were allocated at once. Now a layer's cache is
+evaluated with the layer (`_held`: 1.0 GB), and where the weights leave under 8 GB of the GPU's limit the pass waits
+for each half of a layer (`read_waits`, `LOCALS_QWEN4_READ_WAIT`): 0.36 to 0.7 GB (1.1 GB after 16,000 tokens), at
+619 tokens/s where not waiting reads 648. The n-gram layer's gate is a dozen float32 arrays of the four streams
+(0.66 GB for 1,024 tokens), and a token's gate reads that token alone, so it is made `PLE.SLICE` = 128 tokens at a
+time. The two projections before it stay whole: a matrix product of fewer rows rounds differently, and the pass
+must give the same numbers. `tests/test_qwen4.py` compares the pass in pieces with the pass in one, bit for bit, in
+its output and every cache. Through the server on a 24 GB M4 Pro (19 December 2026): documents of 930 to 31,497
+tokens read at 506 to 612 tokens/s up to 7,708 tokens, 535 at 15,373, 489 at 23,099, 438 at 31,497, 95 of 96
+questions about them right, the first token of a follow-up question after 0.19 to 0.33 s, the Mac 5% free at the
+lowest; at 31,497 tokens one follow-up in two is read again (no room for a second copy of the state), and a
+40,000-token document was stopped at 4% free.
+
 ## ZAYA1.5-8B-Diffusion (`models/zaya.py`, `zaya_fast.py`)
 
 Zyphra's ZAYA1.5-8B-Diffusion (`model_type: zaya`; ZAYA1's network, which transformers has as `ZayaForCausalLM`)

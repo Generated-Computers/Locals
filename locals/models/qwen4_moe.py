@@ -517,6 +517,22 @@ class PLE(nn.Module):
             hist = np.concatenate([np.full((hist.shape[0], self.context - hist.shape[1]), self.eos, np.int64), hist], axis=1)
         return hist[:, -self.context:]
 
+    # The gate is a dozen float32 arrays of a token's four streams each: for a 1,024-token pass 0.66 GB at once,
+    # the largest of the pass. A token's gate reads that token alone, so a long pass makes it SLICE tokens at a time
+    # from the two projections of the whole pass (a product of fewer rows rounds differently: those stay whole).
+    SLICE = 128
+
+    def _gated(self, keys: mx.array, values: mx.array, streams: mx.array) -> mx.array:
+        """The table's ``values`` for each token, gated by how its rows' ``keys`` agree with the streams: (B, L, 4 x
+        hidden)."""
+        B, L, wide = streams.shape
+        shape = (B, L, self.n, self.dims)
+        key = self.norm_key(keys).reshape(shape).astype(mx.float32)
+        query = self.norm_query(streams).reshape(shape).astype(mx.float32)
+        gate = (key * query).sum(axis=-1, keepdims=True) / (self.dims ** 0.5)
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+        return (mx.sigmoid(gate) * values.astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
+
     def __call__(self, streams: mx.array, tokens: mx.array, state: Optional[Any] = None) -> mx.array:
         B, L, wide = streams.shape
         toks = np.array(tokens).astype(np.int64)
@@ -534,12 +550,16 @@ class PLE(nn.Module):
             state[1] = mx.array(last.astype(np.float32))  # (as floats, exact: the engine keeps a layer's arrays as one kind)
             if getattr(state, "want_states", False) and L > 1:  # (what the engine takes a pass back to: as fuse.py's layers)
                 state.token_states = mx.array(np.stack([self._last(before, toks[:, : i + 1]) for i in range(L)]).astype(np.float32))
-        shape = (B, L, self.n, self.dims)
-        key = self.norm_key(self.key_proj(emb)).reshape(shape).astype(mx.float32)
-        query = self.norm_query(streams).reshape(shape).astype(mx.float32)
-        gate = (key * query).sum(axis=-1, keepdims=True) / (self.dims ** 0.5)
-        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
-        gated = (mx.sigmoid(gate) * self.value_proj(emb).astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
+        keys, values = self.key_proj(emb), self.value_proj(emb)
+        if L >= 2 * self.SLICE:  # (a prompt)
+            parts = []
+            for s in range(0, L, self.SLICE):
+                e = s + self.SLICE
+                parts.append(self._gated(keys[:, s:e], values[:, s:e], streams[:, s:e]))
+                mx.eval(parts[-1])
+            gated = mx.concatenate(parts, axis=1)
+        else:
+            gated = self._gated(keys, values, streams)
         normed = self.norm_conv(gated)
         keep = (self.kernel - 1) * self.dilation
         prev = state[0] if state is not None and state[0] is not None else mx.zeros((B, keep, wide), dtype=normed.dtype)
@@ -793,11 +813,24 @@ class TextModel(nn.Module):
     # The server's prompt cache where the weights leave it no room of its own (16 GB of a 24 GB Mac's 20.5): a
     # 40,000-token conversation's keys and values, where the default would be 1.5 GB.
     prompt_cache_bytes = 1 << 30
+    # A pass over a prompt holds memory by its size (qwen4_fast.READ_ROWS), and the engine reads this model's prompts
+    # in passes of ``prefill_chunk_tokens`` at most: the room it keeps for a read is then that of a pass of the
+    # tokens left to read, not of 2,048 (1.5 GB where none that long was ever recorded: a 23,000-token document's
+    # state was handed to the first follow-up question with no copy kept, and the second read it all again, 46 s).
+    read_room_by_size = True
+    # A prefix of 256 tokens or more is kept for the next request (the server's default is 1,024, a second and a
+    # half of reading here: a 930-token document was read again for every question about it).
+    checkpoint_tokens = 256
 
     def __init__(self, args: TextArgs):
         super().__init__()
         self.args = args
         self.model_type = args.model_type
+        # What a token adds to a text's state, for the engine's memory guard: keys and values of two heads in each
+        # attention layer and the indexer's of one, in 16 bits (25.6 KB with the release's sizes; counted from the
+        # caches' number and the widest projection it was 41 KB).
+        full = sum(t != "linear_attention" for t in args.layer_types)
+        self.kv_bytes_per_token = full * 4 * (args.num_key_value_heads * args.head_dim + args.indexer_kv_heads * args.indexer_head_dim)
         self.model = Body(args)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
@@ -863,6 +896,8 @@ class ModelArgs(BaseModelArgs):
 
 
 class Model(nn.Module):
+    checkpoint_tokens = TextModel.checkpoint_tokens  # (the server asks the loaded model)
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
