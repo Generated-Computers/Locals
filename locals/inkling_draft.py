@@ -20,13 +20,14 @@ import mlx.nn as nn
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 
+_FOLD_GROUP = 64
+_FOLD_BITS = 8
+_FOLD_TILE = 8192
+
+
 def _stored(cache):
-    """The keys and values a cache holds (any of mlx-lm's four kinds; a window's in whatever order: the positions
-    are in the keys)."""
-    if hasattr(cache, "max_size"):
-        return cache.keys, cache.values
-    n = cache._idx if hasattr(cache, "_idx") else cache.offset
-    return cache.keys[..., :n, :], cache.values[..., :n, :]
+    """The keys and values written to ``cache`` (excludes unwritten padding rows)."""
+    return cache.keys_and_values()
 
 
 class DraftAttention(nn.Module):
@@ -137,25 +138,31 @@ class Drafter(nn.Module):
         return list(self.cfg["target_layer_ids"])
 
     def bind(self, target) -> "Drafter":
-        """The target whose embedding and output layer the draft model uses. The recurrent head's projection is
-        folded into the output layer once (a tile of the vocabulary at a time): 256 numbers a token."""
+        """Fold the recurrent head's projection into the target's output layer (8-bit when ``markov_rank`` is a
+        multiple of ``_FOLD_GROUP``, else ``dtype``)."""
         object.__setattr__(self, "_target", target)
         head = target.lm_head
         proj = self.markov_head.hidden_out.weight.astype(mx.float32)
         bias = self.markov_head.hidden_out.bias.astype(mx.float32)
         dtype = self.markov_head.hidden_out.weight.dtype
+        quant = proj.shape[1] % _FOLD_GROUP == 0
         ws, bs = [], []
-        for a in range(0, head.weight.shape[0], 8192):
-            rows = slice(a, a + 8192)
+        for a in range(0, self.unpadded, _FOLD_TILE):
+            rows = slice(a, min(a + _FOLD_TILE, self.unpadded))
             w = head.weight[rows]
             if isinstance(head, nn.QuantizedLinear):
                 w = mx.dequantize(w, head.scales[rows], head.biases[rows] if "biases" in head else None,
                                   group_size=head.group_size, bits=head.bits, mode=head.mode)
             w = w.astype(mx.float32)
-            ws.append((w @ proj).astype(dtype)), bs.append((w @ bias).astype(dtype))
+            p = w @ proj
+            ws.append(mx.quantize(p, group_size=_FOLD_GROUP, bits=_FOLD_BITS) if quant else p.astype(dtype))
+            bs.append((w @ bias).astype(dtype))
             mx.eval(ws[-1], bs[-1])
-        fold = (mx.concatenate(ws), mx.concatenate(bs))
-        mx.eval(fold)
+        if quant:
+            fold = (*tuple(mx.concatenate(p) for p in zip(*ws)), mx.concatenate(bs))
+        else:
+            fold = (mx.concatenate(ws), None, None, mx.concatenate(bs))
+        mx.eval(*(a for a in fold if a is not None))
         object.__setattr__(self, "_fold", fold)
         return self
 
@@ -193,20 +200,22 @@ class Drafter(nn.Module):
         for layer, entry in zip(self.layers, cache):
             x, residual = layer(x, residual, entry)
         x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1: count + 1]
-        base = target.lm_head(x).astype(x.dtype)
         ctx = self.markov_head.context(x, self.mix(feats[:, -1:], -1, self.markov_head.dflare_norm))
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)
-        fold_w, fold_b = self._fold
+        w, scales, biases, bias = self._fold
+        base = target.lm_head(x).astype(x.dtype)[0, :, : self.unpadded] + bias
         # (the recurrent head moves a position's logits by what was drafted before it, and far: applied to the 64
         # tokens the block favours alone, the target kept 3.5 of 7 tokens where it keeps 6.2)
-        prev, tokens, probs = mx.array([anchor], dtype=mx.int32), [], []
+        prev, tokens, rows = mx.array([anchor], dtype=mx.int32), [], []
         for i in range(count):
             state, latent = self.markov_head.step(state, prev, ctx[:, i])
-            logits = base[:, i] + mx.addmm(fold_b, latent, fold_w.T)
-            if self.softcap:
-                logits = self.softcap * mx.tanh(logits.astype(mx.float32) / self.softcap)
-            logits = logits[:, : self.unpadded].astype(mx.float32)
+            delta = (mx.quantized_matmul(latent, w, scales, biases, transpose=True, group_size=_FOLD_GROUP, bits=_FOLD_BITS)
+                     if scales is not None else latent @ w.T)
+            logits = base[i] + delta
             prev = mx.argmax(logits, axis=-1).astype(mx.int32)
-            probs.append(mx.exp(mx.max(logits, axis=-1) - mx.logsumexp(logits, axis=-1)))
+            rows.append(logits)
             tokens.append(prev)
-        return mx.concatenate(tokens), mx.concatenate(probs)
+        logits = mx.concatenate(rows).astype(mx.float32)
+        if self.softcap:
+            logits = self.softcap * mx.tanh(logits / self.softcap)
+        return mx.concatenate(tokens), mx.exp(mx.max(logits, axis=-1) - mx.logsumexp(logits, axis=-1))
