@@ -1,0 +1,239 @@
+[
+ {
+  "label": "inkling_locals",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "Locals",
+  "build": "its own: experts NVFP4 as released, attention and head 8-bit (15.6 GB)",
+  "config": "python -m locals.server --model ~/models/Inkling-2-Mini-MLX-nvfp4 --slots 4 --temp 0 (upstream main 0c86f15, defaults: draft model on)"
+ },
+ {
+  "label": "inkling_mlx",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "Stock MLX (same weights)",
+  "build": "the same files as Locals",
+  "kind": "control",
+  "config": "python -m locals.server --engines mlx --preload mlx (mlx-lm 0.32.2's generator on the plain model code; mlx-lm itself has no Inkling 2 support yet)",
+  "short": "Stock MLX, Locals' weights"
+ },
+ {
+  "label": "inkling_mtplx",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "MTPLX 3.1.0 (--allow-swap)",
+  "build": "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed (16.0 GB)",
+  "config": "mtplx serve --model PACK --reasoning off --allow-swap",
+  "note": "with its default guard every request was refused (HTTP 507, 'the other apps on this Mac leave 2.1 GiB free'); --allow-swap is the override its message names; MTP drafting on, its default",
+  "short": "MTPLX (--allow-swap)"
+ },
+ {
+  "label": "inkling_llamacpp",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "llama.cpp b12977",
+  "build": "Inkling-2-Mini-AD-Q4_K.gguf (16.5 GB, imatrix Q4_K)",
+  "config": "llama-server -m GGUF -ngl 99 -fa on -np 2 -c 16384",
+  "note": "Homebrew's build; no drafting (its dspark draft file was not downloaded); the task set was stopped by the memory rule at item 2 (swap had grown 1.1 GB)",
+  "task_drop": true,
+  "short": "llama.cpp"
+ },
+ {
+  "label": "inkling_tensorfold",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "TensorFold 1.4.4",
+  "build": "three builds tried",
+  "cannot": "could not load any Inkling 2 Mini build tried: Locals' build ('bits must be 4 for Inkling 2 Mini MLX affine4'), oMLX's oQ4e-mtp ('MissingTensor') and TensorFold/Inkling-2-Mini-TFQ-4.00, the pack its own model card marks for a 24 GB Mac ('checkpoint has no tensor ... w13_weight'; 1.4.4 lists formats tfq3 and tfq5, the pack is TFP6); the checkpoint its documentation serves (NVFP4, 20.8 GiB) is 'more than the GPU may hold' by its own catalog"
+ },
+ {
+  "label": "inkling_omlx",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "oMLX 0.8.5 (--memory-guard aggressive)",
+  "build": "mlx-community/Inkling-2-Mini-oQ4e-mtp (16.9 GB)",
+  "config": "omlx-cli serve --model-dir DIR --memory-guard aggressive, Lightning MTP enabled for the model (model_settings.json: mtp_enabled)",
+  "note": "with its default guard it refused to load the build (HTTP 507, 'Model (17.16GB) does not fit under the dynamic memory ceiling (14.49GB)'); 'aggressive' is the tier its message names. Even so its prefill guard rejected prompts at times: with 2 requests at once one got no reply, and 19 of the first 30 task replies were cut off without an end, so neither is reported; its text endpoint sends a reply in one piece, so the fidelity replies' rate is whole replies over their whole time",
+  "speed_drop": [
+   2
+  ],
+  "task_drop": true,
+  "short": "oMLX (guard relaxed)"
+ },
+ {
+  "label": "inkling_splash",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "Splash 1.8.2",
+  "cannot": "needs macOS 26.4 or later (this Mac: 15.7.7)"
+ },
+ {
+  "label": "inkling_mlxserve",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "mlx-serve 26.12.4",
+  "cannot": "needs macOS 26.2 or later"
+ },
+ {
+  "label": "inkling_rapid",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "Rapid-MLX 1.1.9",
+  "cannot": "its Inkling entry is a modified model (extra looping) that asks for 32 GB"
+ },
+ {
+  "label": "inkling_ds4",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "DwarfStar 4 (ds4)",
+  "cannot": "does not support Inkling (DeepSeek V4, GLM 5, Qwen3.8-Flash-Next and Qwen4 only)"
+ },
+ {
+  "label": "inkling_swiftlet",
+  "model_key": "inkling",
+  "model": "Inkling 2 Mini",
+  "engine": "Swiftlet 0.1.0",
+  "cannot": "runs only its own packs of Qwen3.6-35B-A3B and Qwen3-Next-80B"
+ },
+ {
+  "label": "qwen4_locals_cal",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Locals, re-quantized build (drafting head off)",
+  "short": "Locals, new build",
+  "build": "the same tensors, bits and size as its build, rounded against calibration text (GPTQ; build/requant_qwen4.py), 17 December",
+  "config": "LOCALS_QWEN4_DRAFT=0 python -m locals.server --model ~/models/Qwen4-35B-A3B-MLX-mixed-3-4bit-cal --slots 4 --temp 0; requests with reasoning_effort none",
+  "note": "made after the comparison, from its result: not one of the builds the engines shipped on 16 December"
+ },
+ {
+  "label": "qwen4_locals_nodraft",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Locals (drafting head off)",
+  "build": "its own: experts 3-bit, the rest 4 and 8-bit (17.1 GB in memory, table of 20.5 GB on the SSD)",
+  "config": "LOCALS_QWEN4_DRAFT=0 python -m locals.server --model ~/models/Qwen4-35B-A3B-MLX-mixed-3-4bit --slots 4 --temp 0; requests with reasoning_effort none",
+  "note": "the only Locals configuration that finished all three sets within the memory rule (lowest free memory 5%)",
+  "short": "Locals, old build"
+ },
+ {
+  "label": "qwen4_locals",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Locals (defaults)",
+  "build": "the same, with its 0.5 GB drafting head (17.5 GB in memory)",
+  "config": "python -m locals.server --model ~/models/Qwen4-35B-A3B-MLX-mixed-3-4bit --slots 4 --temp 0",
+  "note": "stopped by the memory rule (4% free) after 21 of the 24 fidelity replies, and again after 8 tasks, on three tries; its speed set ran in a separate start, with the model thinking (Locals' default for this model)",
+  "task_drop": true,
+  "short": "Locals, defaults",
+  "chart": false
+ },
+ {
+  "label": "qwen4_mlx",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Stock MLX (same weights)",
+  "build": "the same files as Locals",
+  "kind": "control",
+  "config": "python -m locals.server --engines mlx --preload mlx (mlx-lm 0.32.2's generator on the plain model code); tasks with reasoning_effort none",
+  "short": "Stock MLX, Locals' weights",
+  "task_drop": true,
+  "note": "its task set was stopped by the memory rule (4% free) after 100 items, 90 of them right; its speed set ran with the model thinking (the server's default for this model)"
+ },
+ {
+  "label": "qwen4_omlx",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "oMLX 0.8.5 (--memory-guard aggressive)",
+  "build": "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp: half of the weights 2-bit (14.7 GB in memory, 27.8 GB on disk)",
+  "config": "omlx-cli serve --model-dir DIR --memory-guard aggressive, Lightning MTP enabled; requests with enable_thinking false",
+  "note": "with its default guard it refused to load ('Model (14.69GB) does not fit under the dynamic memory ceiling (14.39GB)'); its larger builds (oQ3e-mtp 30.9 GB, oQ4e-mtp 35.2 GB) do not fit this Mac",
+  "short": "oMLX (guard relaxed)"
+ },
+ {
+  "label": "qwen4_magnitude",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Magnitude 0.3.34 (samples)",
+  "short": "Magnitude (samples)",
+  "build": "unsloth/Qwen4-35B-A3B-GGUF UD-IQ2_M (15.1 GB + 11.5 GB table)",
+  "config": "magnitude serve; models folders add DIR; models context ID 32768; models load ID (drafter: the model's own MTP heads, its preselection); requests with reasoning_effort none",
+  "note": "it ignores temperature 0 (two identical requests gave different replies; its parameter list has no temperature), so its replies are sampled and its fidelity is that of sampled text; no text endpoint, so the fidelity prompts went through chat (prompt token counts matched on all 24); 26% memory free at its lowest"
+ },
+ {
+  "label": "qwen4_strata",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Strata 0.1.83",
+  "short": "Strata",
+  "build": "strata-engine/Qwen4-35B-A3B-Strata Compact (11.5 GB + 11.5 GB table + MTP)",
+  "config": "strata launch --model-path Compact.strata --effort off --vision off --context 32k (defaults: int8 cache, MTP drafting)",
+  "note": "its larger Compact-v3 pack (15.3 GB) took free memory from 18% to 2% in two seconds while loading and was killed by the guard; fidelity prompts through chat (no text endpoint; token counts matched)"
+ },
+ {
+  "label": "qwen4_tensorfold",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "TensorFold 1.4.4",
+  "short": "TensorFold",
+  "build": "TensorFold/Qwen4-35B-A3B-TFQ-2.50 (36.0 GB on disk)",
+  "config": "tensorfold serve TensorFold/Qwen4-35B-A3B-TFQ-2.50 --no-thinking --parallel 2 (drafts: copies only, its default for this pack)",
+  "note": "task set skipped: at 12.5 tokens/s it would take over an hour"
+ },
+ {
+  "label": "qwen4_llamacpp",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "llama.cpp b12977",
+  "short": "llama.cpp",
+  "build": "unsloth UD-IQ2_M (15.1 GB + table) with its MTP draft (1.6 GB)",
+  "config": "llama-server -m GGUF -ngl 99 -fa on -np 2 -c 16384 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-model MTP.gguf",
+  "note": "stopped by the memory rule after 17 of 24 fidelity replies (swap had grown 1.1 GB at 8% free); the 3-bit tier (UD-IQ3_XXS, 17.2 GB) was stopped three times, after 0 to 14 replies",
+  "task_drop": true
+ },
+ {
+  "label": "qwen4_llamacpp_iq3",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "llama.cpp b12977, 3-bit tier",
+  "short": "llama.cpp (3-bit)",
+  "build": "unsloth UD-IQ3_XXS (17.2 GB + table)",
+  "config": "llama-server -m GGUF -ngl 99 -fa on -np 2 -c 16384",
+  "note": "stopped by the memory rule after 10 replies",
+  "task_drop": true
+ },
+ {
+  "label": "qwen4_mtplx",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "MTPLX 3.1.0",
+  "cannot": "its own packs need 24 GiB or more resident (published); on Locals' build it refuses ('at least 18.3 GiB resident plus 8 GiB system headroom is required'); on oMLX's 2.5-bit build it keeps the n-gram table in memory ('27.9 GiB resident plus 8 GiB'); its converter (`mtplx forge`) accepts that build but must load it whole to verify it (35 GiB)"
+ },
+ {
+  "label": "qwen4_rapid",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Rapid-MLX 1.1.9",
+  "cannot": "its own Qwen4 entry 'needs a Mac with at least 32 GB of unified memory'; on oMLX's 2.5-bit build it refuses at preflight ('needs ~32 GB'), and with the preflight skipped its SSD offload cannot read that build's table ('invalid or duplicate PLE safetensors entry')"
+ },
+ {
+  "label": "qwen4_ds4",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "DwarfStar 4 (ds4)",
+  "cannot": "built here from source, but not run: its only Qwen4 file is 66.3 GB and the disk had 66 to 69 GB free, which leaves no room for swap; its converter makes Q4 files only, from the 114 GB release. Runnable if 15 GB more disk is freed"
+ },
+ {
+  "label": "qwen4_splash",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Splash 1.8.2, mlx-serve 26.12.4",
+  "cannot": "need macOS 26.4 and 26.2 (this Mac: 15.7.7)"
+ },
+ {
+  "label": "qwen4_swiftlet",
+  "model_key": "qwen4",
+  "model": "Qwen4-35B-A3B",
+  "engine": "Swiftlet 0.1.0",
+  "cannot": "runs Qwen3-Next and Qwen3.5/3.6 packs only; no Qwen4 support (its README)"
+ }
+]
