@@ -1,0 +1,1 @@
+{"exact": {"rule": "exact"}, "bias_0.5": {"rule": "bias", "x": 0.5}, "bias_1.0": {"rule": "bias", "x": 1.0}, "bias_1.5": {"rule": "bias", "x": 1.5}, "bias_2.5": {"rule": "bias", "x": 2.5}}

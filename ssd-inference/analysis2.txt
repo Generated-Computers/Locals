@@ -1,0 +1,25 @@
+E4. entropy of the stored codes (layers 5 and 20, experts 0..7)
+   layer 5 gate_proj scales (bf16): zlib keeps 65.3%
+   layer 5 gate_proj: 3-bit codes, histogram [0.023, 0.037, 0.1, 0.201, 0.263, 0.213, 0.112, 0.051]  entropy 2.651 bits (given the previous code 2.650); zlib keeps 97.0%
+   layer 5 up_proj scales (bf16): zlib keeps 64.9%
+   layer 5 up_proj: 3-bit codes, histogram [0.023, 0.037, 0.101, 0.201, 0.262, 0.212, 0.112, 0.051]  entropy 2.656 bits (given the previous code 2.656); zlib keeps 97.1%
+   layer 5 down_proj scales (bf16): zlib keeps 66.8%
+   layer 5 down_proj: 3-bit codes, histogram [0.023, 0.039, 0.105, 0.201, 0.257, 0.209, 0.113, 0.053]  entropy 2.671 bits (given the previous code 2.670); zlib keeps 97.2%
+   layer 20 gate_proj scales (bf16): zlib keeps 65.4%
+   layer 20 gate_proj: 3-bit codes, histogram [0.023, 0.04, 0.105, 0.201, 0.256, 0.209, 0.113, 0.053]  entropy 2.673 bits (given the previous code 2.672); zlib keeps 97.2%
+   layer 20 up_proj scales (bf16): zlib keeps 64.7%
+   layer 20 up_proj: 3-bit codes, histogram [0.023, 0.04, 0.106, 0.201, 0.255, 0.208, 0.114, 0.053]  entropy 2.675 bits (given the previous code 2.675); zlib keeps 97.2%
+   layer 20 down_proj scales (bf16): zlib keeps 66.0%
+   layer 20 down_proj: 3-bit codes, histogram [0.023, 0.039, 0.105, 0.202, 0.257, 0.209, 0.113, 0.053]  entropy 2.672 bits (given the previous code 2.671); zlib keeps 97.2%
+
+E2. one sweep serving B rows from B different texts: distinct experts per layer as a share of 8B
+   B= 2: 98.1% of 16 (= 15.7 distinct experts a layer; 8 for one row)
+   B= 4: 94.1% of 32 (= 30.1 distinct experts a layer; 8 for one row)
+   B= 8: 87.3% of 64 (= 55.8 distinct experts a layer; 8 for one row)
+   B=10: 84.3% of 80 (= 67.5 distinct experts a layer; 8 for one row)
+
+E3. a guess from the token alone: the experts the same token used the last time it occurred (any earlier text)
+   key = token: seen before at 76.4% of positions; recall there by layer group: 0-1: 65%, 2-4: 55%, 5-9: 49%, 10-19: 45%, 20-39: 41%
+      by layer: 72 59 50 60 56 49 53 52 49 42 45 43 42 39 58 43 40 38 48 48 44 38 39 38 50 44 41 41 41 41 39 42 38 37 38 37 40 41 50 48
+   key = bigram: seen before at 46.0% of positions; recall there by layer group: 0-1: 78%, 2-4: 68%, 5-9: 59%, 10-19: 51%, 20-39: 46%
+      by layer: 82 73 67 70 66 61 63 61 58 53 53 52 50 46 67 49 46 43 54 53 48 43 45 44 54 48 46 45 45 45 42 45 42 40 41 41 43 46 56 56

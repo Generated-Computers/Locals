@@ -1,0 +1,39 @@
+{
+ "exact": {
+  "mode": "exact"
+ },
+ "inf_d1": {
+  "mu": "inf",
+  "mode": "fixed",
+  "d": 1
+ },
+ "inf_d2": {
+  "mu": "inf",
+  "mode": "fixed",
+  "d": 2
+ },
+ "inf_d4": {
+  "mu": "inf",
+  "mode": "fixed",
+  "d": 4
+ },
+ "inf_d8": {
+  "mu": "inf",
+  "mode": "fixed",
+  "d": 8
+ },
+ "inf_end": {
+  "mu": "inf",
+  "mode": "end"
+ },
+ "inf_never": {
+  "mu": "inf",
+  "mode": "never"
+ },
+ "inf_q34": {
+  "mu": "inf",
+  "mode": "queue",
+  "phi": 0.34,
+  "lam": 0.15
+ }
+}

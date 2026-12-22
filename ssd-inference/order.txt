@@ -1,0 +1,12 @@
+expert reads per token, known text of 1,024 tokens, cold start, mean of 6 texts
+   cache (experts, GB at 3 bits) | token order | layer order, chunks of 16 / 64 / 256 / 1024
+     256 ( 0.4 GB) |  320.0 |  117.7 /   57.0 /   22.1 /    7.5   best layer order is 42.5x fewer reads
+     512 ( 0.7 GB) |  174.2 |  117.7 /   57.0 /   22.1 /    7.5   best layer order is 23.2x fewer reads
+    1024 ( 1.4 GB) |  113.9 |  117.7 /   57.0 /   22.1 /    7.5   best layer order is 15.1x fewer reads
+    2048 ( 2.8 GB) |   60.9 |   65.7 /   57.0 /   22.1 /    7.5   best layer order is 8.1x fewer reads
+    4096 ( 5.6 GB) |   18.7 |   18.8 /   19.2 /   22.1 /    7.5   best layer order is 2.5x fewer reads
+
+rows of one sweep from the SAME text, at least 64 tokens apart: distinct experts per layer as a share of 8B
+   B=2: 90.4%
+   B=4: 78.7%
+   B=8: 64.8%

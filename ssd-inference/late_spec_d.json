@@ -1,0 +1,73 @@
+{
+ "exact": {
+  "mode": "exact"
+ },
+ "x5_12": {
+  "mode": "mix",
+  "mu_block": 5,
+  "mu": 12,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x5_12_a": {
+  "mode": "mix",
+  "mu_block": 5,
+  "mu": 12,
+  "admit": 0.2,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x5_inf_a": {
+  "mode": "mix",
+  "mu_block": 5,
+  "mu": "inf",
+  "admit": 0.2,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x8_inf_a": {
+  "mode": "mix",
+  "mu_block": 8,
+  "mu": "inf",
+  "admit": 0.2,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x8_16": {
+  "mode": "mix",
+  "mu_block": 8,
+  "mu": 16,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x3_inf_a": {
+  "mode": "mix",
+  "mu_block": 3,
+  "mu": "inf",
+  "admit": 0.2,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "x12_inf_a": {
+  "mode": "mix",
+  "mu_block": 12,
+  "mu": "inf",
+  "admit": 0.2,
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "y5_inf_a": {
+  "mode": "mix",
+  "mu_block": 5,
+  "mu": "inf",
+  "admit": 0.3,
+  "phi": 0.6
+ },
+ "y8_inf_a": {
+  "mode": "mix",
+  "mu_block": 8,
+  "mu": "inf",
+  "admit": 0.3,
+  "phi": 0.6
+ }
+}

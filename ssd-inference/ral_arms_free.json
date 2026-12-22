@@ -1,0 +1,1 @@
+[{"name": "mix8", "mode": "mix", "mu_block": 8, "ref": "ex_mix8"}, {"name": "ex_mix8", "mode": "wait", "mu": "inf", "follow": "mix8"}, {"name": "wait8", "mode": "wait", "mu": 8, "ref": "ex_wait8"}, {"name": "ex_wait8", "mode": "wait", "mu": "inf", "follow": "wait8"}]

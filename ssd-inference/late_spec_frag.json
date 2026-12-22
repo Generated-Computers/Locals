@@ -1,0 +1,72 @@
+{
+ "exact": {
+  "mode": "exact"
+ },
+ "or10": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_oracle_10.npz"
+ },
+ "or25": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_oracle_25.npz"
+ },
+ "or25_hi16": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": 16,
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_oracle_25.npz"
+ },
+ "H25": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_H_25.npz"
+ },
+ "p3_25_ideal": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_p3_25.npz"
+ },
+ "p3_25": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_p3_25.npz",
+  "flag_from": 4
+ },
+ "p9_25": {
+  "mu": 5,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_p9_25.npz",
+  "flag_from": 10
+ },
+ "p3_25_lo8": {
+  "mu": 8,
+  "mode": "block",
+  "mu_hi": "inf",
+  "phi": 0.34,
+  "lam": 0.15,
+  "flags": "frag_flag_p3_25.npz",
+  "flag_from": 4
+ }
+}

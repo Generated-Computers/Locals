@@ -1,0 +1,23 @@
+{
+ "exact": {
+  "mode": "exact"
+ },
+ "m5_block": {
+  "mu": 5,
+  "mode": "block",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m8_block": {
+  "mu": 8,
+  "mode": "block",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m3_block": {
+  "mu": 3,
+  "mode": "block",
+  "phi": 0.34,
+  "lam": 0.15
+ }
+}

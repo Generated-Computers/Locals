@@ -1,0 +1,15 @@
+parallel iteration from a blank guess (48-token window): rounds, tokens per round, and 'robust' positions
+   prose              rounds 46  tokens/round 1.04  right although the prefix was wrong: 5% of unverified positions (mean over rounds)
+   code               rounds 43  tokens/round 1.12  right although the prefix was wrong: 5% of unverified positions (mean over rounds)
+   json               rounds 48  tokens/round 1.00  right although the prefix was wrong: 4% of unverified positions (mean over rounds)
+   copy_edit          rounds 48  tokens/round 1.00  right although the prefix was wrong: 7% of unverified positions (mean over rounds)
+   russian            rounds 46  tokens/round 1.04  right although the prefix was wrong: 2% of unverified positions (mean over rounds)
+   primes             rounds 37  tokens/round 1.30  right although the prefix was wrong: 18% of unverified positions (mean over rounds)
+   copy_edit_lookup   rounds  1  tokens/round 48.00  right although the prefix was wrong: 0% of unverified positions (mean over rounds)
+
+copy task, 48 output tokens guessed from the prompt and verified in ONE pass: expert reads per output token
+   cache | generated token by token | verified a layer at a time
+     256 |  320.0 |   70.4   (4.5x fewer)
+     512 |  221.3 |   70.4   (3.1x fewer)
+    1024 |  138.9 |   70.4   (2.0x fewer)
+    2048 |   66.5 |   70.4   (0.9x fewer)

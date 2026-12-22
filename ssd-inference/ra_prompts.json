@@ -1,0 +1,18 @@
+{
+ "code_lru": "Write a Python class implementing an LRU cache with get and put in O(1), with type hints and a short docstring for each method. Then show a usage example.",
+ "explain_tcp": "Explain how TCP congestion control works, covering slow start, congestion avoidance, fast retransmit and fast recovery. Write about 300 words.",
+ "json_users": "Produce a JSON array of 8 fictional users. Each has id, name, email, age, a list of three interests, and an address object with street, city and country. Output only the JSON.",
+ "russian_essay": "Напиши небольшое эссе (около 250 слов) о том, почему важно высыпаться.",
+ "story": "Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle.",
+ "sql_library": "Write SQL to create tables for a library system (books, members, loans) with sensible constraints, then three example queries with a one-line explanation each.",
+ "steps_bread": "Give step-by-step instructions for baking sourdough bread at home, as a numbered list with timings.",
+ "math_proof": "Prove that the square root of 2 is irrational, then explain the proof in plain words for a high-school student.",
+ "bash_backup": "Write a bash script that backs up a directory to a dated tar.gz file, keeps only the last 7 backups, and logs what it did. Add comments.",
+ "compare_rust_go": "Compare Rust and Go for writing network services: memory safety, concurrency model, tooling, and learning curve. Use a short paragraph for each point.",
+ "c_list": "Write a C function that reverses a singly linked list in place, with the struct definition, and a main function that tests it.",
+ "email_landlord": "Write a polite email to a landlord asking for a broken heating system to be repaired, mentioning it has been cold for a week and asking for a date.",
+ "history_ww1": "Summarise the causes of the First World War in about 300 words.",
+ "js_debounce": "Write a JavaScript debounce function and a throttle function, explain the difference, and give an example of when to use each.",
+ "yaml_ci": "Write a GitHub Actions workflow in YAML that runs tests for a Python project on three Python versions, caches pip, and uploads coverage as an artifact. Output only the YAML.",
+ "herbs_table": "Make a markdown table of 10 common cooking herbs with columns: name, flavour, typical dishes, and whether it is best fresh or dried."
+}

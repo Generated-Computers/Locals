@@ -1,0 +1,23 @@
+{
+ "note": "one round of 120 timed tokens an arm; the memory guard stopped the run before rounds 2 and 3 (free 7%)",
+ "engine": {
+  "median": 14.25,
+  "mean": 14.27,
+  "p90": 15.13
+ },
+ "wait-layer": {
+  "median": 25.66,
+  "mean": 25.8,
+  "p90": 26.68
+ },
+ "uncompiled": {
+  "median": 14.15,
+  "mean": 14.26,
+  "p90": 15.86
+ },
+ "wait-router": {
+  "median": 23.45,
+  "mean": 23.48,
+  "p90": 24.28
+ }
+}

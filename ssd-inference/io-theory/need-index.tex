@@ -1,0 +1,107 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,enumitem,booktabs}
+\usepackage[T1]{fontenc}\usepackage{microtype}
+\setlength{\parskip}{3pt}\setlength{\parindent}{0pt}\setlist{itemsep=1pt,topsep=2pt}
+\newtheorem{theorem}{Theorem}\newtheorem{lemma}[theorem]{Lemma}\newtheorem{proposition}[theorem]{Proposition}\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}\newtheorem{definition}[theorem]{Definition}\newtheorem{conjecture}[theorem]{Conjecture}\newtheorem{remark}[theorem]{Remark}
+\title{\vspace{-1.2cm}The need index: what to keep and what to read, and what an estimate of it costs}
+\author{\small Working note, 2026-12-13. Answers Problem F of \texttt{problems.pdf}.\\ \small Refereed once by an independent agent; its corrections are applied.}\date{}
+\begin{document}\maketitle\vspace{-1cm}
+
+\section{The priced problem for one expert}
+Fix one expert of one layer and tokens $1,\dots,T$. At some tokens the expert is \emph{named}, with energy share $p_t$;
+write $q_t=\mu p_t$. After each token the expert is \emph{held} or \emph{absent}. At a named token an absent expert is
+either read (cost $1$, it is then held) or skipped (cost $q_t$). Holding it from one token to the next costs $\nu\ge 0$;
+dropping is free. The expert is absent before token $1$, holding is charged on each of the $T-1$ steps between tokens, and reading and
+dropping at once is allowed. Reads at tokens where the expert is not named are excluded; allowing them changes nothing,
+because such a read helps only if $D_t>1$, and $D_t\le1$ always (Proposition~\ref{p:prop}(a)). Let $Z_t$ and $U_t$ be the least cost of tokens $t+1,\dots,T$ when the expert is absent, respectively
+held, after token $t$; $Z_T=U_T=0$.
+
+\begin{definition} The \emph{need} of the expert after token $t$ is $D_t=Z_t-U_t$, the worth of having it in memory.\end{definition}
+
+\begin{theorem}[the index]\label{t:index} $D_T=0$ and, for $t<T$,
+\[ D_t=\max\bigl(0,\;m_{t+1}-\nu\bigr),\qquad m_{t+1}=\begin{cases}\min(q_{t+1}+D_{t+1},\,1)&\text{if named at }t+1,\\ D_{t+1}&\text{otherwise.}\end{cases}\]
+An optimal schedule is: at a named token where the expert is absent, read iff $q_t+D_t>1$; after any token, keep a held
+expert iff $m_{t+1}-\nu>0$ (that is, iff $D_t>0$). At equality either action is optimal.\end{theorem}
+\begin{proof} A held expert is kept or dropped: $U_t=\min(Z_t,\ \nu+U_{t+1})$, because a held expert meets token $t+1$ at no
+cost whether named or not. An absent one: $Z_t=Z_{t+1}$ if not named at $t+1$, and
+$Z_t=\min(q_{t+1}+Z_{t+1},\,1+U_{t+1})$ if named. Hence $Z_t-U_{t+1}=m_{t+1}$ in both cases, and
+$D_t=Z_t-\min(Z_t,\nu+U_{t+1})=\max(0,m_{t+1}-\nu)$. Reading at $t$ is better than skipping iff $1+U_t<q_t+Z_t$, that is
+$q_t+D_t>1$; keeping after $t$ is better than dropping iff $\nu+U_{t+1}<Z_t$, that is $m_{t+1}-\nu>0$.\end{proof}
+
+\begin{proposition}[properties]\label{p:prop} (a) $0\le D_t\le\max(0,1-\nu g_t)$, $g_t$ the number of tokens to the next
+naming ($D_t=0$ if there is none). (b) $D_t\le\mu\sum_{u>t}p_u$ (with $p_u=0$ where not named): the need is at most $\mu$ times the future energy.
+(c) $D_t$ is nondecreasing in every $q_u$, nonincreasing and continuous in $\nu$, and $1$-Lipschitz in $D_{t+1}$.\end{proposition}
+\begin{proof} All by backward induction on the recursion. (a): across $g_t-1$ unnamed tokens the value loses $\nu$ each, and
+$m\le1$ at the naming. (b): $D_t\le q_{t+1}\mathbf 1[\text{named}]+D_{t+1}$. (c): the map $x\mapsto\max(0,\min(q+x,1)-\nu)$ is nondecreasing and $1$-Lipschitz in $x$, nondecreasing in $q$, and
+nonincreasing and continuous in $\nu$; $D_t$ is a composition of such maps.\end{proof}
+\begin{corollary}[indexable]\label{c:whittle} Write $k_t(\nu)=m_{t+1}(\nu)-\nu$; it is continuous and strictly decreasing in $\nu$.
+(i) For a held expert after token $t$, keeping is strictly better than dropping exactly for $\nu\in[0,w_t)$, where $w_t$ is the
+root of $k_t$ ($w_t=0$ if $k_t(0)\le0$). (ii) For an absent expert at a named token $t$, reading and keeping is strictly
+better than both skipping and reading-and-dropping exactly when $k_t(\nu)>\max(0,1-q_t)$, that is for $\nu\in[0,w'_t)$ with
+$w'_t\le w_t$ the root of $k_t(\nu)=\max(0,1-q_t)$. In both kinds of state the set of prices at which memory is used shrinks
+monotonically as $\nu$ grows, so the priced problem is indexable, with Whittle indices $w_t$ and $w'_t$.\end{corollary}
+\begin{proof} $m_{t+1}$ is nonincreasing and continuous in $\nu$ by Proposition~\ref{p:prop}(c), so $k_t$ is continuous and strictly
+decreasing. (i) is Theorem~\ref{t:index}. (ii): reading and keeping costs $1+\nu+U_{t+1}$, skipping $q_t+Z_t$, reading and dropping
+$1+Z_t$; subtract and use $Z_t-U_{t+1}=m_{t+1}$.\end{proof}
+
+\section{Memory of fixed size}
+Now take all $E$ experts of a layer, with memory empty before token $1$, and require that at most $C$ are held between any two tokens. Cost is reads plus $\mu$
+times the energy skipped.
+\begin{lemma}[floor]\label{l:floor} For every $\nu\ge0$, every such schedule costs at least $\sum_e Z^{(e)}_0(\nu)-\nu C(T-1)$.\end{lemma}
+\begin{proof} Charge the schedule $\nu$ per expert held per step between tokens: at most $\nu C(T-1)$ more. The priced cost separates over
+experts, and expert $e$ alone cannot pay less than $Z^{(e)}_0(\nu)$.\end{proof}
+A \emph{fixed-price rule} for fixed memory: choose $\nu$; read an absent named expert iff $q_t+D_t(\nu)>1$; when over capacity,
+evict the held expert of least $D_t(\nu)$. This is a heuristic. Whittle's rule proper would keep the $C$ experts of largest
+index ($w_t$, and $w'_t$ for absent named ones) and needs no choice of $\nu$; it was not simulated.
+\begin{conjecture} Under a stationary stochastic model of the namings (yet to be fixed; the gap law of Problem~C is the
+candidate), as $E$ and $C$ grow in proportion the cost per token of Whittle's rule tends to the best floor of
+Lemma~\ref{l:floor}. (Weber and Weiss prove such a statement for identical stationary arms under a condition on the fluid
+limit; recalled, not checked.)\end{conjecture}
+
+\section{Acting on an estimate}
+Let $a_t=q_t+D_t-1$ (the advantage of reading at an absent named token) and $k_t=m_{t+1}-\nu$ (the advantage of keeping
+after token $t$; $D_t=\max(0,k_t)$). The decisions are: read or skip at (absent, named token $t$); keep or drop at (held, after token $t<T$). A rule is given
+estimates $\hat a_t,\hat k_t$ and takes the first action iff the estimate is positive.
+\begin{theorem}[what an error costs]\label{t:regret} In the priced problem the rule's cost equals the first expression and is at most the second, the sums running over the
+decisions on the rule's own path:
+\[ Z_0\;+\!\!\sum_{\text{decisions it meets with the wrong sign}}\!\!|\text{true advantage}|\;\le\; Z_0+\sum_{\text{decisions it meets}}|\text{estimate}-\text{true advantage}| \]
+(hence at most $Z_0+\sum_t|\hat a_t-a_t|+|\hat k_t-k_t|$ over all $t$).\end{theorem}
+\begin{proof} Let $s_0,s_1,\dots,s_n$ be the states the rule passes (a state is a token with held or absent, at a decision),
+$c_j$ the cost it pays at step $j$, and $V$ the optimal cost-to-go ($Z$ or $U$), $V(s_n)=0$. Then
+$\text{cost}-V(s_0)=\sum_j\bigl(c_j+V(s_{j+1})-V(s_j)\bigr)$. The $j$-th term is the cost of the rule's action followed by
+optimal play, minus optimal play: $0$ if the action is optimal at $s_j$, and the absolute advantage otherwise. An action is
+not optimal only if the estimate has the wrong sign, and then $|\text{advantage}|\le|\text{estimate}-\text{advantage}|$.\end{proof}
+\begin{remark} (i) Only errors that flip a sign cost anything, and each costs at most its own size: no margin assumption is
+needed and the constant is $1$. (ii) The quantity to estimate is the signed advantage, hence $D$ (and $k$ below zero), not
+the raw future energy $F$ of \S16.2; by Proposition~\ref{p:prop}(b) $\mu F$ only bounds $D$ from above. $D$ depends on $(\mu,\nu)$,
+so the target changes with the working point. (iii) Summing over
+experts gives the same bound for the whole priced layer; for fixed memory the statement is open, because an error on one
+expert can force an eviction of another; nor does it cover the simulated rule below, which also reads one expert whenever a
+cell would otherwise apply none.\end{remark}
+
+\section{Check on recorded routing (simulation, no training)}
+\texttt{need\_index.py}, held-out texts of \S16.2, 26 experts held per layer, cost $=$ reads $+\mu\,\cdot$ energy skipped per token:
+\begin{center}\small\begin{tabular}{lrrr}\toprule
+Rule & $\mu=5$ & $8$ & $12$\\ \midrule
+No foresight (read iff $q>1$, LRU) & 62.0 & 77.9 & 93.4\\
+Planned from the true next 8 tokens (\S14); also the rule with $F$ (\S16.2) & 43.2 & 55.5 & 65.8\\
+Index rule, $D$ from the next 8 tokens only & 45.6 & 58.3 & 68.4\\
+Index rule, $D$ from the whole future, $\nu=0.02$ & 38.6 & 50.5 & 59.3\\ \bottomrule\end{tabular}\end{center}
+Read this table with care. (1) The simulated system is not the priced problem: memory is capped at 26, nothing is charged for
+holding, and a cell that would apply no expert reads its strongest one; Theorem~\ref{t:index} is not a statement about it.
+(2) $\nu=0.02$ was the best of four values \emph{on these same texts}. (3) Like for like at 8 tokens, the fixed-price rule is
+\emph{worse} than the plan. (4) The last row differs from the one above in two ways: it sees the whole future, and it also
+drops an expert whose need is zero. So the further $22$ to $24\%$ of the gain over the 8-token plan shows that foresight
+beyond 8 tokens has value, not how much of it is due to the index. Eviction was by least $D$ at one price (ties by order
+of reading), not by Whittle's index.
+
+\section{What follows}
+\begin{itemize}
+\item The target for a learned estimate is $D_t$ at the working $(\mu,\nu)$, or better the signed $k_t$ and $a_t$; the loss that
+matters is the error at decisions whose sign flips (Theorem~\ref{t:regret}). \texttt{train\_need/} now exports these targets.
+\item Open: the fixed-memory version of Theorem~\ref{t:regret}; the conjecture above; the floor of Lemma~\ref{l:floor}
+maximised over $\nu$ was not computed for these texts.
+\end{itemize}
+\end{document}

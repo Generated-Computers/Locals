@@ -1,0 +1,48 @@
+{
+ "exact": {
+  "mode": "exact"
+ },
+ "m12_block": {
+  "mu": 12,
+  "mode": "block",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m12_q34": {
+  "mu": 12,
+  "mode": "queue",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m12_q60": {
+  "mu": 12,
+  "mode": "queue",
+  "phi": 0.6
+ },
+ "m12_d1": {
+  "mu": 12,
+  "mode": "fixed",
+  "d": 1
+ },
+ "m12_never": {
+  "mu": 12,
+  "mode": "never"
+ },
+ "m8_block": {
+  "mu": 8,
+  "mode": "block",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m8_q34": {
+  "mu": 8,
+  "mode": "queue",
+  "phi": 0.34,
+  "lam": 0.15
+ },
+ "m8_q60": {
+  "mu": 8,
+  "mode": "queue",
+  "phi": 0.6
+ }
+}

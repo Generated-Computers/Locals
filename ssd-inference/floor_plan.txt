@@ -1,0 +1,12 @@
+tokens 10541 distinct items 144841
+   energy 0.000 per cell: at least  52.6 reads per token
+   energy 0.020 per cell: at least  34.2 reads per token
+   energy 0.051 per cell: at least  21.4 reads per token
+   energy 0.066 per cell: at least  17.1 reads per token
+   energy 0.098 per cell: at least  10.7 reads per token
+   energy 0.100 per cell: at least  10.4 reads per token
+   energy 0.112 per cell: at least   8.8 reads per token
+   energy 0.135 per cell: at least   6.3 reads per token
+   energy 0.152 per cell: at least   5.0 reads per token
+   energy 0.200 per cell: at least   2.9 reads per token
+   combined cost at mu = 3, 5, 8 (reads + mu * energy per token): [np.float64(22.2), np.float64(29.9), np.float64(37.7)]
