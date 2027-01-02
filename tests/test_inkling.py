@@ -1325,3 +1325,83 @@ def test_batched_loop_message_mix_all_row_counts(monkeypatch):
     assert _close(fused(mx.array([[10]]), cache=b), ref(mx.array([[10]]), cache=a))
     assert _close(fused(mx.array([[20, 30, 40, 50]]), cache=b), ref(mx.array([[20, 30, 40, 50]]), cache=a))
     assert any(s[0] == 1 for s in calls) and any(s[0] == 4 for s in calls)
+
+
+def test_inplace_sliding_ring_update_and_rewind_across_wraparound(monkeypatch):
+    """Sliding caches with window >= 64 allocate ring slack (window + 32) and update/rewind in-place across wraparound."""
+    monkeypatch.setitem(TEXT, "sliding_window_size", 64)
+    monkeypatch.setitem(TEXT, "rel_extent", 64)
+    ref = _model(loop=False, seed=13, experts="q", fused=False)
+    fused = _model(loop=False, seed=13, experts="q", fused=True)
+    prompt = [int(t) for t in mx.random.randint(0, 120, (104,), key=mx.random.key(51)).tolist()]
+    c_ref = ref.make_cache()
+    mx.eval(ref(mx.array([prompt]), cache=c_ref))
+    c_fused = _batch_of_one(fused, prompt)
+    assert c_fused[0].max_size == 96
+    for c in c_fused:
+        if type(c).__name__ == "ArraysCache":
+            c.want_states = True
+
+    for step_idx in range(88):
+        t = (step_idx * 7 + 3) % 120
+        r_out = ref(mx.array([[t]]), cache=c_ref)[:, -1]
+        f_out = fused(mx.array([[t]]), cache=c_fused)[:, -1]
+        assert _close(f_out, r_out), f"step {step_idx}"
+    assert c_fused[0].rotated and c_fused[0].keys.shape[2] == 96
+
+    batches = [
+        ([11, 22, 33, 44, 55, 66], 4),
+        ([77, 88, 99, 10, 20], 3),
+        ([30, 40, 50, 60, 70, 80, 90], 2),
+    ]
+    for b_idx, (toks, drop) in enumerate(batches):
+        f_out = fused(mx.array([toks]), cache=c_fused)[0]
+        assert c_fused[0].keys.shape[2] == 96 and c_fused[0].rotated
+        keep = len(toks) - drop
+        ref_kept = mx.concatenate([ref(mx.array([[t]]), cache=c_ref)[:, -1] for t in toks[:keep]])
+        assert _close(f_out[:keep], ref_kept), f"batch {b_idx}"
+        inkling.rewind(c_fused, drop)
+        assert c_fused[0].keys.shape[2] == 96
+
+    for t in (5, 17, 63, 101):
+        assert _close(fused(mx.array([[t]]), cache=c_fused)[:, -1], ref(mx.array([[t]]), cache=c_ref)[:, -1]), t
+    extracted = [c.extract(0) if hasattr(c, "extract") else c for c in c_fused]
+    tail = mx.array([[12, 34, 56, 78]], dtype=mx.int32)
+    assert _close(ref(tail, cache=extracted), ref(tail, cache=c_ref))
+
+
+def test_rewind_guards_ink_feats_underflow_and_ring_bounds():
+    """rewind() rejects drop >= ink_feats length and out-of-bounds ring drops instead of silently slicing."""
+    from mlx_lm.models.cache import BatchRotatingKVCache
+
+    def make_cache(n_keys: int, n_feats: int, max_size: int = 16):
+        c = BatchRotatingKVCache(max_size, [0])
+        k = mx.zeros((1, 2, n_keys, 8))
+        c.update_and_fetch(k, k)
+        feats = mx.arange(n_feats * 4, dtype=mx.float32).reshape(1, n_feats, 4)
+        c.ink_feats = feats
+        return c, feats
+
+    c, feats = make_cache(n_keys=6, n_feats=5)
+    inkling.rewind([c], 0)
+    assert bool(mx.array_equal(c.ink_feats, feats)) and c._offset == 6
+    inkling.rewind([c], 2)
+    assert bool(mx.array_equal(c.ink_feats, feats[:, :3])) and c._offset == 4
+
+    for drop in (3, 4):
+        c_bad, feats_bad = make_cache(n_keys=6, n_feats=3)
+        with pytest.raises(ValueError, match="ink_feats"):
+            inkling.rewind([c_bad], drop)
+        assert bool(mx.array_equal(c_bad.ink_feats, feats_bad)) and c_bad._offset == 6
+
+    c_ring = BatchRotatingKVCache(8, [0])
+    for _ in range(10):
+        one = mx.zeros((1, 2, 1, 8))
+        c_ring.update_and_fetch(one, one)
+    assert c_ring.rotated
+    with pytest.raises(ValueError, match="cannot rewind"):
+        inkling.rewind([c_ring], 8)
+    c_small = BatchRotatingKVCache(16, [0])
+    c_small.update_and_fetch(mx.zeros((1, 2, 3, 8)), mx.zeros((1, 2, 3, 8)))
+    with pytest.raises(ValueError, match="cannot rewind"):
+        inkling.rewind([c_small], 4)
