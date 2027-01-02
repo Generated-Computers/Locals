@@ -2,12 +2,13 @@
 
 ``slots`` groups a pass's (token, expert) pairs by expert in parallel across a threadgroup (up to ``most`` pairs per
 slot). ``xmm`` reads each slot's expert weights once:
-- NVFP4 (bf16/fp16, IN % 128 == 0, OUT % 32 == 0): unified kernel dispatching on uniform ``M == 1 || slot_n[s] == 1`` —
-  merged 8-row scalar path for 1-token slots, register-only ``simdgroup_matrix<half, 8, 8>`` MMA for 2-8 tokens.
+- NVFP4 (bf16/fp16, IN % 128 == 0, OUT % 32 == 0): unified kernel dispatching on uniform ``M == 1`` —
+  merged 8-row scalar path at M == 1, register-only ``simdgroup_matrix<half, 8, 8>`` MMA for all slots at M >= 2.
 - MXFP8 (bf16/fp16, IN % 128 == 0, OUT % 32 == 0): scalar path at M == 1, pure register-only MMA at M >= 2.
 - Float32 / unaligned shapes: exact float32 scalar fallback.
 """
 
+import math
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -17,6 +18,7 @@ _HEADER = """
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 
+#pragma clang fp reassociate(off)
 inline float e4m3_(uint8_t b) {  // the scale of 16 weights (MLX's fp8_e4m3; scales are positive)
     const ushort v = min(ushort(b & 127), ushort(126));
     return float(as_type<half>(ushort(v << 7))) * 256.0f;
@@ -121,13 +123,13 @@ _SLOTS_SERIAL_SRC = """
 """
 
 # Parallel threadgroup slots for E divisible by 32 (e.g., E=128: 4 simdgroups, 1 thread per expert).
+# Phase 3 scans inds in ascending pair order per active expert so slot assignment is strictly deterministic.
 _SLOTS_PAR_SRC = """
     constexpr int NSG = E / 32;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
     threadgroup atomic_int count[E];
-    threadgroup int start[E];
     threadgroup int sg_tot[NSG];
 
     atomic_store_explicit(&count[tid], 0, memory_order_relaxed);
@@ -146,7 +148,6 @@ _SLOTS_PAR_SRC = """
     int base = 0;
     for (uint g = 0; g < sg; g++) base += sg_tot[g];
     const int st = base + pfx;
-    start[tid] = st;
     int total_s = 0;
     for (int g = 0; g < NSG; g++) total_s += sg_tot[g];
 
@@ -158,12 +159,14 @@ _SLOTS_PAR_SRC = """
         slot_e[s] = -1;
         slot_n[s] = 0;
     }
-    atomic_store_explicit(&count[tid], 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int p = int(tid); p < P; p += E) {
-        const int e = int(inds[p]);
-        const int i = atomic_fetch_add_explicit(&count[e], 1, memory_order_relaxed);
-        slot_p[size_t(start[e] + i / M) * M + i % M] = p;
+    if (c > 0) {
+        int i = 0;
+        for (int p = 0; p < P; p++) {
+            if (int(inds[p]) == int(tid)) {
+                slot_p[size_t(st + i / M) * M + i % M] = p;
+                i++;
+            }
+        }
     }
 """
 
@@ -233,8 +236,8 @@ _XMM_SCALAR_SRC = """
     }
 """
 
-# Unified NVFP4 kernel: M == 1 or m == 1 uses merged 8-row scalar path (MMA path DCE'd when M == 1);
-# m >= 2 uses register-only simdgroup_matrix<half, 8, 8> MMA.
+# Unified NVFP4 kernel: M == 1 uses merged 8-row scalar path (MMA path DCE'd when M == 1);
+# M >= 2 always uses register-only simdgroup_matrix<half, 8, 8> MMA (never dispatches on slot_n[s]).
 _XMM_HYBRID_NVFP4_SRC = """
     const uint s = thread_position_in_grid.y;
     const int e = slot_e[s];
@@ -246,7 +249,7 @@ _XMM_HYBRID_NVFP4_SRC = """
     const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * (8 * TN);
     if (n0 >= OUT) return;
 
-    if (M == 1 || slot_n[s] == 1) {
+    if (M == 1) {
         const int p0 = slot_p[size_t(s) * M];
         const device T* xp0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + lane * 8;
         const float g = gs[e] * (16384.0f / 2688.0f);
@@ -339,7 +342,7 @@ _XMM_HYBRID_NVFP4_SRC = """
     const float ep_scale = gs[e] * (128.0f / 2688.0f);
 """ + _XMM_MMA_EPILOGUE
 
-# MXFP8 read-once scalar kernel (M=1 or float32/unaligned test shapes; unified over M <= 2).
+# MXFP8 read-once scalar kernel (M=1 or float32/unaligned/wide-scale fallback; unified over M <= 8).
 _XMM_SCALAR_MXFP8_SRC = """
     const uint s = thread_position_in_grid.y;
     const int e = slot_e[s];
@@ -433,6 +436,7 @@ _XMM_MMA_MXFP8_SRC = """
         hi_pf[t] = *((const device packed_uint4*)(wp[t] + 4));
     }
 
+    const int exp_off = int(prm[2]);
     for (int k = 0; k < IN; k += 128) {
         simdgroup_matrix<half, 8, 8> bf[16];
         UNROLL for (int q = 0; q < 4; q++) {
@@ -449,7 +453,9 @@ _XMM_MMA_MXFP8_SRC = """
                 lo_pf[t] = *((const device packed_uint4*)(wp[t] + (k + 128) / 4));
                 hi_pf[t] = *((const device packed_uint4*)(wp[t] + (k + 128) / 4 + 4));
             }
-            const half sc_h = half(as_type<float>(uint(min(int(sp[t][k / 32]), 130) + 4) << 23));
+            const uint8_t sc_raw = sp[t][k / 32];
+            const int sc_adj = int(sc_raw) - exp_off;
+            const half sc_h = (sc_raw != 0 && sc_adj >= 99) ? half(as_type<float>(uint(sc_adj + 4) << 23)) : 0.0h;
             UNROLL for (int q = 0; q < 4; q++) {
                 const half4 w0 = fp8x4_h_(lo[q], sc_h);
                 const half4 w1 = fp8x4_h_(hi[q], sc_h);
@@ -463,7 +469,7 @@ _XMM_MMA_MXFP8_SRC = """
         }
     }
 
-    const float ep_scale = 0.0625f;
+    const float ep_scale = prm[3];
 """ + _XMM_MMA_EPILOGUE
 
 _kernels: dict = {}
@@ -478,12 +484,54 @@ def _kernel(name, inputs, outputs, source):
     return _kernels[name]
 
 
-def _prm(caps: Optional[Tuple[float, float]]) -> mx.array:
-    key = caps or (1.0, 1.0)
+def _prm(caps: Optional[Tuple[float, float]], exp_offset: int = 0) -> mx.array:
+    c0, c1 = caps or (1.0, 1.0)
+    key = (c0, c1, exp_offset)
     arr = _prm_cache.get(key)
     if arr is None:
-        arr = _prm_cache[key] = mx.array(key, dtype=mx.float32)
+        arr = _prm_cache[key] = mx.array((c0, c1, float(exp_offset), math.ldexp(0.0625, exp_offset)), dtype=mx.float32)
     return arr
+
+
+def validate_mxfp8_scale_array(scales: mx.array) -> Tuple[int, bool]:
+    """Validate an MXFP8 E8M0 ``uint8`` scale tensor and return ``(exp_offset, mma_safe)``.
+
+    Rejects invalid E8M0 NaN (255). Computes a uniform ``exp_offset`` (positive to shift
+    exponents > 130 down, negative to shift small non-zero exponents < 99 up) when the
+    non-zero dynamic range fits FP16 MMA (``99 <= sc - exp_offset <= 130``); otherwise
+    directs ``xmm`` to the FP32 scalar path.
+    """
+    if scales.dtype != mx.uint8:
+        raise ValueError(f"MXFP8 scales must be uint8 E8M0 (got {scales.dtype})")
+    if scales.size == 0:
+        return 0, True
+    sc_max = int(mx.max(scales).item())
+    if sc_max >= 255:
+        raise ValueError(f"MXFP8 scales contain invalid E8M0 NaN exponent {sc_max} (valid range 0..254)")
+    if sc_max == 0:
+        return 0, True
+    sc_nz_min = int(mx.min(mx.where(scales > 0, scales, mx.array(254, dtype=mx.uint8))).item())
+    if sc_max > 130:
+        exp_offset = sc_max - 130
+        mma_safe = (sc_max <= 250) and (sc_nz_min - exp_offset >= 99)
+        return exp_offset, mma_safe
+    if sc_nz_min >= 99:
+        return 0, True
+    shift = min(130 - sc_max, 122)
+    exp_offset = -shift
+    mma_safe = (sc_nz_min + shift >= 99)
+    return exp_offset, mma_safe
+
+
+def validate_mxfp8_scales(lin) -> Tuple[int, bool]:
+    """Validate and cache ``(exp_offset, mma_safe)`` on an MXFP8 ``SwitchLinear`` keyed on ``lin.scales`` identity."""
+    scales = lin.scales
+    cached = getattr(lin, "_ink_mxfp8_scales", None)
+    if cached is not None and cached[0] is scales:
+        return cached[1], cached[2]
+    res = validate_mxfp8_scale_array(scales)
+    object.__setattr__(lin, "_ink_mxfp8_scales", (scales, res[0], res[1]))
+    return res
 
 
 def mma_layout_ok() -> bool:
@@ -523,8 +571,11 @@ def can_mma(experts, dtype, M: int) -> bool:
     if dtype == mx.float32 or M < 2 or not mma_layout_ok():
         return False
     for lin in (experts.gate_up_proj, experts.down_proj):
-        in_mul = 4 if getattr(lin, "mode", "nvfp4") == "mxfp8" else 8
+        mode = getattr(lin, "mode", "nvfp4")
+        in_mul = 4 if mode == "mxfp8" else 8
         if (lin.weight.shape[2] * in_mul) % 128 != 0 or lin.weight.shape[1] % 32 != 0:
+            return False
+        if mode == "mxfp8" and not validate_mxfp8_scales(lin)[1]:
             return False
     return True
 
@@ -536,17 +587,19 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
     _, OUT, wrow = lin.weight.shape
     M = slot_p.shape[1]
     act = caps is not None
-    prm = _prm(caps)
     out_shape = [(pairs, OUT // 2 if act else OUT)]
     mma_in_align, mma_out_align = 128, 32
 
     match getattr(lin, "mode", "nvfp4"):
         case "mxfp8":
             IN = wrow * 4
-            use_mma = (x.dtype != mx.float32 and M >= 2 and IN % mma_in_align == 0
+            exp_offset, mma_safe = validate_mxfp8_scales(lin)
+            prm = _prm(caps, exp_offset)
+            use_mma = (x.dtype != mx.float32 and M >= 2 and mma_safe and IN % mma_in_align == 0
                        and OUT % mma_out_align == 0 and mma_layout_ok())
-            assert M <= 2 or use_mma, (
-                f"MXFP8 xmm with M={M} requires MMA-aligned dims (IN={IN}, OUT={OUT}, dtype={x.dtype})"
+            assert M <= 8 or use_mma, (
+                f"MXFP8 xmm with M={M} requires MMA-aligned dims and FP16-compatible scale range "
+                f"(IN={IN}, OUT={OUT}, dtype={x.dtype}, mma_safe={mma_safe})"
             )
             if use_mma:
                 nsg, tn = 4, 1
@@ -567,6 +620,7 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
                 output_shapes=out_shape, output_dtypes=[x.dtype])[0]
         case _:
             IN = wrow * 8
+            prm = _prm(caps)
 
     if x.dtype != mx.float32 and IN % mma_in_align == 0 and OUT % mma_out_align == 0 and (M == 1 or mma_layout_ok()):
         nsg, tn = 4, 1
