@@ -26,15 +26,18 @@ chosen logits' softmax is float32).
 
 from __future__ import annotations
 
+import math
 import os
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx_lm.models.cache import ArraysCache, BatchKVCache
 
 from .fuse import FusedGatedDeltaNet, _concat_quantized, _fusable
 
 _HEADER = """
+#pragma clang fp reassociate(off)
 #define REDUCE2(n, vals, tots) \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) { const float s_ = simd_sum((vals)[i_]); if (lane == 0) buf[i_][sg] = s_; } \\
@@ -51,6 +54,17 @@ template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
     const ushort4 u = ushort4(*((const device packed_ushort4*)p));
     return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
                   as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+}
+inline float rope_angle_(int p_i, float ch, float cl) {
+    const int p_q = p_i / 4096;
+    const float p_hi = float(p_q) * 4096.0f, p_lo = float(p_i - p_q * 4096);
+    const float phi_h = p_hi * ch, plo_h = metal::fma(p_hi, ch, -phi_h);
+    const float phi_l = p_lo * ch, plo_l = metal::fma(p_lo, ch, -phi_l);
+    float s = (phi_h - metal::rint(phi_h)) + (phi_l - metal::rint(phi_l));
+    s -= metal::rint(s);
+    float rem = s + (plo_h + plo_l + metal::fma(p_hi, cl, p_lo * cl));
+    rem -= metal::rint(rem);
+    return metal::fma(rem, 6.2831854820251465f, rem * -1.7484555314695172e-7f);
 }
 """
 
@@ -321,7 +335,7 @@ _HEADS = """
     const uint lane = thread_index_in_simdgroup, tx = thread_position_in_grid.x;
     const uint g = tx / 32, row = thread_position_in_grid.y;
     const device T* ik_row = IK_IN_QKV ? (qkv + size_t(row) * W + W0) : (ik + size_t(row) * IW);
-    if (tx < IK) tail[row * IK + tx] = ik_row[(IW - IK) + tx];
+    if constexpr (IW > 0) { if (tx < IK) tail[row * IK + tx] = ik_row[(IW - IK) + tx]; }
     const int kind = g < H ? 0 : (g < H + HK ? 1 : 2);
     int dims;
     const device T* x;
@@ -340,20 +354,20 @@ _HEADS = """
             break;
         default:
             dims = IK; w = iw;
-            x = ik_row + (g - H - HK) * IK;
+            x = (IW == 0 ? qkv : ik_row) + (g - H - HK) * IK;
             dst = iq + (size_t(row) * IH + (g - H - HK)) * IK;
             break;
     }
     float part = 0.0f;
     for (int d = lane; d < dims; d += 32) { const float v = float(x[d]); part += v * v; }
     const float r = metal::precise::rsqrt(simd_sum(part) / float(dims) + prm[0]);
-    const float p_row = pos[row];
+    const int p_row = pos[row];
     for (int i = lane; i < HALF; i += 32) {
         const int o = i + HALF;
         const float v0 = float(T(float(x[i]) * r * w[i]));
         const float v1 = float(T(float(x[o]) * r * w[o]));
         float cs;
-        const float sn = metal::precise::sincos(p_row * inv[i], cs);
+        const float sn = metal::precise::sincos(rope_angle_(p_row, inv[i], inv[HALF + i]), cs);
         dst[i] = T(v0 * cs - v1 * sn);
         dst[o] = T(v1 * cs + v0 * sn);
     }
@@ -422,7 +436,7 @@ _SPARSE_PASS1 = """
     for (int n = int(split_id * NSG + sg); n < N_SEL; n += SPLIT * NSG) {
         int col;
         bool ok;
-        if (n < TAKE * R) {
+        if (TAKE > 0 && n < TAKE * R) {
             const uint grp = gid[size_t(row) * TAKE + n / R];
             ok = scores[size_t(row) * sizes[2] + grp] > -INFINITY;
             col = pad + int(grp) * R + (n % R);
@@ -456,36 +470,37 @@ _SPARSE_PASS1 = """
         }
     }
 
-    threadgroup float tm[GH][NSG], tl[GH][NSG], to[GH][NSG][DH];
+    threadgroup float tm[NSG], tl[NSG], to[NSG][DPT][32];
     for (int g = 0; g < GH; g++) {
-        if (lane == 0) { tm[g][sg] = mx_[g]; tl[g][sg] = se[g]; }
-        for (int i = 0; i < DPT; i++) to[g][sg][lane * DPT + i] = o[g][i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = int(sg); g < GH; g += NSG) {
-        float M = tm[g][0];
-        for (int u = 1; u < NSG; u++) M = max(M, tm[g][u]);
-        float Lsum = 0.0f, O[DPT];
-        for (int i = 0; i < DPT; i++) O[i] = 0.0f;
-        for (int u = 0; u < NSG; u++) {
-            const float w = tm[g][u] == -INFINITY ? 0.0f : metal::precise::exp(tm[g][u] - M);
-            Lsum += tl[g][u] * w;
-            for (int i = 0; i < DPT; i++) O[i] = fma(to[g][u][lane * DPT + i], w, O[i]);
-        }
-        const uint qh = q0 + uint(g);
-        if constexpr (SPLIT == 1) {
-            const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
-            for (int i = 0; i < DPT; i++) {
-                const int d = int(lane) * DPT + i;
-                const float att_v = float(T(O[i] * inv));
-                const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
-                out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+        if (lane == 0) { tm[sg] = mx_[g]; tl[sg] = se[g]; }
+        for (int i = 0; i < DPT; i++) to[sg][i][lane] = o[g][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) == g % NSG) {
+            float M = tm[0];
+            for (int u = 1; u < NSG; u++) M = max(M, tm[u]);
+            float Lsum = 0.0f, O[DPT];
+            for (int i = 0; i < DPT; i++) O[i] = 0.0f;
+            for (int u = 0; u < NSG; u++) {
+                const float w = tm[u] == -INFINITY ? 0.0f : metal::precise::exp(tm[u] - M);
+                Lsum += tl[u] * w;
+                for (int i = 0; i < DPT; i++) O[i] = fma(to[u][i][lane], w, O[i]);
             }
-        } else {
-            const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
-            if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
-            for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+            const uint qh = q0 + uint(g);
+            if constexpr (SPLIT == 1) {
+                const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
+                for (int i = 0; i < DPT; i++) {
+                    const int d = int(lane) * DPT + i;
+                    const float att_v = float(T(O[i] * inv));
+                    const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
+                    out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+                }
+            } else {
+                const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
+                if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
+                for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+            }
         }
+        if (g + 1 < GH) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
@@ -547,13 +562,13 @@ _GVALS = """
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const float r = metal::precise::rsqrt(simd_sum(part) / float(IK) + prm[0]);
-    const float pos_g = float(at - (R - 1));
+    const int pos_g = at - (R - 1);
     for (int ii = int(lane); ii < HALF; ii += 32) {
         const int oo = ii + HALF;
         const float v0 = float(T(pooled[ii] * r * ikw[ii]));
         const float v1 = float(T(pooled[oo] * r * ikw[oo]));
         float cs;
-        const float sn = metal::precise::sincos(pos_g * inv[ii], cs);
+        const float sn = metal::precise::sincos(rope_angle_(pos_g, inv[ii], inv[HALF + ii]), cs);
         dst[ii] = T(v0 * cs - v1 * sn);
         dst[oo] = T(v1 * cs + v0 * sn);
     }
@@ -568,7 +583,7 @@ _GROUPKEY = """
     constexpr int HALF = ROT / 2;
     const uint d = thread_position_in_grid.x, j = thread_position_in_grid.y;
     const uint b = j / L, l = j % L;
-    const int p = int(pos[j]);
+    const int p = pos[j];
     if ((p + 1) % R != 0) { out[j * IK + d] = T(0.0f); return; }
     const uint o = d < ROT ? (d < HALF ? d + HALF : d - HALF) : d;
     float ss = 0.0f, own = 0.0f, other = 0.0f;
@@ -587,8 +602,9 @@ _GROUPKEY = """
     float v = float(T(own * r * w[d]));
     if (d < ROT) {
         const float ov = float(T(other * r * w[o]));
-        const float ang = float(p - (R - 1)) * inv[d < HALF ? d : d - HALF];
-        const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+        const int ii = int(d < HALF ? d : d - HALF);
+        float cs;
+        const float sn = metal::precise::sincos(rope_angle_(p - (R - 1), inv[ii], inv[HALF + ii]), cs);
         v = d < HALF ? v * cs - ov * sn : v * cs + ov * sn;
     }
     out[j * IK + d] = T(v);
@@ -793,7 +809,9 @@ class FusedAttention:
 
         B, L, _ = x.shape
         rows = B * L
-        if rows > STEP_ROWS or cache is None or state is None:
+        if (rows > STEP_ROWS or cache is None or state is None
+                or (B > 1 and L > 1 and (getattr(cache, "_right_padding", None) is not None
+                                         or getattr(state, "_right_padding", None) is not None))):
             return super().__call__(x, cache, state)
         ix, H, HK, DH, T = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, x.dtype
         first, pads = rows_at(cache, B), pads_of(cache, B)
@@ -805,19 +823,17 @@ class FusedAttention:
         pos = mx.array(first)[:, None] + mx.arange(L)
         w0 = (2 * H + 2 * HK) * DH
         qkv_ik = getattr(self, "_qkv_ik", None)
-        use_fused_ik = qkv_ik is not None and rows <= 8
+        use_fused_ik = qkv_ik is not None and (qkv_ik.bits != 4 or rows <= 2)
+        p = product(qkv_ik if use_fused_ik else self.qkv_proj, x).reshape(rows, -1)
+        qkvw = p.shape[-1]
         if use_fused_ik:
-            p = qkv_ik(x).reshape(rows, -1)
-            qk = p
-            iw = p.shape[-1] - w0
+            qk, iw = p, qkvw - w0
         else:
-            p = product(self.qkv_proj, x).reshape(rows, -1)
             qk = ix.index_qk_proj(x)
             iw = qk.shape[-1]
-        qkvw = p.shape[-1]
         dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw)]
         queries, keys, raw, iq = _kernel("heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], _HEADS)(
-            inputs=[p, qk.reshape(rows, -1) if not use_fused_ik else p, self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
+            inputs=[p, qk.reshape(rows, -1) if not use_fused_ik else p, self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.int32), self._eps],
             template=dims + [("ROT", self.rope_dims), ("IK", ix.dims), ("IW", iw), ("IH", ix.heads), ("IK_IN_QKV", use_fused_ik)],
             grid=((H + HK + (ix.heads if picked else 0)) * 32, rows, 1), threadgroup=(32, 1, 1),
             output_shapes=[(rows, H, DH), (rows, HK, DH), (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
@@ -856,7 +872,7 @@ class FusedAttention:
         if getattr(self, "_ikw", None) is None or 0 < idx < r - 1:
             return super()._group_values(raw, state, first)
         prev = state.keys[:, 0, idx - (r - 1): idx] if idx else mx.zeros((B, r - 1, D), dtype=raw.dtype)
-        pos = mx.array([f + i for f in first for i in range(L)], dtype=mx.float32)
+        pos = mx.array([f + i for f in first for i in range(L)], dtype=mx.int32)
         return _kernel("groupkey", ["raw", "prev", "pos", "w", "inv", "prm"], ["out"], _GROUPKEY)(
             inputs=[raw, prev, pos, self._ikw, self._inv, getattr(self, "_ik_eps", self._eps)],
             template=[("T", raw.dtype), ("IK", D), ("L", L), ("R", r), ("ROT", self.rope_dims)], grid=(D, B * L, 1),
@@ -880,10 +896,14 @@ class FusedAttention:
         G, N = max(max(m[0] for m in meta), take), take * r + r
         meta_a = mx.array(meta, dtype=mx.int32)
         sizes = mx.array([cache.keys.shape[2], state.values.shape[2], G], dtype=mx.int32)
-        scores = _kernel("score", ["iq", "gvals", "meta", "sizes"], ["scores"], _SCORE)(
-            inputs=[iq, state.values, meta_a, sizes], template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r)],
-            grid=(((G + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1), output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
-        gid = mx.argpartition(-scores, kth=take - 1, axis=-1)[:, :take]
+        if take > 0:
+            scores = _kernel("score", ["iq", "gvals", "meta", "sizes"], ["scores"], _SCORE)(
+                inputs=[iq, state.values, meta_a, sizes], template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r)],
+                grid=(((G + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1), output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
+            gid = mx.argpartition(-scores, kth=take - 1, axis=-1)[:, :take]
+        else:
+            scores = mx.zeros((1,), dtype=mx.float32)
+            gid = mx.zeros((1,), dtype=mx.uint32)
         g_all = H // HK
         gh = 4 if g_all >= 4 and g_all % 4 == 0 else (2 if g_all >= 2 and g_all % 2 == 0 else 1)
         g_sub = g_all // gh
@@ -920,7 +940,7 @@ class FusedAttention:
             return state.update_and_fetch(raw[:, None], vals)[1]
         has_buf = state.keys is not None
         idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_buf else 0
-        in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "right_padding", None) is None
+        in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "_right_padding", None) is None
         if in_place:
             # Mutate state.keys before _GVALS binds hist so use_count stays 1 (zero Copy-on-Write every 4th token).
             state.keys[..., idx : idx + seq_len, :] = raw[:, None]
@@ -966,7 +986,11 @@ def fuse_attention(attn) -> bool:
         attn._qw = mx.contiguous(attn.q_norm.weight.astype(mx.float32))
         attn._kw = mx.contiguous(attn.k_norm.weight.astype(mx.float32))
         attn._eps = mx.array([attn.q_norm.eps], dtype=mx.float32)
-        attn._inv = 1.0 / (attn.theta ** (mx.arange(0, attn.rope_dims, 2, dtype=mx.float32) / attn.rope_dims))
+        exps = np.arange(0, attn.rope_dims, 2, dtype=np.float64) / attn.rope_dims
+        cyc = (1.0 / (float(attn.theta) ** exps)) / (2.0 * math.pi)
+        cyc_hi = cyc.astype(np.float32)
+        cyc_lo = (cyc - cyc_hi.astype(np.float64)).astype(np.float32)
+        attn._inv = mx.array(np.stack([cyc_hi, cyc_lo], axis=0))  # (2, HALF) float32
         if attn.indexer.k_layernorm.group == attn.indexer.dims:
             attn._ikw = mx.contiguous(attn.indexer.k_layernorm.weight.astype(mx.float32))  # (``_GROUPKEY``, ``_GVALS``)
             attn._ik_eps = mx.array([attn.indexer.k_layernorm.eps], dtype=mx.float32)

@@ -580,3 +580,196 @@ def test_sparse_flash_decode_multirow_multitoken_and_qkv_ik_zero_cow():
         yr, yf = ref(step, ca), fus(step, cb)
         mx.eval(yr, yf)
         assert _near(yf, yr, 0.08)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_right_padded_batch_cache_not_corrupted_by_fast_store_or_fused_attention():
+    """Right-padded BatchKVCache (_right_padding set) must delegate in FusedAttention.__call__ (both under and past
+    the indexer budget) and must not mutate in-place inside _fast_store."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import BatchKVCache, KVCache
+    from locals import qwen4_fast
+
+    args = q.TextArgs(hidden_size=128, num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=2,
+                      head_dim=64, indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
+                      indexer_budget=16, indexer_compress_ratio=4, layer_types=["full_attention"], ple_layer_ids=[])
+    mx.random.seed(41)
+    attn = q.Attention(args)
+    attn.set_dtype(mx.float32)
+    nn.quantize(attn, group_size=64, bits=4, class_predicate=lambda p, m: isinstance(m, nn.Linear))
+    mx.eval(attn.parameters())
+    assert qwen4_fast.fuse_attention(attn)
+
+    # 1. Ragged multi-token batch past budget (picked=True, B=2, L=4 -> rows=8 <= STEP_ROWS=16) with _right_padding set.
+    c0, c1, s0, s1 = KVCache(), KVCache(), KVCache(), KVCache()
+    x0 = mx.random.normal((1, 21, 128), key=mx.random.key(42))
+    x1 = mx.random.normal((1, 18, 128), key=mx.random.key(43))
+    mx.eval(attn(x0, c0, s0), attn(x1, c1, s1))
+    bc, bs = BatchKVCache.merge([c0, c1]), BatchKVCache.merge([s0, s1])
+    # Pre-expand buffer capacity so idx + L <= keys.shape[2] (where the old typo enabled in-place writes).
+    pad_step = mx.random.normal((2, 1, 128), key=mx.random.key(44))
+    mx.eval(attn(pad_step, bc, bs), q.Attention.__call__(attn, pad_step[0:1], c0, s0), q.Attention.__call__(attn, pad_step[1:2], c1, s1))
+
+    bc.prepare(lengths=[4, 2], right_padding=[0, 2])
+    bs.prepare(lengths=[4, 2], right_padding=[0, 2])
+    assert bc._right_padding is not None and bs._right_padding is not None
+
+    xb = mx.random.normal((2, 4, 128), key=mx.random.key(45))
+    y_bat = attn(xb, bc, bs)
+    bc.finalize()
+    bs.finalize()
+    mx.eval(y_bat, bc.keys, bs.keys, bs.values)
+    y0_ref = q.Attention.__call__(attn, xb[0:1], c0, s0)
+    y1_ref = q.Attention.__call__(attn, xb[1:2, :2], c1, s1)
+    mx.eval(y0_ref, y1_ref)
+    assert _near(y_bat[0], y0_ref[0], 1e-4)
+    assert _near(y_bat[1, :2], y1_ref[0], 1e-4)
+
+    # Follow-up 1-token decode after finalize must also match unbatched reference (verifies cache state integrity).
+    xn = mx.random.normal((2, 1, 128), key=mx.random.key(46))
+    yn_bat = attn(xn, bc, bs)
+    yn0_ref = q.Attention.__call__(attn, xn[0:1], c0, s0)
+    yn1_ref = q.Attention.__call__(attn, xn[1:2], c1, s1)
+    mx.eval(yn_bat, yn0_ref, yn1_ref)
+    assert _near(yn_bat[0], yn0_ref[0], 1e-4)
+    assert _near(yn_bat[1], yn1_ref[0], 1e-4)
+
+    # 2. Direct _fast_store check: when _right_padding is set and capacity has room, update_and_fetch must be called.
+    called = [0]
+    orig_uaf = bs.update_and_fetch
+
+    def spy_uaf(k, v):
+        called[0] += 1
+        return orig_uaf(k, v)
+
+    bs.prepare(lengths=[4, 2], right_padding=[0, 2])
+    bs.update_and_fetch = spy_uaf
+    raw = mx.random.normal((2, 4, 128), key=mx.random.key(47))
+    first = [int(bs._idx) - int(p) for p in bs.left_padding.tolist()]
+    assert bs._idx + 4 <= bs.keys.shape[2]
+    gv = attn._fast_store(raw, bs, first)
+    mx.eval(gv)
+    assert called[0] == 1, "_fast_store mutated right-padded BatchKVCache in-place instead of calling update_and_fetch"
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+@pytest.mark.parametrize("theta", [1e7, 1e6])
+@pytest.mark.parametrize("pos", [1_000_000, 20_000_000])
+def test_long_context_rope_precision_in_heads_and_gvals(theta, pos):
+    """Double-single Cody-Waite RoPE in _HEADS and _GVALS preserves phase accuracy against FP64 reference at 1M-20M."""
+    import math
+    from locals import qwen4_fast
+
+    dims, half = 64, 32
+    exps = np.arange(0, dims, 2, dtype=np.float64) / dims
+    inv_f64 = 1.0 / (np.float64(theta) ** exps)
+    cyc = inv_f64 / (2.0 * math.pi)
+    cyc_hi = cyc.astype(np.float32)
+    cyc_lo = (cyc - cyc_hi.astype(np.float64)).astype(np.float32)
+    inv_cyc = mx.array(np.stack([cyc_hi, cyc_lo], axis=0))
+
+    ang_true = (np.float64(pos) * inv_f64) % (2.0 * math.pi)
+    ang_true = np.where(ang_true > math.pi, ang_true - 2.0 * math.pi, ang_true)
+
+    w1 = mx.ones((256,), dtype=mx.float32)
+    prm = mx.array([0.0], dtype=mx.float32)
+
+    # _HEADS
+    x_in = mx.zeros((1, 1024), dtype=mx.float32)
+    x_in[0, :half] = 1.0
+    k_heads = qwen4_fast._kernel(
+        "heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], qwen4_fast._HEADS
+    )
+    q_out, _, _, _ = k_heads(
+        inputs=[x_in, x_in, w1, w1, w1[:128], inv_cyc, mx.array([pos], dtype=mx.int32), prm],
+        template=[("T", mx.float32), ("H", 1), ("HK", 1), ("DH", 256), ("QKVW", 1024),
+                  ("ROT", dims), ("IK", 128), ("IW", 0), ("IH", 0), ("IK_IN_QKV", False)],
+        grid=(64, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(1, 1, 256), (1, 1, 256), (1,), (1,)], output_dtypes=[mx.float32] * 4,
+    )
+    mx.eval(q_out)
+    scale_q = math.sqrt(256.0 / half)
+    ang_q = np.arctan2((np.array(q_out[0, 0, half:dims]) / scale_q).astype(np.float64),
+                       (np.array(q_out[0, 0, :half]) / scale_q).astype(np.float64))
+    err_q = float(np.max(np.abs((ang_q - ang_true + math.pi) % (2.0 * math.pi) - math.pi)))
+    assert err_q < 1e-6, f"_HEADS theta={theta} pos={pos}: err={err_q}"
+
+    # _GVALS (group ends at pos + 3 -> pos_g = pos)
+    raw = mx.zeros((1, 4, 128), dtype=mx.float32)
+    raw[0, :, :half] = 1.0
+    k_gvals = qwen4_fast._kernel(
+        "gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], qwen4_fast._GVALS
+    )
+    g_out = k_gvals(
+        inputs=[raw, raw, w1[:128], inv_cyc, prm, mx.array([pos], dtype=mx.int32), mx.array([0, 1], dtype=mx.int32)],
+        template=[("T", mx.float32), ("IK", 128), ("ROT", dims), ("R", 4), ("L", 4), ("HAS_HIST", False)],
+        grid=(32, 1, 4), threadgroup=(32, 1, 1),
+        output_shapes=[(1, 1, 4, 128)], output_dtypes=[mx.float32],
+    )[0]
+    mx.eval(g_out)
+    scale_g = math.sqrt(128.0 / half)
+    ang_g = np.arctan2((np.array(g_out[0, 0, 3, half:dims]) / scale_g).astype(np.float64),
+                       (np.array(g_out[0, 0, 3, :half]) / scale_g).astype(np.float64))
+    err_g = float(np.max(np.abs((ang_g - ang_true + math.pi) % (2.0 * math.pi) - math.pi)))
+    assert err_g < 1e-6, f"_GVALS theta={theta} pos={pos}: err={err_g}"
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_picked_handles_take_zero_and_large_head_dim():
+    """_picked handles take == 0 (both G == 0 and G > 0) without crashing or NaN, and _SPARSE_PASS1 fits within
+    Metal threadgroup memory for DH=512 (where the old GH*NSG*DH buffer exceeded 32 KB)."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import KVCache
+    from locals import qwen4_fast
+
+    # 1. take == 0 (budget < ratio): both via FusedAttention.__call__ (G > 0) and direct _picked with fin == 0 (G == 0).
+    args0 = q.TextArgs(hidden_size=128, num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=2,
+                       head_dim=64, indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
+                       indexer_budget=0, indexer_compress_ratio=4, layer_types=["full_attention"], ple_layer_ids=[])
+    mx.random.seed(51)
+    attn0 = q.Attention(args0)
+    nn.quantize(attn0, group_size=64, bits=4, class_predicate=lambda p, m: isinstance(m, nn.Linear))
+    mx.eval(attn0.parameters())
+    assert qwen4_fast.fuse_attention(attn0)
+
+    c_ref, s_ref, c_fus, s_fus = KVCache(), KVCache(), KVCache(), KVCache()
+    xp = mx.random.normal((1, 5, 128), key=mx.random.key(52))
+    mx.eval(q.Attention.__call__(attn0, xp, c_ref, s_ref), attn0(xp, c_fus, s_fus))
+    # Step at pos=5 (fin=1, unfinished tail [4, 5]): matches reference attention over [4, 5].
+    x5 = mx.random.normal((1, 1, 128), key=mx.random.key(53))
+    y_ref = q.Attention.__call__(attn0, x5, c_ref, s_ref)
+    y_fus = attn0(x5, c_fus, s_fus)
+    mx.eval(y_ref, y_fus)
+    assert _near(y_fus, y_ref, 1e-4)
+
+    # Step at pos=7 (fin=2, group just finished -> empty unfinished tail, take=0): must be finite zeros (no NaN).
+    x67 = mx.random.normal((1, 2, 128), key=mx.random.key(54))
+    y67 = attn0(x67, c_fus, s_fus)
+    mx.eval(y67)
+    assert bool(mx.all(mx.isfinite(y67))) and float(mx.abs(y67[:, 1]).max()) == 0.0
+
+    # Direct _picked call with take == 0 and fin == 0 (G == 0): must not crash on argpartition(kth=-1) or 0-grid _SCORE.
+    q_d = mx.random.normal((1, 8, 64), key=mx.random.key(55))
+    qkv_d = mx.random.normal((1, (2 * 8 + 2 * 2) * 64), key=mx.random.key(56))
+    iq_d = mx.random.normal((1, 4, 128), key=mx.random.key(57))
+    out_g0 = attn0._picked(q_d, qkv_d, c_fus, s_fus, iq_d, [[0, 0, 2, 0]])
+    mx.eval(out_g0)
+    assert out_g0.shape == (1, 8 * 64) and bool(mx.all(mx.isfinite(out_g0)))
+
+    # 2. DH=512 with GH=4, NSG=4: reused TG buffer (8 KB) succeeds and matches reference Attention.
+    args512 = q.TextArgs(hidden_size=128, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=1,
+                         head_dim=512, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=128,
+                         indexer_budget=8, indexer_compress_ratio=4, layer_types=["full_attention"], ple_layer_ids=[])
+    mx.random.seed(58)
+    attn512 = q.Attention(args512)
+    nn.quantize(attn512, group_size=64, bits=4, class_predicate=lambda p, m: isinstance(m, nn.Linear))
+    mx.eval(attn512.parameters())
+    assert qwen4_fast.fuse_attention(attn512)
+    c_r, s_r, c_f, s_f = KVCache(), KVCache(), KVCache(), KVCache()
+    xp512 = mx.random.normal((1, 14, 128), key=mx.random.key(59))
+    mx.eval(q.Attention.__call__(attn512, xp512, c_r, s_r), attn512(xp512, c_f, s_f))
+    xd512 = mx.random.normal((1, 2, 128), key=mx.random.key(60))
+    yr512 = q.Attention.__call__(attn512, xd512, c_r, s_r)
+    yf512 = attn512(xd512, c_f, s_f)
+    mx.eval(yr512, yf512)
+    assert _near(yf512, yr512, 1e-4)
