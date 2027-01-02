@@ -1325,3 +1325,197 @@ def test_batched_loop_message_mix_all_row_counts(monkeypatch):
     assert _close(fused(mx.array([[10]]), cache=b), ref(mx.array([[10]]), cache=a))
     assert _close(fused(mx.array([[20, 30, 40, 50]]), cache=b), ref(mx.array([[20, 30, 40, 50]]), cache=a))
     assert any(s[0] == 1 for s in calls) and any(s[0] == 4 for s in calls)
+
+
+def test_parallel_slots_partitions_all_pairs():
+    """Parallel threadgroup slots (E=128) groups every (token, expert) pair exactly once."""
+    mx.random.seed(99)
+    inds = mx.array([[0, 5, 12, 33, 47, 64, 91, 127],
+                     [0, 5, 12, 33, 48, 65, 92, 127],
+                     [0, 5, 12, 34, 49, 66, 93, 127],
+                     [0, 5, 13, 35, 50, 67, 94, 127]], dtype=mx.uint32)
+    slot_e, slot_n, slot_p = inkling.once.slots(inds, 128, 8)
+    mx.eval(slot_e, slot_n, slot_p)
+    seen = []
+    flat = inds.reshape(-1).tolist()
+    for e, n, ps in zip(slot_e.tolist(), slot_n.tolist(), slot_p.tolist()):
+        if e < 0:
+            assert n == 0
+            continue
+        assert 1 <= n <= 8
+        for p in ps[:n]:
+            assert flat[p] == e
+            seen.append(p)
+    assert sorted(seen) == list(range(inds.size))
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+def test_hybrid_moe_mma_matches_reference(mode):
+    """Hybrid NVFP4 and MXFP8 kernels (most=8, MMA for m>=2 and scalar for m==1) match MLX SwitchLinear."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    mx.random.seed(17 if mode == "nvfp4" else 19)
+    E, IN, OUT, M, K = 32, 128, 128, 6, 4
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.1).astype(mx.bfloat16)
+    if mode == "nvfp4":
+        q = lin.to_quantized(group_size=16, bits=4, mode="nvfp4")
+        q.global_scale = mx.ones((E,), dtype=mx.float32) * 2688.0
+    else:
+        q = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    x = (mx.random.normal((M, IN)) * 0.1).astype(mx.bfloat16)
+    inds = mx.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 2, 5], [0, 6, 7, 8], [0, 6, 9, 10], [0, 11, 12, 13]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x, inds)
+    tbl = inkling.once.slots(inds, E, 8)
+    got_act = inkling.once.xmm(q, x, tbl, inds.size, K, False, (4.0, 25.0))
+    got_lin = inkling.once.xmm(q, x, tbl, inds.size, K, False, None)
+    ref_raw = q(x.reshape(M, 1, 1, IN), inds).reshape(M * K, OUT)
+    if mode == "nvfp4":
+        ref_raw = ref_raw * (q.global_scale[inds.reshape(-1)][:, None] / 2688.0).astype(mx.bfloat16)
+    ref_act = inkling.act(ref_raw, 4.0, 25.0)
+    mx.eval(got_act, got_lin, ref_act, ref_raw)
+    assert float(mx.abs(got_lin.astype(mx.float32) - ref_raw.astype(mx.float32)).max()) < 2e-2
+    assert float(mx.abs(got_act.astype(mx.float32) - ref_act.astype(mx.float32)).max()) < 2e-2
+
+
+def test_mxfp8_e8m0_scale_validation_high_low_and_nan():
+    """MXFP8 E8M0 validation rejects NaN (255), shifts high (>130) and small (91..98) exponents without clamping or zeroing."""
+    from types import SimpleNamespace
+
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    once = inkling.once
+    mx.random.seed(102)
+    E, IN, OUT, M, K = 4, 128, 128, 3, 2
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.25).astype(mx.bfloat16)
+    q = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    pair = SimpleNamespace(gate_up_proj=q, down_proj=q)
+    x = (mx.random.normal((M, IN)) * 0.25).astype(mx.bfloat16)
+    inds = mx.array([[0, 1], [0, 2], [0, 3]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x, inds)
+    tbl = once.slots(inds, E, 8)
+
+    def assert_matches_ref():
+        got = once.xmm(q, x, tbl, inds.size, K, False)
+        ref = q(x.reshape(M, 1, 1, IN), inds).reshape(M * K, OUT)
+        mx.eval(got, ref)
+        ref_f = ref.astype(mx.float32)
+        ref_max = float(mx.abs(ref_f).max())
+        assert ref_max > 0.0
+        rel_err = float(mx.abs(got.astype(mx.float32) - ref_f).max()) / ref_max
+        assert rel_err < 2e-2, rel_err
+
+    # E8M0 NaN (255) raises ValueError
+    with pytest.raises(ValueError, match="255"):
+        once.validate_mxfp8_scale_array(mx.array([127, 255], dtype=mx.uint8))
+    q.scales = mx.full(q.scales.shape, 255, dtype=mx.uint8)
+    with pytest.raises(ValueError, match="255"):
+        once.validate_mxfp8_scales(q)
+
+    # Large E8M0 exponents (> 130, e.g. 136) use positive exp_offset rather than silently clamping to 130
+    q.scales = mx.full(q.scales.shape, 136, dtype=mx.uint8)
+    assert once.validate_mxfp8_scales(q) == (6, True)
+    assert once.can_mma(pair, mx.bfloat16, 8)
+    assert_matches_ref()
+
+    # Small non-zero E8M0 exponents (91..98) shift up via negative exp_offset (preserving zero scales) rather than zeroing to 0.0h
+    for sc_val in (91, 95, 98):
+        q.scales = mx.full(q.scales.shape, sc_val, dtype=mx.uint8)
+        exp_off, mma_safe = once.validate_mxfp8_scales(q)
+        assert exp_off < 0 and mma_safe
+        assert once.can_mma(pair, mx.bfloat16, 8)
+        assert_matches_ref()
+
+    # Small non-zero scales mixed with zero scales (E8M0 0 must stay zero even under negative exp_offset)
+    small_with_zero = mx.concatenate(
+        [mx.zeros((*q.scales.shape[:-1], 1), dtype=mx.uint8), mx.full((*q.scales.shape[:-1], q.scales.shape[-1] - 1), 95, dtype=mx.uint8)],
+        axis=-1,
+    )
+    q.scales = small_with_zero
+    exp_off, mma_safe = once.validate_mxfp8_scales(q)
+    assert exp_off < 0 and mma_safe
+    assert_matches_ref()
+
+    # Wide dynamic range that cannot fit FP16 MMA (both >130 and <99 cases) falls back safely to FP32 scalar path
+    for lo, hi in ((95, 128), (100, 145)):
+        q.scales = mx.concatenate(
+            [mx.full((*q.scales.shape[:-1], 1), lo, dtype=mx.uint8), mx.full((*q.scales.shape[:-1], q.scales.shape[-1] - 1), hi, dtype=mx.uint8)],
+            axis=-1,
+        )
+        _, mma_safe = once.validate_mxfp8_scales(q)
+        assert not mma_safe and not once.can_mma(pair, mx.bfloat16, 8)
+        assert_matches_ref()
+
+
+def test_parallel_slots_deterministic_ascending_order():
+    """slots_par produces identical, strictly ascending pair indices per expert across repeated calls."""
+    once = inkling.once
+    E, M, K = 128, 24, 8  # P = 192 > E so multiple pairs contend for the same experts
+    inds = mx.array([[(t * 3 + j * 5) % E for j in range(K)] for t in range(M)], dtype=mx.uint32)
+    mx.eval(inds)
+    flat = inds.reshape(-1).tolist()
+
+    def active_slots(tbl):
+        return [(e, n, ps[:n]) for e, n, ps in zip(tbl[0].tolist(), tbl[1].tolist(), tbl[2].tolist()) if e >= 0]
+
+    first = once.slots(inds, E, 8)
+    mx.eval(*first)
+    first_active = active_slots(first)
+    # Check strictly ascending pair order per expert across its slots
+    by_expert: dict[int, list[int]] = {}
+    for e, n, ps in zip(first[0].tolist(), first[1].tolist(), first[2].tolist()):
+        if e < 0:
+            assert n == 0
+            continue
+        by_expert.setdefault(e, []).extend(ps[:n])
+    for e, pairs in by_expert.items():
+        want = [p for p, ex in enumerate(flat) if ex == e]
+        assert pairs == want
+
+    for _ in range(10):
+        nxt = once.slots(inds, E, 8)
+        mx.eval(*nxt)
+        assert bool(mx.array_equal(first[0], nxt[0])) and bool(mx.array_equal(first[1], nxt[1]))
+        assert active_slots(nxt) == first_active
+
+
+def test_nvfp4_hybrid_mma_uniform_path_for_single_token_slots():
+    """M > 1 NVFP4 hybrid MMA matches reference and gives bit-identical outputs whether slot_n[s] == 1 or >= 2."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    once = inkling.once
+    mx.random.seed(101)
+    E, IN, OUT, K = 32, 128, 128, 4
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.1).astype(mx.bfloat16)
+    q = lin.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    q.global_scale = mx.ones((E,), dtype=mx.float32) * 2688.0
+
+    x0 = (mx.random.normal((1, IN)) * 0.2).astype(mx.bfloat16)
+    x_rest = (mx.random.normal((3, IN)) * 0.2).astype(mx.bfloat16)
+    x2 = mx.concatenate([x0, x_rest[:1]], axis=0)
+    x4 = mx.concatenate([x0, x_rest], axis=0)
+    # Token 0 hits experts 0..3: in inds_disjoint all 4 have slot_n[s] == 1; in inds_mixed experts 0,1 have slot_n >= 2 and 2,3 have slot_n == 1
+    inds_disjoint = mx.array([[0, 1, 2, 3], [10, 11, 12, 13]], dtype=mx.uint32)
+    inds_mixed = mx.array([[0, 1, 2, 3], [0, 1, 14, 15], [0, 16, 17, 18], [1, 19, 20, 21]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x2, x4, inds_disjoint, inds_mixed)
+
+    tbl_disjoint = once.slots(inds_disjoint, E, 8)
+    tbl_mixed = once.slots(inds_mixed, E, 8)
+    mx.eval(*tbl_disjoint, *tbl_mixed)
+    assert all(n == 1 for e, n in zip(tbl_disjoint[0].tolist(), tbl_disjoint[1].tolist()) if e >= 0)
+    mixed_ns = {n for e, n in zip(tbl_mixed[0].tolist(), tbl_mixed[1].tolist()) if e >= 0}
+    assert 1 in mixed_ns and any(n >= 2 for n in mixed_ns)
+
+    ref_raw = q(x4.reshape(4, 1, 1, IN), inds_mixed).reshape(4 * K, OUT)
+    ref_raw = ref_raw * (q.global_scale[inds_mixed.reshape(-1)][:, None] / 2688.0).astype(mx.bfloat16)
+    ref_act = inkling.act(ref_raw, 4.0, 25.0)
+
+    for caps, ref in ((None, ref_raw), ((4.0, 25.0), ref_act)):
+        y_disjoint = once.xmm(q, x2, tbl_disjoint, inds_disjoint.size, K, False, caps)
+        y_mixed = once.xmm(q, x4, tbl_mixed, inds_mixed.size, K, False, caps)
+        mx.eval(y_disjoint, y_mixed, ref)
+        # Uniform MMA arithmetic across slot_n == 1 and slot_n >= 2: token 0 is bit-identical
+        assert bool(mx.array_equal(y_disjoint[:K], y_mixed[:K]))
+        assert float(mx.abs(y_mixed.astype(mx.float32) - ref.astype(mx.float32)).max()) < 2e-2
