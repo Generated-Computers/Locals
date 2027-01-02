@@ -616,7 +616,8 @@ class Taps:
         """A pass's states (each (rows, tokens, hidden)) into the draft model's caches, the entries after ``own``."""
         self.states = states
         if self.drafter is not None and cache is not None and len(cache) > own:
-            self.drafter.absorb(mx.stack(states, axis=2), cache[own:])
+            rewindable = any(getattr(c, "want_states", False) for c in cache)
+            self.drafter.absorb(mx.stack(states, axis=2), cache[own:], rewindable=rewindable)
 
 
 class _Embedding:

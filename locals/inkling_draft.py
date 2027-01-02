@@ -18,7 +18,7 @@ from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import BatchRotatingKVCache, KVCache, RotatingKVCache
 
 
 _FOLD_GROUP = 64
@@ -50,6 +50,7 @@ struct Top1 { float z; float m; float s; int v; };
 inline Top1 top1_empty_() { return {-1e30f, -1e30f, 0.0f, 0}; }
 
 inline Top1 top1_push_(Top1 a, float z, int v, float scap) {
+    if (isnan(z)) return a;
     const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -TANH_CLAMP, TANH_CLAMP)) : z;
     if (!(a.s > 0.0f) || z > a.z || (z == a.z && v < a.v)) { a.z = z; a.v = v; }
     if (!(a.s > 0.0f)) { a.m = lv; a.s = 1.0f; }
@@ -450,9 +451,46 @@ def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array
     )
 
 
-def _stored(cache):
-    """The keys and values written to ``cache`` (excludes unwritten padding rows)."""
-    return cache.keys_and_values()
+def _stored(cache, window: Optional[int] = None):
+    """The keys and values written to ``cache`` (excludes unwritten padding rows), capped to ``window`` when non-rotated."""
+    k, v = cache.keys_and_values()
+    if window is not None and k is not None and k.shape[2] > window and not getattr(cache, "rotated", False):
+        k, v = k[..., -window:, :], v[..., -window:, :]
+    return k, v
+
+
+def _draft_offset(cache, rows: int):
+    return cache.offset
+
+
+def _draft_mask(cache, k_old_len: int, total_len: int, num_q_heads: int, dtype, window: Optional[int] = None):
+    """SDPA mask respecting ``left_padding`` and window-capped non-rotated caches."""
+    pad = getattr(cache, "left_padding", None)
+    if pad is None or k_old_len == 0:
+        return None
+    raw_pads = pad.tolist()
+    keys = getattr(cache, "keys", None)
+    untrimmed_len = keys.shape[2] if keys is not None else k_old_len
+    if hasattr(cache, "_offset"):
+        untrimmed_len = min(untrimmed_len, int(cache._offset))
+    elif hasattr(cache, "_idx"):
+        untrimmed_len = min(untrimmed_len, int(cache._idx))
+    if window is not None and untrimmed_len > k_old_len and not getattr(cache, "rotated", False):
+        trimmed = untrimmed_len - k_old_len
+        pads = [max(0, int(p) - trimmed) for p in raw_pads]
+    else:
+        pads = [max(0, int(p)) for p in raw_pads]
+    if not any(p > 0 for p in pads):
+        return None
+    rinds = mx.arange(k_old_len, dtype=mx.int32)
+    valid_old = rinds[None, :] >= mx.array(pads, dtype=mx.int32)[:, None]
+    if getattr(cache, "rotated", False):
+        valid_old = mx.roll(valid_old, shift=int(cache._idx), axis=-1)
+    if total_len > k_old_len:
+        valid = mx.concatenate([valid_old, mx.ones((len(pads), total_len - k_old_len), dtype=mx.bool_)], axis=1)
+    else:
+        valid = valid_old
+    return valid[:, None, None, :]
 
 
 def _pack_linear(mods: list, quant_bits: int = 0, group_size: int = 64):
@@ -504,7 +542,7 @@ class DraftAttention(nn.Module):
     def rope(self, x, offset):
         return mx.fast.rope(x, self.head_dim, traditional=False, base=self.base, scale=1.0, offset=offset)
 
-    def absorb(self, context: mx.array, cache) -> None:
+    def absorb(self, context: mx.array, cache, *, compact: bool = True) -> None:
         """The context's keys and values into the cache, at the positions of its tokens (a row's own count: the
         cache's offset, one per row in a batch)."""
         if self._kv_ctx is not None:
@@ -514,12 +552,29 @@ class DraftAttention(nn.Module):
         else:
             k_raw, v_raw = self.k_proj_ctx(context), self.v_proj_ctx(context)
         k = self.k_norm_ctx(self._split(k_raw, self.kv_heads))
-        cache.update_and_fetch(self.rope(k, cache.offset), self._split(v_raw, self.kv_heads))
+        true_off = _draft_offset(cache, context.shape[0])
+        cache.update_and_fetch(self.rope(k, true_off), self._split(v_raw, self.kv_heads))
+        if not compact or getattr(cache, "want_states", False):
+            return
+        if (
+            self.window is not None
+            and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
+            and cache.keys is not None
+            and not getattr(cache, "rotated", False)
+            and cache._idx == cache.keys.shape[2]
+            and cache.keys.shape[2] > self.window
+        ):
+            trim_size = cache.keys.shape[2] - self.window
+            cache.keys = cache.keys[..., trim_size:, :]
+            cache.values = cache.values[..., trim_size:, :]
+            cache._idx = self.window
+            if isinstance(cache, BatchRotatingKVCache):
+                cache.left_padding = cache.left_padding - trim_size
 
     def __call__(self, x: mx.array, cache) -> mx.array:
         """The block ``x`` over the cache's context and itself; the block's keys and values are not kept."""
-        k, v = _stored(cache)
-        offset = cache.offset
+        k, v = _stored(cache, window=self.window)
+        offset = _draft_offset(cache, x.shape[0])
         if self._qkv is not None:
             qkv = _call_packed(x, self._qkv)
             nq = self.heads * self.head_dim
@@ -528,9 +583,10 @@ class DraftAttention(nn.Module):
         else:
             q_raw, k_raw, v_raw = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         q = self.rope(self.q_norm(self._split(q_raw, self.heads)), offset)
-        k = mx.concatenate([k, self.rope(self.k_norm(self._split(k_raw, self.kv_heads)), offset)], axis=2)
-        v = mx.concatenate([v, self._split(v_raw, self.kv_heads)], axis=2)
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5, mask=None)
+        k_all = mx.concatenate([k, self.rope(self.k_norm(self._split(k_raw, self.kv_heads)), offset)], axis=2)
+        v_all = mx.concatenate([v, self._split(v_raw, self.kv_heads)], axis=2)
+        mask = _draft_mask(cache, k.shape[2], k_all.shape[2], self.heads, q.dtype, window=self.window)
+        out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.head_dim**-0.5, mask=mask)
         flat = out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
         return _call_packed(flat, self._o) if self._o is not None else self.o_proj(flat)
 
@@ -730,10 +786,12 @@ class Drafter(nn.Module):
         mixed = mx.sum(feats.astype(mx.float32) * alpha[row][None, None, :, None], axis=2)
         return norm(mixed).astype(feats.dtype)
 
-    def absorb(self, feats: mx.array, cache: list) -> None:
+    def absorb(self, feats: mx.array, cache: list, *, rewindable: bool = False) -> None:
         """What the target's pass left for its tokens, (rows, tokens, taps, hidden), into the draft caches: after
         every pass of the target, a prompt's chunk or a step, so the caches hold what the target's do."""
         B, L, ntaps, D = feats.shape
+        is_rewindable = rewindable or any(getattr(c, "want_states", False) for c in cache)
+        compact = not is_rewindable
         alpha, dw = self._alpha, getattr(self, "_dflare_w", None)
         nl = len(self.layers)
         if alpha is not None and dw is not None and mx.metal.is_available() and D % 4 == 0 and feats.dtype in (mx.bfloat16, mx.float16, mx.float32):
@@ -749,11 +807,12 @@ class Drafter(nn.Module):
                 output_dtypes=[feats.dtype],
             )[0]
             for i, (layer, entry) in enumerate(zip(self.layers, cache)):
-                layer.self_attn.absorb(mixed[i], entry)
+                layer.self_attn.absorb(mixed[i], entry, compact=compact)
         else:
             for i, (layer, entry) in enumerate(zip(self.layers, cache)):
-                layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry)
-        cache[0].ink_feats = feats[:, -_INK_FEATS_TAIL:] if L > _INK_FEATS_TAIL else feats
+                layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry, compact=compact)
+        keep_tail = L if is_rewindable else _INK_FEATS_TAIL
+        cache[0].ink_feats = feats[:, -keep_tail:] if L > keep_tail else feats
 
     def draft(self, anchor: int, cache: list, count: Optional[int] = None,
               min_p1: float = 0.0, min_cum: float = 0.0, per_step_min_p: float = 0.0):

@@ -1384,3 +1384,176 @@ def test_dflare_mix_norm_parity_and_tail_cap():
         drafter.absorb(feats, c_fast)
         mx.eval(c_fast[0].ink_feats)
         assert c_fast[0].ink_feats.shape[1] == min(L, idraft._INK_FEATS_TAIL)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_draft_attention_left_padding_and_window_cap(packed):
+    """Batched DraftAttention respects BatchRotatingKVCache left_padding (unrotated, preallocated, rotated) and window cap."""
+    from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    from locals import inkling_draft as idraft
+
+    cfg = {**DRAFT, "hidden_size": 32, "num_attention_heads": 4, "num_key_value_heads": 2,
+           "head_dim": 8, "sliding_window_size": 12}
+    mx.random.seed(51)
+    attn = idraft.DraftAttention(cfg, local=True)
+    attn.set_dtype(mx.float32)
+    mx.eval(attn.parameters())
+    if packed:
+        attn.pack(quant_bits=0)
+
+    W = cfg["sliding_window_size"]
+    ctx0 = mx.random.normal((1, 6, 32), key=mx.random.key(52))
+    ctx1 = mx.random.normal((1, 10, 32), key=mx.random.key(53))
+    x_blk = mx.random.normal((2, 8, 32), key=mx.random.key(54))
+
+    # Reference single-row unpadded cache for row 0 (6 valid tokens)
+    c_ref = RotatingKVCache(max_size=W)
+    attn.absorb(ctx0, c_ref)
+    want0 = attn(x_blk[:1], c_ref)
+
+    # Case 1: unrotated BatchRotatingKVCache with left_padding=[4, 0] and huge garbage in padding slots [0:4]
+    c_b0, c_b1 = RotatingKVCache(max_size=W), RotatingKVCache(max_size=W)
+    attn.absorb(ctx0, c_b0)
+    attn.absorb(ctx1, c_b1)
+    bc = BatchRotatingKVCache.merge([c_b0, c_b1])
+    assert bc.left_padding.tolist() == [4, 0]
+    bc.keys[0, :, :4, :] = 1e4
+    bc.values[0, :, :4, :] = -1e4
+    got = attn(x_blk, bc)
+    mx.eval(got, want0)
+    assert float(mx.abs(got[:1] - want0).max()) < 1e-5
+
+    # Case 2: single-token _update_in_place preallocates keys.shape[2] == W > _offset while left_padding > 0
+    c_step_ref = RotatingKVCache(max_size=W)
+    for t in range(5):
+        attn.absorb(ctx0[:, t : t + 1], c_step_ref)
+    bc_step = BatchRotatingKVCache(max_size=W, left_padding=[3, 0])
+    pad_ctx = mx.concatenate([mx.full((1, 3, 32), 1e4), ctx0[:, :5]], axis=1)
+    ctx_pair = mx.concatenate([pad_ctx, ctx1[:, :8]], axis=0)
+    for t in range(8):
+        attn.absorb(ctx_pair[:, t : t + 1], bc_step)
+    assert bc_step.keys.shape[2] == W and bc_step._offset == 8 and not bc_step.rotated
+    bc_step.keys[0, :, :3, :] = 1e4
+    bc_step.values[0, :, :3, :] = -1e4
+    want_step = attn(x_blk[:1], c_step_ref)
+    got_step = attn(x_blk, bc_step)
+    mx.eval(got_step, want_step)
+    assert float(mx.abs(got_step[:1] - want_step).max()) < 1e-5
+
+    # Case 3: rotated BatchRotatingKVCache still holding positive left_padding for row 0
+    extra = mx.random.normal((2, 6, 32), key=mx.random.key(56))
+    for t in range(6):
+        attn.absorb(extra[:1, t : t + 1], c_step_ref)
+        attn.absorb(extra[:, t : t + 1], bc_step)
+    assert bc_step.rotated and bc_step.left_padding.tolist()[0] > 0
+    want_rot = attn(x_blk[:1], c_step_ref)
+    got_rot = attn(x_blk, bc_step)
+    mx.eval(got_rot, want_rot)
+    assert float(mx.abs(got_rot[:1] - want_rot).max()) < 1e-5
+
+    # Case 4: window cap on non-rewindable vs rewindable absorb
+    long_ctx = mx.random.normal((1, 20, 32), key=mx.random.key(57))
+    bc_cap = BatchRotatingKVCache(max_size=W, left_padding=[0])
+    attn.absorb(long_ctx[:, :10], bc_cap)
+    attn.absorb(long_ctx[:, 10:16], bc_cap)
+    assert bc_cap.keys.shape[2] == W
+    bc_cap.want_states = True
+    attn.absorb(long_ctx[:, 16:20], bc_cap)
+    assert bc_cap.keys.shape[2] > W
+    k_s, v_s = idraft._stored(bc_cap, window=W)
+    assert k_s.shape[2] == W and v_s.shape[2] == W
+    c_tail = RotatingKVCache(max_size=W)
+    attn.absorb(long_ctx[:, :20], c_tail)
+    want_cap = attn(x_blk[:1], c_tail)
+    got_cap = attn(x_blk[:1], bc_cap)
+    mx.eval(got_cap, want_cap)
+    assert float(mx.abs(got_cap - want_cap).max()) < 1e-5
+
+
+def test_ink_feats_retained_on_rewindable_pass():
+    """Rewindable passes retain all L > _INK_FEATS_TAIL frames in ink_feats so rewinding preserves draft state."""
+    from mlx_lm.models.cache import ArraysCache
+
+    from locals import inkling_draft as idraft
+
+    m = _model(seed=33, experts="q", fused=True, draft=True)
+    drafter = m.mtp
+    D = drafter.cfg["hidden_size"]
+    ntaps = len(drafter.cfg["target_layer_ids"])
+    L = idraft._INK_FEATS_TAIL + 8  # 40 > 32
+    feats = mx.random.normal((1, L, ntaps, D), key=mx.random.key(71))
+
+    # Non-rewindable caps to _INK_FEATS_TAIL
+    c_plain = drafter.make_cache()
+    drafter.absorb(feats, c_plain)
+    assert c_plain[0].ink_feats.shape[1] == idraft._INK_FEATS_TAIL
+
+    # Rewindable via kwarg or cache want_states retains all L frames
+    c_kw = drafter.make_cache()
+    drafter.absorb(feats, c_kw, rewindable=True)
+    assert c_kw[0].ink_feats.shape[1] == L and bool(mx.array_equal(c_kw[0].ink_feats, feats))
+
+    c_ws = drafter.make_cache()
+    c_ws[0].want_states = True
+    drafter.absorb(feats, c_ws)
+    assert c_ws[0].ink_feats.shape[1] == L and bool(mx.array_equal(c_ws[0].ink_feats, feats))
+
+    # End-to-end target forward (L=40 > 32) + rewind(drop=35) preserves exact draft state of the 5 kept tokens
+    prompt = [int(t) for t in mx.random.randint(0, 120, (10,), key=mx.random.key(72)).tolist()]
+    pass_toks = [int(t) for t in mx.random.randint(0, 120, (L,), key=mx.random.key(73)).tolist()]
+    keep, drop = 5, L - 5
+    ref_c, rew_c = _batch_of_one(m, prompt), _batch_of_one(m, prompt)
+    mx.eval(m(mx.array([pass_toks[:keep]]), cache=ref_c))
+    for c in rew_c:
+        if isinstance(c, ArraysCache):
+            c.want_states = True
+    mx.eval(m(mx.array([pass_toks]), cache=rew_c))
+    own = len(rew_c) - len(drafter.layers)
+    assert rew_c[own].ink_feats.shape[1] == L
+    inkling.rewind(rew_c, drop)
+    assert rew_c[own].ink_feats.shape[1] == keep
+    want_t, want_p = _draft_state(m, ref_c)
+    got_t, got_p = _draft_state(m, rew_c)
+    assert got_t == want_t and _close(got_p, want_p, 1e-3)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+@pytest.mark.parametrize("rank", [64, 128])
+@pytest.mark.parametrize("softcap", [0.0, 30.0])
+def test_markov_top1_push_ignores_nan_logits(rank, softcap):
+    """Fused Markov top1_push_ ignores NaN logits (including index 0) instead of poisoning the reduction."""
+    import math
+
+    from locals import inkling_draft as idraft
+
+    V = 256
+    mx.random.seed(81 + rank)
+    latent = mx.zeros((rank,), dtype=mx.bfloat16)
+    w_fp = mx.zeros((V, rank), dtype=mx.bfloat16)
+    w_q, scales, biases = mx.quantize(w_fp, group_size=64, bits=8)
+    fold_bias = mx.zeros((V,), dtype=mx.bfloat16)
+
+    vals = [float(x) for x in (mx.random.normal((V,), key=mx.random.key(82)) * 0.5).tolist()]
+    v_best = 77
+    vals[v_best] = 8.0
+    nan_indices = (0, 1, 32, 63, 100)
+    for idx in nan_indices:
+        vals[idx] = float("nan")
+    base_row = mx.array(vals, dtype=mx.bfloat16)
+    cum_in = mx.array([1.0], dtype=mx.float32)
+
+    tok, prob, cum_out = idraft._markov_fused_step(
+        latent, base_row, fold_bias, w_q, scales, biases, 8, softcap, cum_in
+    )
+    mx.eval(tok, prob, cum_out)
+    got_tok, got_prob = int(tok[0].item()), float(prob[0].item())
+    assert got_tok == v_best
+    assert math.isfinite(got_prob) and got_prob > 0.0
+
+    # Compare against exact float32 softmax over non-NaN vocabulary entries
+    finite_logits = mx.array([float(base_row[i].item()) for i in range(V) if i not in nan_indices], dtype=mx.float32)
+    if softcap > 0.0:
+        finite_logits = softcap * mx.tanh(finite_logits / softcap)
+    want_prob = float(mx.exp(mx.max(finite_logits) - mx.logsumexp(finite_logits)).item())
+    assert abs(got_prob - want_prob) < 1e-4
