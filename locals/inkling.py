@@ -1186,6 +1186,8 @@ def rewind(cache, drop: int) -> None:
     it would otherwise have pushed out (mlx-lm keeps a window plus the pass); each convolution goes back to the
     inputs before the first token dropped, from the pass's own (``ink_windows``, which the reference keeps for a
     pass it is told may be rewound)."""
+    if drop <= 0:
+        return
     for c in cache:
         if isinstance(c, ArraysCache):
             states, windows = getattr(c, "ink_states", None), getattr(c, "ink_windows", None)
@@ -1202,13 +1204,20 @@ def rewind(cache, drop: int) -> None:
             c.ink_states = c.ink_windows = None
         feats = getattr(c, "ink_feats", None)
         if feats is not None:  # (the draft model's first cache: the pass's states, to the last token kept)
-            c.ink_feats = feats[:, : feats.shape[1] - drop]
+            keep_f = feats.shape[1] - drop
+            if keep_f <= 0:
+                raise ValueError(f"cannot rewind {drop} tokens with only {feats.shape[1]} ink_feats")
+            c.ink_feats = feats[:, :keep_f]
         match c:
             case ArraysCache():
                 pass
             case BatchRotatingKVCache():
+                if drop > c._offset or (c.rotated and drop >= c.max_size):
+                    raise ValueError(f"cannot rewind {drop} tokens (offset={c._offset}, max_size={c.max_size})")
                 if c.keys.shape[2] > c.max_size:
                     n = c.keys.shape[2] - drop
+                    if n <= 0:
+                        raise ValueError(f"cannot rewind {drop} tokens with only {c.keys.shape[2]} cached keys")
                     c.keys, c.values = c.keys[..., :n, :], c.values[..., :n, :]
                     c._idx, c._offset, c.offset = n, c._offset - drop, c.offset - drop
                 elif c.rotated:
